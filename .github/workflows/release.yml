@@ -156,14 +156,14 @@ jobs:
         run: |
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
           $tag = "v$ver"
-          Copy-Item target\release\AutoClicker.exe dist\AutoClicker-portable.exe
+          Copy-Item target\release\AutoClicker.exe dist\AutoClicker.exe
           $lines = foreach ($f in @(Get-ChildItem dist -File)) {
             "{0}  {1}" -f (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower(), $f.Name
           }
           [IO.File]::WriteAllLines("$PWD\dist\SHA256SUMS.txt", [string[]]$lines)
           $lines
           $s1 = (Get-Item dist\AutoClicker-Setup.exe).Length
-          $s2 = (Get-Item dist\AutoClicker-portable.exe).Length
+          $s2 = (Get-Item dist\AutoClicker.exe).Length
           Write-Host "::notice::$tag — установщик $s1 байт, portable $s2 байт"
           "tag=$tag" >> $env:GITHUB_OUTPUT
 
@@ -182,7 +182,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ steps.pkg.outputs.tag }}"
-          $files = @("dist\AutoClicker-Setup.exe", "dist\AutoClicker-portable.exe", "dist\SHA256SUMS.txt")
+          $files = @("dist\AutoClicker-Setup.exe", "dist\AutoClicker.exe", "dist\SHA256SUMS.txt")
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             Write-Host "Релиз $tag уже есть — обновляю файлы"
