@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Автокликер на Rust — один .rs-файл, без Electron и браузера</title>
+<title>Автокликер для Windows — клики на ЛКМ, зум, свой прицел, ускорение Roblox</title>
 <meta name="description" content="Макрос для Windows на чистом Rust и Win32: интервал от 1 мс, удержание клавиши, SendInput. Скрипт для PowerShell собирает exe и кладёт ярлык на рабочий стол.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -241,6 +241,10 @@ footer{background:#121417;border-top:1px solid var(--line);padding:34px 0 44px;c
 .fbar b{color:var(--cool);font-weight:400;letter-spacing:.14em;text-transform:uppercase;font-size:11px}
 ::selection{background:var(--amber);color:#14161A}
 .paper ::selection{background:var(--oxide);color:var(--paper)}
+.shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:22px}
+.shots figure{margin:0;background:#fff;border:1px solid var(--pline);box-shadow:4px 4px 0 var(--pline);padding:8px}
+.shots img{display:block;width:100%;height:auto}
+.shots figcaption{font:12px/1.4 'PT Mono',monospace;color:var(--ink2);padding:8px 2px 2px;letter-spacing:.04em}
 </style>
 </head>
 <body>
@@ -249,12 +253,13 @@ footer{background:#121417;border-top:1px solid var(--line);padding:34px 0 44px;c
   <div class="wrap hbar">
     <div class="brand"><span class="led"></span>Автокликер</div>
     <nav>
+      <a href="#shots">Скриншоты</a>
       <a href="#panel">Пульт</a>
       <a href="#build">Сборка</a>
       <a href="#code">Код</a>
       <a href="#faq">Вопросы</a>
     </nav>
-    <div class="hmeta">RUST · WIN32 · 0 КРЕЙТОВ</div>
+    <div class="hmeta">RUST · WIN32 · v2.5</div>
   </div>
 </header>
 
@@ -262,11 +267,12 @@ footer{background:#121417;border-top:1px solid var(--line);padding:34px 0 44px;c
 <section class="hero">
   <div class="wrap hero-grid">
     <div>
-      <div class="eyebrow">Rust <i>·</i> Win32 SendInput <i>·</i> один .rs-файл <i>·</i> ноль крейтов</div>
-      <h1>Клик каждые <em>1&nbsp;мс</em>,<br>пока ты держишь<br>клавишу</h1>
-      <p class="lede">Маленькое консольное приложение на чистом Rust: без Electron, без браузера, без тяжёлых
-        библиотек. Открываешь PowerShell, вставляешь один скрипт — он сам ставит Rust (если его нет),
-        компилирует exe и кладёт ярлык на рабочий стол. Дальше просто держишь <b>F6</b>.</p>
+      <div class="eyebrow">Windows 10/11 <i>·</i> установщик <i>·</i> ярлык на рабочем столе <i>·</i> без бана</div>
+      <h1>Клик каждые <em>1&nbsp;мс</em>,<br>пока ты держишь<br>левую кнопку</h1>
+      <p class="lede">Обычная программа для Windows с окном в «бумажном» стиле — светлая или тёмная тема.
+        Включил, держишь <b>ЛКМ</b> — кликает, держишь <b>ПКМ</b> — приближает центр экрана. Свой прицел поверх игры
+        (хоть из фото), карточка Roblox с аватаркой и текущей игрой, ускорение FPS и только разрешённые настройки
+        графики Roblox — без читов и без бана.</p>
       <div class="cta">
         <a class="btn" href="https://github.com/serhii1staf/gvvvvvvvvvvvvvv/releases/latest/download/AutoClicker-Setup.exe">Скачать программу для Windows</a>
         <a class="btn ghost" href="#build">Собрать самому</a>
@@ -275,14 +281,33 @@ footer{background:#121417;border-top:1px solid var(--line);padding:34px 0 44px;c
     </div>
 
     <div class="plate">
-      <div class="plate-h">Технический лист</div>
-      <div class="srow"><span>Интервал</span><b>1 … 5000 мс</b></div>
-      <div class="srow"><span>Точность</span><b>±1 мс · timeBeginPeriod(1)</b></div>
-      <div class="srow"><span>Метод ввода</span><b>SendInput (INPUT_MOUSE)</b></div>
-      <div class="srow"><span>Зависимости</span><b>0 внешних крейтов</b></div>
-      <div class="srow"><span>Размер exe</span><b>≈ 300 КБ</b></div>
-      <div class="srow"><span>Исходник</span><b><span id="ln-plate">—</span> строк, 1 файл</b></div>
-      <div class="srow"><span>Остановка</span><b>ESC · отпускание клавиши</b></div>
+      <div class="plate-h">Технический лист · v2.5</div>
+      <div class="srow"><span>Интервал</span><b>от 1 мс · игровые клики до ~60/с</b></div>
+      <div class="srow"><span>Режимы</span><b>держу ЛКМ · вкл/выкл · держу клавишу</b></div>
+      <div class="srow"><span>Зум на ПКМ</span><b>круг-прицел или весь экран</b></div>
+      <div class="srow"><span>Прицел</span><b>точка · крест · круг · своя картинка</b></div>
+      <div class="srow"><span>Roblox</span><b>аватарка, игра, флаги из allowlist</b></div>
+      <div class="srow"><span>FPS</span><b>приоритет · фон · питание · видеокарта</b></div>
+      <div class="srow"><span>Тема</span><b>светлая и тёмная со свечением</b></div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= СКРИНШОТЫ ================= -->
+<section class="paper" id="shots">
+  <div class="wrap">
+    <div class="sec-h">
+      <span class="n">00</span>
+      <h2>Как выглядит программа</h2>
+      <span class="hint">настоящие снимки окна версии 2.5 · делаются автоматически при каждой сборке</span>
+    </div>
+    <div class="shots">
+      <figure><img src="docs/screenshot-off.png" alt="Вкладка «Кликер», светлая тема" loading="lazy"><figcaption>Кликер · светлая тема</figcaption></figure>
+      <figure><img src="docs/screenshot-dark.png" alt="Тёмная тема со свечением" loading="lazy"><figcaption>Тёмная тема со свечением и карточкой Roblox</figcaption></figure>
+      <figure><img src="docs/screenshot-crosshair.png" alt="Вкладка «Прицел»" loading="lazy"><figcaption>Свой прицел — точка, крест, круг или картинка</figcaption></figure>
+      <figure><img src="docs/screenshot-dark-fps.png" alt="Вкладка «FPS», тёмная тема" loading="lazy"><figcaption>FPS: приоритет, фон, питание, видеокарта, белый экран</figcaption></figure>
+      <figure><img src="docs/screenshot-graphics.png" alt="Вкладка «Графика»" loading="lazy"><figcaption>Графика: цвета экрана и разрешённые настройки Roblox</figcaption></figure>
+      <figure><img src="docs/zoom-circle.png" alt="Зум на ПКМ" loading="lazy"><figcaption>Зум на правую кнопку — круг-прицел</figcaption></figure>
     </div>
   </div>
 </section>
@@ -1118,7 +1143,7 @@ const lineCount = rustSrc.split('\n').length;
 const psFull = psTemplate.replace('__RUST_SOURCE__', () => rustSrc);
 renderLines(rustSrc, hlRust, $('#code-view'));
 $('#ps-view').innerHTML = hlPs(psFull);
-$('#ln-plate').textContent = lineCount;
+if ($('#ln-plate')) $('#ln-plate').textContent = lineCount;
 $('#ln-strip').textContent = lineCount;
 $('#ln-code').textContent = lineCount;
 
