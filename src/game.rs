@@ -1,0 +1,364 @@
+//! Вкладка «Графика»:
+//! 1) какая игра запущена (по списку процессов);
+//! 2) цветовой фильтр поверх экрана (встроенный в Windows, игру не трогает — для любой игры);
+//! 3) настройки графики Roblox — ТОЛЬКО флаги из официального allowlist Roblox
+//!    (devforum.roblox.com/t/allowlist-for-local-client-configuration-via-fast-flags/3966569).
+//!    Roblox сам разрешает их менять через ClientAppSettings.json — это не чит и не мод клиента.
+
+use std::path::{Path, PathBuf};
+
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+// ---------------- какая игра запущена ----------------
+
+/// (имя exe в нижнем регистре, как показать)
+const GAMES: &[(&str, &str)] = &[
+    ("robloxplayerbeta.exe", "Roblox"),
+    ("windows10universal.exe", "Roblox"),
+    ("minecraft.windows.exe", "Minecraft"),
+    ("cs2.exe", "Counter-Strike 2"),
+    ("fortniteclient-win64-shipping.exe", "Fortnite"),
+    ("valorant-win64-shipping.exe", "Valorant"),
+    ("r5apex.exe", "Apex Legends"),
+    ("r5apex_dx12.exe", "Apex Legends"),
+    ("gta5.exe", "GTA V"),
+    ("gta5_enhanced.exe", "GTA V"),
+    ("rustclient.exe", "Rust"),
+    ("dota2.exe", "Dota 2"),
+    ("league of legends.exe", "League of Legends"),
+    ("overwatch.exe", "Overwatch 2"),
+    ("tslgame.exe", "PUBG"),
+    ("brawlhalla.exe", "Brawlhalla"),
+    ("terraria.exe", "Terraria"),
+    ("geometrydash.exe", "Geometry Dash"),
+    ("standoff2.exe", "Standoff 2"),
+    ("bloodstrike.exe", "Blood Strike"),
+    ("marvel-win64-shipping.exe", "Marvel Rivals"),
+    ("deltaforceclient-win64-shipping.exe", "Delta Force"),
+    ("cod.exe", "Call of Duty"),
+    ("blackops6.exe", "Call of Duty"),
+    ("warthunder.exe", "War Thunder"),
+    ("aces.exe", "War Thunder"),
+    ("worldoftanks.exe", "World of Tanks"),
+    ("tarkov.exe", "Escape from Tarkov"),
+    ("escapefromtarkov.exe", "Escape from Tarkov"),
+    ("rainbowsix.exe", "Rainbow Six Siege"),
+    ("rainbowsix_vulkan.exe", "Rainbow Six Siege"),
+    ("eldenring.exe", "Elden Ring"),
+    ("genshinimpact.exe", "Genshin Impact"),
+    ("zenlesszonezero.exe", "Zenless Zone Zero"),
+    ("starrail.exe", "Honkai: Star Rail"),
+    ("osu!.exe", "osu!"),
+];
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Running {
+    /// Красивое имя ("Roblox"), пусто — ничего не нашли.
+    pub name: String,
+    /// Полный путь к exe Roblox (если запущен) — чтобы точно найти его папку.
+    pub roblox_exe: Option<PathBuf>,
+}
+
+impl Running {
+    pub fn is_roblox(&self) -> bool {
+        self.name == "Roblox"
+    }
+}
+
+fn exe_path(pid: u32) -> Option<PathBuf> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
+
+/// Пробежаться по процессам и найти известную игру. Дёшево (~1 мс), зовём раз в пару секунд.
+/// Если запущено несколько — приоритет у той, что сейчас на переднем плане (`fg_exe`).
+pub fn detect(fg_exe: &str) -> Running {
+    let mut found: Vec<(&'static str, u32, String)> = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return Running::default();
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            let exe = String::from_utf16_lossy(&e.szExeFile[..n]).to_lowercase();
+            if let Some((_, nice)) = GAMES.iter().find(|(x, _)| *x == exe) {
+                found.push((nice, e.th32ProcessID, exe));
+            }
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    let fg = fg_exe.to_lowercase();
+    found.sort_by_key(|(_, _, exe)| if *exe == fg { 0 } else { 1 });
+    let Some((nice, pid, _)) = found.first() else {
+        return Running::default();
+    };
+    let roblox_exe = if *nice == "Roblox" { exe_path(*pid) } else { None };
+    Running { name: nice.to_string(), roblox_exe }
+}
+
+// ---------------- цветовой фильтр (любая игра) ----------------
+
+pub const COLOR_NAMES: [&str; 8] = ["Обычные", "Сочные", "Ярче", "Контраст", "Тёплые", "Холодные", "Неон", "Ч/Б"];
+
+type M5 = [f32; 25];
+
+const ID: M5 = [
+    1.0, 0.0, 0.0, 0.0, 0.0, //
+    0.0, 1.0, 0.0, 0.0, 0.0, //
+    0.0, 0.0, 1.0, 0.0, 0.0, //
+    0.0, 0.0, 0.0, 1.0, 0.0, //
+    0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+/// Windows применяет матрицу к строке [r g b a 1]: out = in × M. Сначала a, потом b.
+fn mul(a: &M5, b: &M5) -> M5 {
+    let mut o = [0.0f32; 25];
+    for i in 0..5 {
+        for j in 0..5 {
+            o[i * 5 + j] = (0..5).map(|k| a[i * 5 + k] * b[k * 5 + j]).sum();
+        }
+    }
+    o
+}
+
+fn saturation(s: f32) -> M5 {
+    let (lr, lg, lb) = (0.3086 * (1.0 - s), 0.6094 * (1.0 - s), 0.0820 * (1.0 - s));
+    [
+        lr + s, lr, lr, 0.0, 0.0, //
+        lg, lg + s, lg, 0.0, 0.0, //
+        lb, lb, lb + s, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+/// Контраст c и яркость b (сдвиг, -1..1).
+fn contrast_brightness(c: f32, b: f32) -> M5 {
+    let o = 0.5 * (1.0 - c) + b;
+    [
+        c, 0.0, 0.0, 0.0, 0.0, //
+        0.0, c, 0.0, 0.0, 0.0, //
+        0.0, 0.0, c, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0, 0.0, //
+        o, o, o, 0.0, 1.0,
+    ]
+}
+
+fn tint(r: f32, g: f32, b: f32) -> M5 {
+    let mut m = ID;
+    m[0] = r;
+    m[6] = g;
+    m[12] = b;
+    m
+}
+
+/// Матрица пресета; None — без фильтра.
+pub fn color_matrix(preset: u8) -> Option<M5> {
+    Some(match preset {
+        1 => saturation(1.45),
+        2 => mul(&contrast_brightness(1.08, 0.07), &saturation(1.12)),
+        3 => mul(&saturation(1.15), &contrast_brightness(1.25, 0.0)),
+        4 => mul(&saturation(1.1), &tint(1.08, 1.0, 0.86)),
+        5 => mul(&saturation(1.05), &tint(0.9, 1.0, 1.1)),
+        6 => mul(&saturation(1.9), &contrast_brightness(1.1, 0.0)),
+        7 => saturation(0.0),
+        _ => return None,
+    })
+}
+
+// ---------------- Roblox: разрешённые флаги ----------------
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Rbx {
+    /// 0 авто, 1 минимум, 2 средне, 3 максимум
+    pub quality: u8,
+    /// 0 авто, 1 низкие, 2 средние, 3 высокие
+    pub textures: u8,
+    /// 0 авто, 1 выкл, 2 — 2×, 3 — 4×
+    pub msaa: u8,
+    pub no_grass: bool,
+    pub gray_sky: bool,
+    pub low_detail: bool,
+}
+
+/// Все флаги, которыми управляет автокликер (все — из allowlist Roblox).
+const OUR_KEYS: [&str; 12] = [
+    "DFIntDebugFRMQualityLevelOverride",
+    "DFFlagTextureQualityOverrideEnabled",
+    "DFIntTextureQualityOverride",
+    "FIntDebugForceMSAASamples",
+    "FIntFRMMinGrassDistance",
+    "FIntFRMMaxGrassDistance",
+    "FIntGrassMovementReducedMotionFactor",
+    "FFlagDebugSkyGray",
+    "DFIntCSGLevelOfDetailSwitchingDistance",
+    "DFIntCSGLevelOfDetailSwitchingDistanceL12",
+    "DFIntCSGLevelOfDetailSwitchingDistanceL23",
+    "DFIntCSGLevelOfDetailSwitchingDistanceL34",
+];
+
+fn desired(r: &Rbx) -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&'static str, String)> = Vec::new();
+    match r.quality {
+        1 => v.push(("DFIntDebugFRMQualityLevelOverride", "1".into())),
+        2 => v.push(("DFIntDebugFRMQualityLevelOverride", "10".into())),
+        3 => v.push(("DFIntDebugFRMQualityLevelOverride", "21".into())),
+        _ => {}
+    }
+    let tex = match r.textures {
+        1 => Some("0"),
+        2 => Some("2"),
+        3 => Some("3"),
+        _ => None,
+    };
+    if let Some(t) = tex {
+        v.push(("DFFlagTextureQualityOverrideEnabled", "True".into()));
+        v.push(("DFIntTextureQualityOverride", t.into()));
+    }
+    match r.msaa {
+        1 => v.push(("FIntDebugForceMSAASamples", "1".into())),
+        2 => v.push(("FIntDebugForceMSAASamples", "2".into())),
+        3 => v.push(("FIntDebugForceMSAASamples", "4".into())),
+        _ => {}
+    }
+    if r.no_grass {
+        v.push(("FIntFRMMinGrassDistance", "0".into()));
+        v.push(("FIntFRMMaxGrassDistance", "0".into()));
+        v.push(("FIntGrassMovementReducedMotionFactor", "0".into()));
+    }
+    if r.gray_sky {
+        v.push(("FFlagDebugSkyGray", "True".into()));
+    }
+    if r.low_detail {
+        for k in [
+            "DFIntCSGLevelOfDetailSwitchingDistance",
+            "DFIntCSGLevelOfDetailSwitchingDistanceL12",
+            "DFIntCSGLevelOfDetailSwitchingDistanceL23",
+            "DFIntCSGLevelOfDetailSwitchingDistanceL34",
+        ] {
+            v.push((k, "0".into()));
+        }
+    }
+    v
+}
+
+fn env_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var).map(PathBuf::from)
+}
+
+const STRAPS: [&str; 4] = ["Bloxstrap", "Fishstrap", "Voidstrap", "Froststrap"];
+
+/// Все ClientAppSettings.json, которые читает Roblox на этом ПК:
+/// <Versions>\<версия>\ClientSettings\ — у самого Roblox и у Bloxstrap/Fishstrap,
+/// плюс Modifications\ClientSettings у бутстрапперов (они копируют его при запуске).
+fn targets(running: Option<&Path>) -> Vec<PathBuf> {
+    let mut version_roots: Vec<PathBuf> = Vec::new();
+    for var in ["LOCALAPPDATA", "ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(d) = env_dir(var) {
+            version_roots.push(d.join("Roblox").join("Versions"));
+        }
+    }
+    let local = env_dir("LOCALAPPDATA");
+    if let Some(l) = &local {
+        for s in STRAPS {
+            version_roots.push(l.join(s).join("Versions"));
+        }
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in version_roots {
+        let Ok(rd) = std::fs::read_dir(&root) else { continue };
+        for e in rd.flatten() {
+            let dir = e.path();
+            if dir.join("RobloxPlayerBeta.exe").is_file() {
+                out.push(dir.join("ClientSettings").join("ClientAppSettings.json"));
+            }
+        }
+    }
+    if let Some(l) = &local {
+        for s in STRAPS {
+            let d = l.join(s);
+            if d.is_dir() {
+                out.push(d.join("Modifications").join("ClientSettings").join("ClientAppSettings.json"));
+            }
+        }
+    }
+    if let Some(exe) = running {
+        if let Some(dir) = exe.parent() {
+            let f = dir.join("ClientSettings").join("ClientAppSettings.json");
+            if !out.iter().any(|p| p.eq(&f)) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+/// Есть ли Roblox на этом ПК вообще.
+pub fn roblox_installed(running: Option<&Path>) -> bool {
+    targets(running).iter().any(|p| !p.to_string_lossy().contains("Modifications"))
+}
+
+/// Записать (слить) наши флаги во все файлы. Чужие флаги в файле не трогаем.
+/// Возвращает (сколько файлов обновлено/уже в порядке, сколько ошибок).
+pub fn apply(r: &Rbx, running: Option<&Path>) -> (usize, usize) {
+    let want = desired(r);
+    let mut ok = 0usize;
+    let mut err = 0usize;
+    for file in targets(running) {
+        let mut map = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let before = map.clone();
+        for k in OUR_KEYS.iter() {
+            map.remove(*k);
+        }
+        for (k, v) in &want {
+            map.insert(k.to_string(), serde_json::Value::String(v.clone()));
+        }
+        if map == before && file.is_file() {
+            ok += 1;
+            continue;
+        }
+        if map.is_empty() && !file.is_file() {
+            ok += 1;
+            continue;
+        }
+        let text = serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".into());
+        let res = file
+            .parent()
+            .map(std::fs::create_dir_all)
+            .unwrap_or(Ok(()))
+            .and_then(|_| std::fs::write(&file, text));
+        if res.is_ok() {
+            ok += 1;
+        } else {
+            err += 1;
+        }
+    }
+    (ok, err)
+}

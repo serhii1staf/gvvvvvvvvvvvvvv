@@ -12,14 +12,21 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, PostMessageW, SetWindowsHookExW, HC_ACTION, MSG, MSLLHOOKSTRUCT,
     WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
+
+/// Пауза «кнопка отпущена» в игровом режиме: от 1 кадра (60 FPS = 16,7 мс) с запасом.
+const GAME_GAP_MIN_MS: u64 = 20;
+const GAME_GAP_MAX_MS: u64 = 40;
 
 /// Метка наших собственных кликов (dwExtraInfo). Окно и хук игнорируют такие события.
 pub const MAGIC: usize = 0x4143_4C4B; // "ACLK"
@@ -60,6 +67,8 @@ pub struct Shared {
     pub hook_ok: AtomicBool,
     /// Настоящая (физическая) ПКМ зажата.
     pub phys_rmb: AtomicBool,
+    /// «Игровые клики»: кнопка отпущена/нажата хотя бы ~1 кадр, чтобы игра (Roblox и др.) заметила клик.
+    pub game_clicks: AtomicBool,
     /// Ждём клик по окну игры (вкладка «Где работает»).
     pub picking: AtomicBool,
     pub pick_x: AtomicI32,
@@ -83,6 +92,7 @@ pub static SHARED: Shared = Shared {
     lmb_presses: AtomicU64::new(0),
     hook_ok: AtomicBool::new(false),
     phys_rmb: AtomicBool::new(false),
+    game_clicks: AtomicBool::new(true),
     picking: AtomicBool::new(false),
     pick_x: AtomicI32::new(0),
     pick_y: AtomicI32::new(0),
@@ -117,8 +127,11 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
         if ms.dwExtraInfo != MAGIC {
             match wp as u32 {
                 WM_LBUTTONDOWN => {
-                    if SHARED.picking.swap(false, Relaxed) {
-                        // выбор окна игры: запоминаем точку, сам клик «съедаем»
+                    // выбор окна игры. Клики по панели задач / рабочему столу (переключение на игру)
+                    // и по самому автокликеру пропускаем как обычно — ждём клик именно по игре.
+                    if SHARED.picking.load(Relaxed) && crate::filter::pick_kind(ms.pt.x, ms.pt.y) == 0 {
+                        SHARED.picking.store(false, Relaxed);
+                        // запоминаем точку, сам клик «съедаем» (чтобы не выстрелить)
                         SHARED.pick_x.store(ms.pt.x, Relaxed);
                         SHARED.pick_y.store(ms.pt.y, Relaxed);
                         SWALLOW_UP.store(true, Relaxed);
@@ -152,6 +165,8 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
 /// Отдельный поток с хуком и своим циклом сообщений (хуку нужен быстрый отклик).
 pub fn spawn_hook() {
     let _ = std::thread::Builder::new().name("mouse-hook".into()).spawn(|| unsafe {
+        // хук стоит на пути КАЖДОГО движения мыши — он должен отвечать мгновенно, даже когда игра грузит CPU
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let h = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), GetModuleHandleW(null_mut()), 0);
         SHARED.hook_ok.store(!h.is_null(), Relaxed);
         let mut msg: MSG = std::mem::zeroed();
@@ -207,6 +222,15 @@ fn reclick(button: u8) {
     send(&[mouse(u), mouse(d)]);
 }
 
+/// Сдвиг мыши на dx пикселей (туда и сразу обратно — на глаз не видно, прицел не сбивается).
+fn nudge(dx: i32) {
+    let mut i = mouse(MOUSEEVENTF_MOVE);
+    unsafe {
+        i.Anonymous.mi.dx = dx;
+    }
+    send(&[i]);
+}
+
 fn press(button: u8, down: bool) {
     let (d, u) = flags_for(button);
     send(&[mouse(if down { d } else { u })]);
@@ -231,6 +255,9 @@ pub fn spawn() -> std::thread::JoinHandle<()> {
 }
 
 fn worker() {
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     let mut was_running = false;
     let mut was_clicking = false;
     let mut clicking_mode = TRIGGER_TOGGLE; // в каком режиме шла текущая серия
@@ -331,16 +358,44 @@ fn worker() {
         if clicking && !want_hold {
             let now = Instant::now();
             if now >= next {
-                if trigger == TRIGGER_LMB && button == 0 {
-                    reclick(0);
+                let interval_ms = SHARED.interval_ms.load(Relaxed).max(1) as u64;
+                // Игры (Roblox, Unity, Unreal…) смотрят на кнопку раз в кадр (~16 мс при 60 FPS).
+                // Если «отпустить» и «нажать» прилетают в один момент, игра клика не видит —
+                // поэтому в игровом режиме между ними пауза минимум в кадр с запасом.
+                let gap = if SHARED.game_clicks.load(Relaxed) {
+                    Duration::from_millis((interval_ms / 2).clamp(GAME_GAP_MIN_MS, GAME_GAP_MAX_MS))
                 } else {
-                    click(button);
+                    Duration::ZERO
+                };
+                let lmb_mode = trigger == TRIGGER_LMB && button == 0;
+                if gap.is_zero() {
+                    if lmb_mode {
+                        reclick(0);
+                    } else {
+                        click(button);
+                    }
+                } else if lmb_mode {
+                    press(0, false); // отпустить (пользователь держит ЛКМ сам)
+                    std::thread::sleep(gap);
+                    // если пользователь за это время отпустил ЛКМ — обратно не зажимаем
+                    if lmb_physically_down() && SHARED.running.load(Relaxed) {
+                        nudge(1); // Roblox засчитывает клик по кнопкам интерфейса только после движения мыши
+                        press(0, true);
+                        nudge(-1);
+                    }
+                } else {
+                    nudge(1);
+                    press(button, true);
+                    nudge(-1);
+                    std::thread::sleep(gap);
+                    press(button, false);
                 }
                 SHARED.clicks.fetch_add(1, Relaxed);
-                let interval = Duration::from_millis(SHARED.interval_ms.load(Relaxed).max(1) as u64);
-                next += interval;
-                if next < now {
-                    next = now; // отстали — долг не копим
+                let after = Instant::now();
+                next += Duration::from_millis(interval_ms);
+                // кнопка должна побыть и в другом состоянии не меньше паузы; долг не копим
+                if next < after + gap {
+                    next = after + gap;
                 }
             }
             // ждём следующий клик: спим кусками (проверяя клавишу/кнопку), последние мс — крутимся

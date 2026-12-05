@@ -12,7 +12,7 @@ use crate::gfx;
 pub struct Indicator {
     pub hwnd: HWND,
     size: i32,
-    on: bool,
+    color: u32,
     visible: bool,
     pos: (i32, i32),
 }
@@ -50,7 +50,7 @@ impl Indicator {
             hinst,
             null_mut(),
         );
-        Indicator { hwnd, size: 0, on: false, visible: false, pos: (0, 0) }
+        Indicator { hwnd, size: 0, color: 0, visible: false, pos: (0, 0) }
     }
 
     fn place(&self, size: i32, margin: i32) -> (i32, i32) {
@@ -62,7 +62,7 @@ impl Indicator {
     }
 
     /// Перерисовать (цвет / размер / позиция). Дёшево, можно звать часто.
-    pub unsafe fn update(&mut self, on: bool, visible: bool, scale: f32) {
+    pub unsafe fn update(&mut self, color: u32, visible: bool, scale: f32) {
         if self.hwnd.is_null() {
             return;
         }
@@ -76,15 +76,14 @@ impl Indicator {
         let size = (30.0 * scale).round() as i32;
         let margin = (10.0 * scale).round() as i32;
         let pos = self.place(size, margin);
-        if self.visible && self.on == on && self.size == size && self.pos == pos {
+        if self.visible && self.color == color && self.size == size && self.pos == pos {
             SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             return;
         }
-        self.on = on;
+        self.color = color;
         self.size = size;
         self.pos = pos;
 
-        let color = if on { gfx::RED } else { gfx::GREEN };
         let pixels = gfx::dot_pixels(size, color);
 
         let screen = GetDC(null_mut());

@@ -32,6 +32,11 @@ pub struct Zoom {
     d: i32,
     center: (i32, i32),
     ring_key: (i32, bool),
+    mag_inited: bool,
+    mag_ok: bool,
+    /// текущий цветовой фильтр (None — выключен)
+    color: Option<[f32; 25]>,
+    pub color_failed: bool,
 }
 
 unsafe extern "system" fn passthrough(h: HWND, m: u32, w: usize, l: isize) -> isize {
@@ -64,6 +69,10 @@ impl Zoom {
             d: 0,
             center: (0, 0),
             ring_key: (0, false),
+            mag_inited: false,
+            mag_ok: false,
+            color: None,
+            color_failed: false,
         }
     }
 
@@ -73,7 +82,7 @@ impl Zoom {
             return self.ok;
         }
         self.inited = true;
-        if MagInitialize() == 0 {
+        if !self.mag_init() {
             return false;
         }
         let host_cls = gfx::wide("AutoClickerLensHost");
@@ -136,6 +145,39 @@ impl Zoom {
         MagSetWindowFilterList(self.mag, MW_FILTERMODE_EXCLUDE, excl.len() as i32, excl.as_mut_ptr());
         self.ok = true;
         true
+    }
+
+    /// Лупа Windows (нужна и для зума, и для цветового фильтра).
+    unsafe fn mag_init(&mut self) -> bool {
+        if !self.mag_inited {
+            self.mag_inited = true;
+            self.mag_ok = MagInitialize() != 0;
+        }
+        self.mag_ok
+    }
+
+    /// Цветовой фильтр на весь экран (насыщенность, яркость…). Его делает сама Windows
+    /// на уровне вывода изображения — в игру ничего не внедряется.
+    pub unsafe fn set_color(&mut self, m: Option<[f32; 25]>) {
+        if self.color == m {
+            return;
+        }
+        if m.is_some() && !self.mag_init() {
+            self.color_failed = true;
+            return;
+        }
+        if !self.mag_ok {
+            self.color = None;
+            return;
+        }
+        let mut e = MAGCOLOREFFECT { transform: [0.0; 25] };
+        e.transform = m.unwrap_or([
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]);
+        let ok = MagSetFullscreenColorEffect(&e) != 0;
+        self.color_failed = m.is_some() && !ok;
+        self.color = if ok { m } else { None };
     }
 
     fn monitor_rect() -> RECT {
@@ -209,7 +251,7 @@ impl Zoom {
     pub unsafe fn tick(&mut self, level: f32) {
         if self.active && self.active_mode == MODE_CIRCLE && !self.mag.is_null() {
             self.update_source(level);
-            InvalidateRect(self.mag, null_mut(), 1);
+            InvalidateRect(self.mag, null_mut(), 0);
         }
     }
 
@@ -279,7 +321,8 @@ impl Drop for Zoom {
     fn drop(&mut self) {
         unsafe {
             self.hide();
-            if self.ok {
+            self.set_color(None);
+            if self.mag_ok {
                 MagUninitialize();
             }
         }
