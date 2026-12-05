@@ -4,9 +4,15 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 
 use crate::clicker::SHARED;
+use crate::filter;
 
 pub struct Settings {
     pub indicator: bool,
+    pub zoom_on: bool,
+    pub zoom_mode: u8,
+    pub zoom_level: usize,
+    pub zoom_size: usize,
+    pub crosshair: bool,
 }
 
 fn path() -> Option<PathBuf> {
@@ -15,14 +21,19 @@ fn path() -> Option<PathBuf> {
 }
 
 pub fn load() -> Settings {
-    let mut s = Settings { indicator: true };
+    let mut s = Settings { indicator: true, zoom_on: true, zoom_mode: 0, zoom_level: 1, zoom_size: 1, crosshair: true };
     let Some(p) = path() else { return s };
     let Ok(text) = std::fs::read_to_string(p) else { return s };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
+        let k = k.trim();
         let v = v.trim();
+        if k == "target" {
+            filter::set_target(v);
+            continue;
+        }
         let n = v.parse::<u32>().ok();
-        match (k.trim(), n) {
+        match (k, n) {
             ("interval", Some(n)) if (1..=crate::MAX_INTERVAL).contains(&n) => {
                 SHARED.interval_ms.store(n, Relaxed)
             }
@@ -33,6 +44,13 @@ pub fn load() -> Settings {
             ("button", Some(n)) if n <= 2 => SHARED.button.store(n as u8, Relaxed),
             ("action", Some(n)) if n <= 1 => SHARED.action.store(n as u8, Relaxed),
             ("indicator", Some(n)) => s.indicator = n != 0,
+            ("zoom", Some(n)) => s.zoom_on = n != 0,
+            ("zoom_mode", Some(n)) if n <= 1 => s.zoom_mode = n as u8,
+            ("zoom_level", Some(n)) if (n as usize) < crate::zoom::LEVELS.len() => s.zoom_level = n as usize,
+            ("zoom_size", Some(n)) if (n as usize) < crate::zoom::SIZES.len() => s.zoom_size = n as usize,
+            ("crosshair", Some(n)) => s.crosshair = n != 0,
+            ("only_target", Some(n)) => filter::ONLY_TARGET.store(n != 0, Relaxed),
+            ("hidden_cursor", Some(n)) => filter::HIDDEN_CURSOR_ONLY.store(n != 0, Relaxed),
             _ => {}
         }
     }
@@ -45,13 +63,23 @@ pub fn save(s: &Settings) {
         let _ = std::fs::create_dir_all(dir);
     }
     let text = format!(
-        "interval={}\r\nhotkey={}\r\nmode={}\r\nbutton={}\r\naction={}\r\nindicator={}\r\n",
+        "interval={}\r\nhotkey={}\r\nmode={}\r\nbutton={}\r\naction={}\r\nindicator={}\r\n\
+         zoom={}\r\nzoom_mode={}\r\nzoom_level={}\r\nzoom_size={}\r\ncrosshair={}\r\n\
+         only_target={}\r\nhidden_cursor={}\r\ntarget={}\r\n",
         SHARED.interval_ms.load(Relaxed),
         SHARED.hotkey.load(Relaxed),
         SHARED.trigger.load(Relaxed),
         SHARED.button.load(Relaxed),
         SHARED.action.load(Relaxed),
         s.indicator as u8,
+        s.zoom_on as u8,
+        s.zoom_mode,
+        s.zoom_level,
+        s.zoom_size,
+        s.crosshair as u8,
+        filter::ONLY_TARGET.load(Relaxed) as u8,
+        filter::HIDDEN_CURSOR_ONLY.load(Relaxed) as u8,
+        filter::target(),
     );
     let _ = std::fs::write(p, text);
 }

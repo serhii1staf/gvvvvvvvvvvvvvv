@@ -7,7 +7,7 @@
 //! пропуская события с нашей меткой MAGIC.
 
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, PostMessageW, SetWindowsHookExW, HC_ACTION, MSG, MSLLHOOKSTRUCT,
-    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 /// Метка наших собственных кликов (dwExtraInfo). Окно и хук игнорируют такие события.
@@ -26,6 +26,10 @@ pub const MAGIC: usize = 0x4143_4C4B; // "ACLK"
 
 /// Сообщение окну: состояние поменялось (вкл/выкл, начал/перестал кликать).
 pub const WM_APP_STATE: u32 = 0x8000 + 1;
+/// Сообщение окну: настоящая ПКМ нажата / отпущена (для зума).
+pub const WM_APP_RMB: u32 = 0x8000 + 2;
+/// Сообщение окну: пользователь кликнул по окну, которое выбирает «программой для работы».
+pub const WM_APP_PICKED: u32 = 0x8000 + 3;
 
 pub const TRIGGER_LMB: u8 = 0; // включено + зажата ЛКМ -> кликает
 pub const TRIGGER_TOGGLE: u8 = 1; // клавиша: нажал — кликает, ещё раз — стоп
@@ -54,6 +58,12 @@ pub struct Shared {
     /// Счётчик настоящих нажатий ЛКМ.
     pub lmb_presses: AtomicU64,
     pub hook_ok: AtomicBool,
+    /// Настоящая (физическая) ПКМ зажата.
+    pub phys_rmb: AtomicBool,
+    /// Ждём клик по окну игры (вкладка «Где работает»).
+    pub picking: AtomicBool,
+    pub pick_x: AtomicI32,
+    pub pick_y: AtomicI32,
 }
 
 pub static SHARED: Shared = Shared {
@@ -72,7 +82,22 @@ pub static SHARED: Shared = Shared {
     phys_lmb: AtomicBool::new(false),
     lmb_presses: AtomicU64::new(0),
     hook_ok: AtomicBool::new(false),
+    phys_rmb: AtomicBool::new(false),
+    picking: AtomicBool::new(false),
+    pick_x: AtomicI32::new(0),
+    pick_y: AtomicI32::new(0),
 };
+
+static SWALLOW_UP: AtomicBool = AtomicBool::new(false);
+
+fn post(msg: u32, wp: usize) {
+    let h = SHARED.hwnd.load(Relaxed);
+    if h != 0 {
+        unsafe {
+            PostMessageW(h as _, msg, wp, 0);
+        }
+    }
+}
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -92,10 +117,31 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
         if ms.dwExtraInfo != MAGIC {
             match wp as u32 {
                 WM_LBUTTONDOWN => {
+                    if SHARED.picking.swap(false, Relaxed) {
+                        // выбор окна игры: запоминаем точку, сам клик «съедаем»
+                        SHARED.pick_x.store(ms.pt.x, Relaxed);
+                        SHARED.pick_y.store(ms.pt.y, Relaxed);
+                        SWALLOW_UP.store(true, Relaxed);
+                        post(WM_APP_PICKED, 0);
+                        return 1;
+                    }
                     SHARED.phys_lmb.store(true, Relaxed);
                     SHARED.lmb_presses.fetch_add(1, Relaxed);
                 }
-                WM_LBUTTONUP => SHARED.phys_lmb.store(false, Relaxed),
+                WM_LBUTTONUP => {
+                    if SWALLOW_UP.swap(false, Relaxed) {
+                        return 1;
+                    }
+                    SHARED.phys_lmb.store(false, Relaxed)
+                }
+                WM_RBUTTONDOWN => {
+                    SHARED.phys_rmb.store(true, Relaxed);
+                    post(WM_APP_RMB, 1);
+                }
+                WM_RBUTTONUP => {
+                    SHARED.phys_rmb.store(false, Relaxed);
+                    post(WM_APP_RMB, 0);
+                }
                 _ => {}
             }
         }
@@ -167,12 +213,7 @@ fn press(button: u8, down: bool) {
 }
 
 fn notify() {
-    let h = SHARED.hwnd.load(Relaxed);
-    if h != 0 {
-        unsafe {
-            PostMessageW(h as _, WM_APP_STATE, 0, 0);
-        }
-    }
+    post(WM_APP_STATE, 0);
 }
 
 /// Точность системного таймера 15.6 мс -> 1 мс.
@@ -237,6 +278,7 @@ fn worker() {
         // ---------- кликаем ли прямо сейчас ----------
         let button = SHARED.button.load(Relaxed);
         let clicking = running
+            && crate::filter::allowed()
             && match trigger {
                 TRIGGER_LMB => {
                     lmb_physically_down()

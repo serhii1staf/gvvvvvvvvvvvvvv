@@ -60,6 +60,12 @@ jobs:
             [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
             [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint d, UIntPtr e);
             [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
+            [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+            [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+            [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int cy, bool r);
+            [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
           }
           "@
           [W]::SetProcessDPIAware() | Out-Null
@@ -68,7 +74,8 @@ jobs:
           function Shot($x, $y, $w, $h, $file) {
             $bmp = New-Object System.Drawing.Bitmap $w, $h
             $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size)
+            $op = [System.Drawing.CopyPixelOperation]([int][System.Drawing.CopyPixelOperation]::SourceCopy -bor [int][System.Drawing.CopyPixelOperation]::CaptureBlt)
+            $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size, $op)
             $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
             $g.Dispose(); $bmp.Dispose()
           }
@@ -90,31 +97,124 @@ jobs:
           $ww = $r.R - $r.L; $wh = $r.B - $r.T
           Write-Host "::notice::Окно запущено: ${ww}x${wh}"
 
+          # координаты внутри окна автокликера (логические, как в main.rs) -> экран
+          $cr = New-Object W+RECT
+          [W]::GetClientRect($h, [ref]$cr) | Out-Null
+          $sc = $cr.R / 380.0
+          function AppPt($lx, $ly) {
+            $pt = New-Object W+POINT
+            $pt.X = [int]($lx * $sc); $pt.Y = [int]($ly * $sc)
+            [W]::ClientToScreen($h, [ref]$pt) | Out-Null
+            return $pt
+          }
+          function ClickAt($x, $y) {
+            [W]::SetCursorPos($x, $y) | Out-Null; Start-Sleep -Milliseconds 120
+            [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60
+            [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 350
+          }
+          function ClickApp($lx, $ly) {
+            [W]::SetForegroundWindow($h) | Out-Null; Start-Sleep -Milliseconds 250
+            $pt = AppPt $lx $ly
+            ClickAt $pt.X $pt.Y
+          }
+          function Tab($i) { ClickApp (22 + 54 + $i * 113) 101 }
+          function AppShot($file) { Shot $r.L $r.T $ww $wh $file }
+
           try {
-            # курсор — на шапку нашего же окна: свои клики окно игнорирует
-            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             $sw = [W]::GetSystemMetrics(0); $sh = [W]::GetSystemMetrics(1)
-            Shot $r.L $r.T $ww $wh "docs/screenshot-off.png"
+            Write-Host "::notice::Экран ${sw}x${sh}, масштаб окна $sc"
+            # «игра» — Блокнот справа от автокликера
+            $np = Start-Process notepad.exe -PassThru
+            Start-Sleep -Seconds 2
+            $np.Refresh()
+            $nh = $np.MainWindowHandle
+            if ($nh -eq [IntPtr]::Zero) { $nh = [W]::FindWindow("Notepad", [NullString]::Value) }
+            $gx = [Math]::Min($r.R + 10, $sw - 300); $gw = $sw - $gx - 10
+            [W]::MoveWindow($nh, $gx, 40, $gw, $sh - 120, $true) | Out-Null
+            $gcx = $gx + [int]($gw / 2); $gcy = 40 + [int](($sh - 120) / 2)
+
+            [W]::SetForegroundWindow($h) | Out-Null
+            Start-Sleep -Milliseconds 400
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-off.png"
             Shot ($sw - 260) ($sh - 160) 260 160 "docs/indicator-off.png"
 
             Press 0x75   # F6 — включить (режим «Держу ЛКМ» по умолчанию)
             Start-Sleep -Milliseconds 800
-            Shot $r.L $r.T $ww $wh "docs/screenshot-armed.png"
+            AppShot "docs/screenshot-armed.png"
             Shot ($sw - 260) ($sh - 160) 260 160 "docs/indicator-on.png"
 
-            [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)   # «пользователь» зажал ЛКМ
+            # «игрок» зажимает ЛКМ в окне игры
+            [W]::SetCursorPos($gcx, $gcy) | Out-Null; Start-Sleep -Milliseconds 150
+            [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
             Start-Sleep -Milliseconds 1500
-            Shot $r.L $r.T $ww $wh "docs/screenshot-on.png"
+            AppShot "docs/screenshot-on.png"
             [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)   # отпустил
             Start-Sleep -Milliseconds 700
-            Shot $r.L $r.T $ww $wh "docs/screenshot-released.png"
+            AppShot "docs/screenshot-released.png"
             if (([W]::GetAsyncKeyState(1) -band 0x8000) -ne 0) {
               Write-Host "::error::После отпускания ЛКМ кнопка осталась зажатой"; exit 1
             }
             Write-Host "::notice::Режим «Держу ЛКМ»: после отпускания кнопка не залипла"
 
+            # ---- зум: круг-прицел на ПКМ ----
+            $lens = [W]::FindWindow("AutoClickerLensHost", [NullString]::Value)
+            [W]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)   # ПКМ вниз
+            Start-Sleep -Milliseconds 700
+            $lens = [W]::FindWindow("AutoClickerLensHost", [NullString]::Value)
+            $vis = ($lens -ne [IntPtr]::Zero) -and [W]::IsWindowVisible($lens)
+            Shot 0 0 $sw $sh "docs/zoom-circle.png"
+            [W]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)   # ПКМ вверх
+            Start-Sleep -Milliseconds 400
+            Press 0x1B   # закрыть контекстное меню Блокнота
+            $hid = -not [W]::IsWindowVisible($lens)
+            if ($vis -and $hid) { Write-Host "::notice::Зум: круг появился на ПКМ и исчез после отпускания" }
+            else { Write-Host "::error::Зум-круг: виден на ПКМ=$vis, скрыт после=$hid"; exit 1 }
+
             Press 0x75   # F6 — выключить
             Start-Sleep -Milliseconds 500
+
+            # ---- вкладки ----
+            Tab 1
+            Start-Sleep -Milliseconds 300
+            AppShot "docs/screenshot-zoom.png"
+
+            # ---- «Где работает»: выбрать окно игры кликом ----
+            Tab 2
+            ClickApp 303 224               # «Выбрать…»
+            Start-Sleep -Milliseconds 300
+            AppShot "docs/screenshot-picking.png"
+            ClickAt $gcx $gcy              # клик по «игре» — запоминается
+            Start-Sleep -Milliseconds 600
+            [W]::SetForegroundWindow($h) | Out-Null
+            Start-Sleep -Milliseconds 400
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Start-Sleep -Milliseconds 200
+            AppShot "docs/screenshot-where.png"
+            $ini = Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw
+            $tline = ($ini -split "`r?`n" | Where-Object { $_ -like 'target=*' }) -join ''
+            if ($tline -match 'notepad') { Write-Host "::notice::Выбор окна игры: $tline" }
+            else { Write-Host "::error::Выбор окна игры не сработал: '$tline'"; exit 1 }
+
+            # ---- зум на весь экран ----
+            Tab 1
+            ClickApp 275 207               # «Весь экран»
+            Press 0x75                     # включить
+            Start-Sleep -Milliseconds 300
+            [W]::SetCursorPos($gcx, $gcy) | Out-Null
+            ClickAt $gcx $gcy              # активировать «игру» (это клик ЛКМ — кликер покликает, не страшно)
+            Start-Sleep -Milliseconds 300
+            [W]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 800
+            Shot 0 0 $sw $sh "docs/zoom-full.png"
+            [W]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 400
+            Press 0x1B
+            Press 0x75                     # выключить
+            Start-Sleep -Milliseconds 300
+            Tab 0
+            Start-Sleep -Milliseconds 300
+            Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue
             "ok=1" >> $env:GITHUB_OUTPUT
           } catch {
             Write-Host "::warning::Скриншоты не получились: $($_.Exception.Message)"

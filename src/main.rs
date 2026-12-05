@@ -1,12 +1,15 @@
 #![windows_subsystem = "windows"]
 //! Автокликер для Windows — окно в «бумажном» стиле.
 //! Rust + чистый Win32/GDI: без браузера, без рантаймов, один маленький exe.
+//! Вкладки: «Кликер», «Зум (ПКМ)», «Где работает».
 
 mod clicker;
+mod filter;
 mod gfx;
 mod indicator;
 mod keys;
 mod settings;
+mod zoom;
 
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
@@ -21,7 +24,7 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use clicker::{SHARED, TRIGGER_HOLD, TRIGGER_LMB, WM_APP_STATE};
+use clicker::{SHARED, TRIGGER_HOLD, TRIGGER_LMB, WM_APP_PICKED, WM_APP_RMB, WM_APP_STATE};
 use gfx::*;
 
 pub const MAX_INTERVAL: u32 = 600_000;
@@ -30,22 +33,38 @@ const CLASS: &str = "AutoClickerPaperWindow";
 
 // логические размеры окна (при 100% масштабе)
 const W: i32 = 380;
-const H: i32 = 652;
+const H: i32 = 644;
 const M: i32 = 22;
 const HEADER: i32 = 74;
+const TAB_Y: i32 = 86;
+const TAB_H: i32 = 30;
 
 const ID_EDIT: usize = 100;
 const TIMER_UI: usize = 1;
 const TIMER_CAPTURE: usize = 2;
+const TIMER_ZOOM: usize = 3;
 
 // кликабельные элементы
-const CHIP0: u32 = 10;
+const TAB0: u32 = 1; // 1..=3
+const CHIP0: u32 = 10; // 10..=15
 const KEYBOX: u32 = 20;
-const TRIG0: u32 = 30;
-const BTN0: u32 = 40;
-const ACT0: u32 = 50;
+const TRIG0: u32 = 30; // 30..=32
+const BTN0: u32 = 40; // 40..=42
+const ACT0: u32 = 50; // 50..=51
 const IND: u32 = 60;
 const START: u32 = 70;
+const ZON: u32 = 80;
+const ZMODE0: u32 = 81; // 81..=82
+const ZLVL0: u32 = 90; // 90..=95
+const ZSIZE0: u32 = 100; // 100..=102
+const ZCROSS: u32 = 110;
+const WHERE0: u32 = 120; // 120..=121
+const PICK: u32 = 130;
+const HIDCUR: u32 = 140;
+
+const TAB_CLICKER: u8 = 0;
+const TAB_ZOOM: u8 = 1;
+const TAB_WHERE: u8 = 2;
 
 const CHIPS: [u32; 6] = [1, 10, 50, 100, 500, 1000];
 
@@ -99,9 +118,12 @@ struct App {
     hover: u32,
     tracking: bool,
     capturing: bool,
+    picking: bool,
     cap_prev: [bool; 256],
+    tab: u8,
     settings: settings::Settings,
     indicator: indicator::Indicator,
+    zoom: zoom::Zoom,
     ticks: u32,
     hand: HCURSOR,
     arrow: HCURSOR,
@@ -163,6 +185,14 @@ fn plural(n: u64, one: &str, few: &str, many: &str) -> String {
     w.to_string()
 }
 
+fn level_label(v: f32) -> String {
+    if v.fract() == 0.0 {
+        format!("{}×", v as i32)
+    } else {
+        format!("{v:.1}×").replace('.', ",")
+    }
+}
+
 impl App {
     fn s(&self, v: i32) -> i32 {
         (v as f32 * self.scale).round() as i32
@@ -170,55 +200,120 @@ impl App {
     fn r(&self, l: i32, t: i32, w: i32, h: i32) -> RECT {
         rect(self.s(l), self.s(t), self.s(l + w), self.s(t + h))
     }
+    fn cols(&self, n: i32, i: usize, y: i32, h: i32) -> RECT {
+        let gap = 6;
+        let w = (W - 2 * M - gap * (n - 1)) / n;
+        self.r(M + i as i32 * (w + gap), y, w, h)
+    }
 
     // ---------- раскладка ----------
+    fn tab_rect(&self, i: usize) -> RECT {
+        let w = (W - 2 * M - 8) / 3;
+        self.r(M + i as i32 * (w + 4), TAB_Y, w, TAB_H)
+    }
+    // вкладка «Кликер»
     fn field_rect(&self) -> RECT {
-        self.r(M, 112, W - 2 * M, 50)
+        self.r(M, 152, W - 2 * M, 50)
     }
     fn chip_rect(&self, i: usize) -> RECT {
-        let w = (W - 2 * M - 5 * 6) / 6;
-        self.r(M + i as i32 * (w + 6), 172, w, 28)
+        self.cols(6, i, 212, 28)
     }
     fn trig_rect(&self, i: usize) -> RECT {
-        let w = (W - 2 * M - 12) / 3;
-        self.r(M + i as i32 * (w + 6), 238, w, 38)
+        self.cols(3, i, 274, 38)
     }
     fn key_rect(&self) -> RECT {
-        self.r(M, 286, 150, 44)
+        self.r(M, 322, 150, 44)
     }
     fn btn_rect(&self, i: usize) -> RECT {
-        let w = (W - 2 * M - 12) / 3;
-        self.r(M + i as i32 * (w + 6), 370, w, 34)
+        self.cols(3, i, 400, 34)
     }
     fn act_rect(&self, i: usize) -> RECT {
-        let w = (W - 2 * M - 6) / 2;
-        self.r(M + i as i32 * (w + 6), 438, w, 34)
+        self.cols(2, i, 466, 34)
+    }
+    // вкладка «Зум»
+    fn zon_rect(&self) -> RECT {
+        self.r(M, 134, W - 2 * M, 22)
+    }
+    fn zmode_rect(&self, i: usize) -> RECT {
+        self.cols(2, i, 188, 38)
+    }
+    fn zlvl_rect(&self, i: usize) -> RECT {
+        self.cols(6, i, 260, 30)
+    }
+    fn zsize_rect(&self, i: usize) -> RECT {
+        self.cols(3, i, 326, 34)
+    }
+    fn zcross_rect(&self) -> RECT {
+        self.r(M, 372, W - 2 * M, 22)
+    }
+    // вкладка «Где работает»
+    fn where_rect(&self, i: usize) -> RECT {
+        self.cols(2, i, 152, 38)
+    }
+    fn prog_rect(&self) -> RECT {
+        self.r(M, 202, W - 2 * M - 118, 44)
+    }
+    fn pick_rect(&self) -> RECT {
+        self.r(W - M - 110, 202, 110, 44)
+    }
+    fn hidcur_rect(&self) -> RECT {
+        self.r(M, 304, W - 2 * M, 22)
     }
     fn ind_rect(&self) -> RECT {
-        self.r(M, 486, W - 2 * M, 22)
+        self.r(M, 388, W - 2 * M, 22)
     }
+    // общее
     fn start_rect(&self) -> RECT {
-        self.r(M, 522, W - 2 * M, 58)
+        self.r(M, 516, W - 2 * M, 58)
     }
 
     fn items(&self) -> Vec<(u32, RECT)> {
-        let mut v = Vec::with_capacity(20);
-        for i in 0..CHIPS.len() {
-            v.push((CHIP0 + i as u32, self.chip_rect(i)));
-        }
+        let mut v = Vec::with_capacity(24);
         for i in 0..3 {
-            v.push((TRIG0 + i as u32, self.trig_rect(i)));
+            v.push((TAB0 + i as u32, self.tab_rect(i)));
         }
-        v.push((KEYBOX, self.key_rect()));
-        for i in 0..3 {
-            v.push((BTN0 + i as u32, self.btn_rect(i)));
-        }
-        if SHARED.trigger.load(Relaxed) != TRIGGER_LMB {
-            for i in 0..2 {
-                v.push((ACT0 + i as u32, self.act_rect(i)));
+        match self.tab {
+            TAB_CLICKER => {
+                for i in 0..CHIPS.len() {
+                    v.push((CHIP0 + i as u32, self.chip_rect(i)));
+                }
+                for i in 0..3 {
+                    v.push((TRIG0 + i as u32, self.trig_rect(i)));
+                }
+                v.push((KEYBOX, self.key_rect()));
+                for i in 0..3 {
+                    v.push((BTN0 + i as u32, self.btn_rect(i)));
+                }
+                if SHARED.trigger.load(Relaxed) != TRIGGER_LMB {
+                    for i in 0..2 {
+                        v.push((ACT0 + i as u32, self.act_rect(i)));
+                    }
+                }
+            }
+            TAB_ZOOM => {
+                v.push((ZON, self.zon_rect()));
+                for i in 0..2 {
+                    v.push((ZMODE0 + i as u32, self.zmode_rect(i)));
+                }
+                for i in 0..zoom::LEVELS.len() {
+                    v.push((ZLVL0 + i as u32, self.zlvl_rect(i)));
+                }
+                if self.settings.zoom_mode == zoom::MODE_CIRCLE {
+                    for i in 0..zoom::SIZES.len() {
+                        v.push((ZSIZE0 + i as u32, self.zsize_rect(i)));
+                    }
+                    v.push((ZCROSS, self.zcross_rect()));
+                }
+            }
+            _ => {
+                for i in 0..2 {
+                    v.push((WHERE0 + i as u32, self.where_rect(i)));
+                }
+                v.push((PICK, self.pick_rect()));
+                v.push((HIDCUR, self.hidcur_rect()));
+                v.push((IND, self.ind_rect()));
             }
         }
-        v.push((IND, self.ind_rect()));
         v.push((START, self.start_rect()));
         v
     }
@@ -248,6 +343,7 @@ impl App {
         );
         SendMessageW(self.edit, WM_SETFONT, self.fonts.num as usize, 1);
         SendMessageW(self.edit, EM_SETMARGINS, EC_LEFTMARGIN as usize, 0);
+        ShowWindow(self.edit, if self.tab == TAB_CLICKER { SW_SHOW } else { SW_HIDE });
     }
 
     unsafe fn set_edit_value(&self, v: u32) {
@@ -265,9 +361,44 @@ impl App {
         self.indicator.update(running(), vis, sc);
     }
 
+    // ---------- зум ----------
+    fn zoom_wanted(&self) -> bool {
+        self.settings.zoom_on
+            && SHARED.phys_rmb.load(Relaxed)
+            && (SHARED.trigger.load(Relaxed) != TRIGGER_LMB || running())
+            && filter::allowed()
+    }
+
+    fn zoom_level(&self) -> f32 {
+        zoom::LEVELS[self.settings.zoom_level.min(zoom::LEVELS.len() - 1)]
+    }
+
+    unsafe fn apply_zoom(&mut self, force: bool) {
+        let want = self.zoom_wanted();
+        if want && (!self.zoom.active || force) {
+            let s = &self.settings;
+            let size = zoom::SIZES[s.zoom_size.min(zoom::SIZES.len() - 1)];
+            let level = self.zoom_level();
+            self.zoom.show(s.zoom_mode, level, size, s.crosshair);
+            SetTimer(self.hwnd, TIMER_ZOOM, 15, None);
+        } else if !want && self.zoom.active {
+            self.zoom.hide();
+            KillTimer(self.hwnd, TIMER_ZOOM);
+        }
+    }
+
     // ---------- действия ----------
     unsafe fn on_click(&mut self, id: u32) {
         match id {
+            TAB0..=3 => {
+                self.tab = (id - TAB0) as u8;
+                if self.capturing {
+                    self.stop_capture();
+                }
+                self.place_edit();
+                self.invalidate();
+                return;
+            }
             CHIP0..=15 => {
                 let v = CHIPS[(id - CHIP0) as usize];
                 SHARED.interval_ms.store(v, Relaxed);
@@ -287,12 +418,43 @@ impl App {
                 self.settings.indicator = !self.settings.indicator;
                 self.refresh_indicator();
             }
+            ZON => self.settings.zoom_on = !self.settings.zoom_on,
+            ZMODE0..=82 => self.settings.zoom_mode = (id - ZMODE0) as u8,
+            ZLVL0..=95 => self.settings.zoom_level = (id - ZLVL0) as usize,
+            ZSIZE0..=102 => self.settings.zoom_size = (id - ZSIZE0) as usize,
+            ZCROSS => self.settings.crosshair = !self.settings.crosshair,
+            WHERE0..=121 => filter::ONLY_TARGET.store(id == WHERE0 + 1, Relaxed),
+            PICK => {
+                self.picking = !self.picking;
+                SHARED.picking.store(self.picking, Relaxed);
+                self.invalidate();
+                return;
+            }
+            HIDCUR => {
+                let v = !filter::HIDDEN_CURSOR_ONLY.load(Relaxed);
+                filter::HIDDEN_CURSOR_ONLY.store(v, Relaxed);
+            }
             START => {
                 SHARED.running.fetch_xor(true, Relaxed);
             }
             _ => return,
         }
         self.save();
+        self.apply_zoom(true);
+        self.invalidate();
+    }
+
+    unsafe fn on_picked(&mut self) {
+        self.picking = false;
+        SHARED.picking.store(false, Relaxed);
+        let (x, y) = (SHARED.pick_x.load(Relaxed), SHARED.pick_y.load(Relaxed));
+        if let Some(name) = filter::ident_at(x, y) {
+            filter::set_target(&name);
+            filter::ONLY_TARGET.store(true, Relaxed);
+            self.save();
+        }
+        // окно игры сейчас на переднем плане — вернём автокликер, чтобы было видно результат
+        SetForegroundWindow(self.hwnd);
         self.invalidate();
     }
 
@@ -387,53 +549,67 @@ impl App {
         text(hdc, txt, r, f, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
-    unsafe fn draw(&self, hdc: HDC, cw: i32) {
+    unsafe fn checkbox(&self, hdc: HDC, id: u32, r: &RECT, txt: &str, on: bool) {
+        let bs = self.s(18);
+        let by = r.top + (r.bottom - r.top - bs) / 2;
+        let bx = rect(r.left, by, r.left + bs, by + bs);
+        card(hdc, &bx, if self.hover == id { CARD_HOVER } else { CARD }, INK, 0);
+        if on {
+            check_mark(hdc, &bx, INK, self.s(2).max(2));
+        }
+        let tr = rect(r.left + bs + self.s(10), r.top, r.right, r.bottom);
+        text(hdc, txt, &tr, self.fonts.body, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    unsafe fn note(&self, hdc: HDC, txt: &str, y: i32, h: i32) {
+        let r = self.r(M, y, W - 2 * M, h);
+        text(hdc, txt, &r, self.fonts.small, INK2, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+
+    unsafe fn draw_tabs(&self, hdc: HDC) {
         let f = &self.fonts;
-        let on = running();
-        let hk = keys::name(SHARED.hotkey.load(Relaxed));
+        let names = ["Кликер", "Зум (ПКМ)", "Где работает"];
+        let base = self.s(TAB_Y + TAB_H);
+        // линия под вкладками
+        fill(hdc, &rect(self.s(M) - self.s(6), base - 1, self.s(W - M) + self.s(6), base), INK3);
+        for (i, n) in names.iter().enumerate() {
+            let r = self.tab_rect(i);
+            let id = TAB0 + i as u32;
+            if self.tab as usize == i {
+                let rr = rect(r.left, r.top, r.right, base);
+                fill(hdc, &rr, CARD);
+                // рамка без нижней стороны
+                fill(hdc, &rect(rr.left, rr.top, rr.right, rr.top + 1), INK);
+                fill(hdc, &rect(rr.left, rr.top, rr.left + 1, rr.bottom), INK);
+                fill(hdc, &rect(rr.right - 1, rr.top, rr.right, rr.bottom), INK);
+                // «загнутый» уголок
+                fill(hdc, &rect(rr.left + 1, rr.top + 1, rr.right - 1, rr.top + self.s(3)), rgb(214, 186, 140));
+                text(hdc, n, &rr, f.body_b, INK, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                let rr = rect(r.left, r.top + self.s(4), r.right, base - 1);
+                let bg = if self.hover == id { rgb(232, 221, 200) } else { rgb(222, 209, 186) };
+                fill(hdc, &rr, bg);
+                frame(hdc, &rr, INK3, 1);
+                text(hdc, n, &rr, f.body, INK2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+        }
+    }
 
-        // ----- шапка (картон) -----
-        text(hdc, "Автокликер", &self.r(M, 12, 240, 36), f.title, KRAFT_INK, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        text(
-            hdc,
-            "кликает за тебя · бумажная версия",
-            &self.r(M + 1, 45, 260, 18),
-            f.sub,
-            rgb(96, 70, 38),
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
-        // штамп состояния
-        let st = self.r(W - M - 78, 20, 78, 30);
-        let sc = if on { RED } else { GREEN };
-        frame(hdc, &st, sc, self.s(2).max(2));
-        let inner = rect(st.left + self.s(4), st.top + self.s(4), st.right - self.s(4), st.bottom - self.s(4));
-        frame(hdc, &inner, sc, 1);
-        text_ex(
-            hdc,
-            if on { "ВКЛ" } else { "ВЫКЛ" },
-            &st,
-            f.stamp,
-            sc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            self.s(2),
-        );
-
-        // ----- интервал -----
-        self.label(hdc, "ИНТЕРВАЛ МЕЖДУ КЛИКАМИ", 92);
+    unsafe fn draw_clicker(&self, hdc: HDC, hk: &str) {
+        let f = &self.fonts;
+        self.label(hdc, "ИНТЕРВАЛ МЕЖДУ КЛИКАМИ", 132);
         let fr = self.field_rect();
         card(hdc, &fr, CARD, INK, self.s(3));
         let unit = rect(fr.right - self.s(64), fr.top, fr.right - self.s(14), fr.bottom);
         text(hdc, "мс", &unit, f.body_b, INK2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         let cur = SHARED.interval_ms.load(Relaxed);
         for (i, v) in CHIPS.iter().enumerate() {
-            let r = self.chip_rect(i);
-            self.option(hdc, CHIP0 + i as u32, &r, &v.to_string(), cur == *v, f.body);
+            self.option(hdc, CHIP0 + i as u32, &self.chip_rect(i), &v.to_string(), cur == *v, f.body);
         }
 
-        // ----- когда кликать -----
         let trig = SHARED.trigger.load(Relaxed);
         let lmb = trig == TRIGGER_LMB;
-        self.label(hdc, "КОГДА КЛИКАТЬ", 218);
+        self.label(hdc, "КОГДА КЛИКАТЬ", 254);
         for (i, t) in ["Держу ЛКМ", "Вкл / выкл", "Держу клавишу"].iter().enumerate() {
             self.option(hdc, TRIG0 + i as u32, &self.trig_rect(i), t, trig == i as u8, f.body);
         }
@@ -448,7 +624,7 @@ impl App {
             card(hdc, &kr, bg, INK, self.s(3));
             let kf = if hk.chars().count() > 7 { f.body_b } else { f.key };
             let tr = rect(kr.left, kr.top, kr.right, kr.bottom - self.s(8));
-            text(hdc, &hk, &tr, kf, INK, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(hdc, hk, &tr, kf, INK, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             let cap = rect(kr.left, kr.bottom - self.s(15), kr.right, kr.bottom - self.s(2));
             text(hdc, "нажми, чтобы сменить", &cap, f.small, INK3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
@@ -464,44 +640,160 @@ impl App {
         let hr = rect(kr.right + self.s(12), kr.top - self.s(1), self.s(W - M), kr.bottom + self.s(2));
         text(hdc, &hint, &hr, f.small, INK2, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
 
-        // ----- кнопка мыши -----
-        self.label(hdc, "КНОПКА МЫШИ", 350);
+        self.label(hdc, "КНОПКА МЫШИ", 380);
         let b = SHARED.button.load(Relaxed);
         for (i, t) in ["Левая", "Правая", "Средняя"].iter().enumerate() {
             self.option(hdc, BTN0 + i as u32, &self.btn_rect(i), t, b == i as u8, f.body);
         }
 
-        // ----- действие -----
-        self.label(hdc, "ЧТО ДЕЛАТЬ", 418);
-        let a = if lmb { 0 } else { SHARED.action.load(Relaxed) };
+        self.label(hdc, "ЧТО ДЕЛАТЬ", 446);
         if lmb {
             // в режиме «Держу ЛКМ» кнопку и так держит пользователь — только клики
-            let r = rect(self.s(M), self.act_rect(0).top, self.s(W - M), self.act_rect(0).bottom);
+            let a0 = self.act_rect(0);
+            let r = rect(self.s(M), a0.top, self.s(W - M), a0.bottom);
             dashed(hdc, &r, LINE);
             text(hdc, "Кликать, пока зажата ЛКМ", &r, f.body, INK2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else {
+            let a = SHARED.action.load(Relaxed);
             self.option(hdc, ACT0, &self.act_rect(0), "Кликать", a == 0, f.body);
             self.option(hdc, ACT0 + 1, &self.act_rect(1), "Зажать и держать", a == 1, f.body);
         }
+    }
 
-        // ----- чекбокс индикатора -----
-        let ir = self.ind_rect();
-        let bs = self.s(18);
-        let by = ir.top + (ir.bottom - ir.top - bs) / 2;
-        let bx = rect(ir.left, by, ir.left + bs, by + bs);
-        card(hdc, &bx, if self.hover == IND { CARD_HOVER } else { CARD }, INK, 0);
-        if self.settings.indicator {
-            check_mark(hdc, &bx, INK, self.s(2).max(2));
+    unsafe fn draw_zoom(&self, hdc: HDC) {
+        let f = &self.fonts;
+        let s = &self.settings;
+        self.checkbox(hdc, ZON, &self.zon_rect(), "Приближать, пока держу правую кнопку", s.zoom_on);
+
+        self.label(hdc, "ВИД", 168);
+        self.option(hdc, ZMODE0, &self.zmode_rect(0), "Круг-прицел", s.zoom_mode == 0, f.body);
+        self.option(hdc, ZMODE0 + 1, &self.zmode_rect(1), "Весь экран", s.zoom_mode == 1, f.body);
+
+        self.label(hdc, "УВЕЛИЧЕНИЕ", 240);
+        for (i, v) in zoom::LEVELS.iter().enumerate() {
+            self.option(hdc, ZLVL0 + i as u32, &self.zlvl_rect(i), &level_label(*v), s.zoom_level == i, f.body);
         }
-        let tr = rect(ir.left + bs + self.s(10), ir.top, ir.right, ir.bottom);
-        text(hdc, "Кружок в правом нижнем углу экрана", &tr, f.body, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        // маленький пример цветов
+
+        let circle = s.zoom_mode == zoom::MODE_CIRCLE;
+        self.label(hdc, "РАЗМЕР КРУГА", 306);
+        if circle {
+            for (i, t) in ["Маленький", "Средний", "Большой"].iter().enumerate() {
+                self.option(hdc, ZSIZE0 + i as u32, &self.zsize_rect(i), t, s.zoom_size == i, f.body);
+            }
+            self.checkbox(hdc, ZCROSS, &self.zcross_rect(), "Перекрестие и точка в центре круга", s.crosshair);
+        } else {
+            let r0 = self.zsize_rect(0);
+            let r = rect(self.s(M), r0.top, self.s(W - M), r0.bottom);
+            dashed(hdc, &r, LINE);
+            text(hdc, "Приближается весь экран целиком", &r, f.body, INK2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+
+        let lmb = SHARED.trigger.load(Relaxed) == TRIGGER_LMB;
+        let when = if lmb { "когда автокликер включён (кнопка ниже)" } else { "когда включён зум" };
+        let txt = format!(
+            "Работает {when}: держишь ПКМ — приближается центр экрана, прицел остаётся на месте. \
+             В играх ставь режим «Оконный без рамки» — эксклюзивный полный экран Windows приблизить не может."
+        );
+        self.note(hdc, &txt, 404, 100);
+    }
+
+    unsafe fn draw_where(&self, hdc: HDC) {
+        let f = &self.fonts;
+        let only = filter::ONLY_TARGET.load(Relaxed);
+        self.label(hdc, "ГДЕ РАБОТАЮТ КЛИКИ И ЗУМ", 132);
+        self.option(hdc, WHERE0, &self.where_rect(0), "Везде", !only, f.body);
+        self.option(hdc, WHERE0 + 1, &self.where_rect(1), "Только в игре", only, f.body);
+
+        let pr = self.prog_rect();
+        let t = filter::target();
+        card(hdc, &pr, if only { CARD } else { rgb(238, 232, 219) }, if only { INK } else { INK3 }, self.s(2));
+        let cap = rect(pr.left + self.s(10), pr.top + self.s(3), pr.right - self.s(6), pr.top + self.s(18));
+        text(hdc, "программа:", &cap, f.small, INK3, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        let nr = rect(pr.left + self.s(10), pr.top + self.s(17), pr.right - self.s(6), pr.bottom - self.s(3));
+        let (name, col) = if t.is_empty() {
+            ("не выбрана".to_string(), if only { RED } else { INK3 })
+        } else {
+            (filter::target_label(), if only { INK } else { INK2 })
+        };
+        text(hdc, &name, &nr, f.body_b, col, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+        let kr = self.pick_rect();
+        if self.picking {
+            card(hdc, &kr, CARD_HOVER, RED, self.s(2));
+            let inner = rect(kr.left + self.s(3), kr.top + self.s(3), kr.right - self.s(3), kr.bottom - self.s(3));
+            dashed(hdc, &inner, RED);
+            text(hdc, "Отмена", &kr, f.body_b, RED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            let hov = self.hover == PICK;
+            card(hdc, &kr, if hov { rgb(28, 25, 21) } else { SEL }, SEL, self.s(2));
+            text(hdc, "Выбрать…", &kr, f.body_b, SEL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        let hint = if self.picking {
+            "Теперь кликни по окну игры — программа запомнится. Этот клик в игру не попадёт."
+        } else if only {
+            "Клики и зум — только когда активно окно этой программы. В остальных окнах мышь как обычно."
+        } else {
+            "«Только в игре» — нажми «Выбрать…» и кликни по окну игры. В других окнах ЛКМ и ПКМ будут как обычно."
+        };
+        let hr = self.r(M, 252, W - 2 * M, 44);
+        text(hdc, hint, &hr, f.small, if self.picking { RED } else { INK2 }, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+
+        self.checkbox(
+            hdc,
+            HIDCUR,
+            &self.hidcur_rect(),
+            "Не кликать, когда виден курсор мыши",
+            filter::HIDDEN_CURSOR_ONLY.load(Relaxed),
+        );
+        self.note(
+            hdc,
+            "В шутерах курсор скрыт, пока целишься, и виден в меню и инвентаре — так клики будут только при стрельбе. Работает не во всех играх.",
+            328,
+            48,
+        );
+
+        // кружок-индикатор
+        let ir = self.ind_rect();
+        self.checkbox(hdc, IND, &ir, "Кружок в правом нижнем углу экрана", self.settings.indicator);
         let tw = text_width(hdc, "Кружок в правом нижнем углу экрана", f.body);
         let cy = (ir.top + ir.bottom) / 2;
-        let x0 = tr.left + tw + self.s(12);
+        let x0 = ir.left + self.s(28) + tw + self.s(12);
         if x0 + self.s(30) < ir.right {
             disc(hdc, x0 + self.s(5), cy, self.s(5), RED, rgb(120, 30, 20));
             disc(hdc, x0 + self.s(20), cy, self.s(5), GREEN, rgb(25, 80, 40));
+        }
+        self.note(hdc, "В окне самого автокликера клики и зум не срабатывают никогда.", 422, 36);
+    }
+
+    unsafe fn draw(&self, hdc: HDC, cw: i32) {
+        let f = &self.fonts;
+        let on = running();
+        let hk = keys::name(SHARED.hotkey.load(Relaxed));
+        let trig = SHARED.trigger.load(Relaxed);
+        let lmb = trig == TRIGGER_LMB;
+
+        // ----- шапка (картон) -----
+        text(hdc, "Автокликер", &self.r(M, 12, 240, 36), f.title, KRAFT_INK, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        text(
+            hdc,
+            "кликает за тебя · бумажная версия",
+            &self.r(M + 1, 45, 260, 18),
+            f.sub,
+            rgb(96, 70, 38),
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
+        let st = self.r(W - M - 78, 20, 78, 30);
+        let sc = if on { RED } else { GREEN };
+        frame(hdc, &st, sc, self.s(2).max(2));
+        let inner = rect(st.left + self.s(4), st.top + self.s(4), st.right - self.s(4), st.bottom - self.s(4));
+        frame(hdc, &inner, sc, 1);
+        text_ex(hdc, if on { "ВКЛ" } else { "ВЫКЛ" }, &st, f.stamp, sc, DT_CENTER | DT_VCENTER | DT_SINGLELINE, self.s(2));
+
+        self.draw_tabs(hdc);
+        match self.tab {
+            TAB_CLICKER => self.draw_clicker(hdc, &hk),
+            TAB_ZOOM => self.draw_zoom(hdc),
+            _ => self.draw_where(hdc),
         }
 
         // ----- большая кнопка -----
@@ -523,34 +815,37 @@ impl App {
             (false, false) => "СТАРТ",
             (false, true) => "СТОП",
         };
-        text_ex(
-            hdc,
-            big,
-            &sr,
-            f.big,
-            SEL_TEXT,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            self.s(5),
-        );
+        text_ex(hdc, big, &sr, f.big, SEL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE, self.s(5));
         let hint2 = if lmb {
-            format!("или {hk} — в любой программе, даже когда окно свёрнуто")
+            if self.settings.zoom_on {
+                format!("{hk} — вкл/выкл в любой программе · ЛКМ — клики · ПКМ — зум")
+            } else {
+                format!("или {hk} — в любой программе, даже когда окно свёрнуто")
+            }
         } else if trig == TRIGGER_HOLD {
             format!("или держи {hk} — в любой программе")
         } else {
             format!("или {hk} — в любой программе, даже свёрнутой")
         };
-        text(hdc, &hint2, &self.r(M, 586, W - 2 * M, 18), f.small, INK2, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(hdc, &hint2, &self.r(M, 580, W - 2 * M, 18), f.small, INK2, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // ----- подвал -----
-        let ly = self.s(614);
+        let ly = self.s(606);
         hline_dotted(hdc, self.s(M), cw - self.s(M), ly, INK3, self.s(4).max(3));
-        let fy = self.s(620);
+        let fy = self.s(612);
         let fh = self.s(24);
         disc(hdc, self.s(M) + self.s(6), fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2);
-        let status = if on && lmb && !clicking() {
-            "Включено · зажми ЛКМ".to_string()
+        let only = filter::ONLY_TARGET.load(Relaxed) && !filter::target().is_empty();
+        let status = if on && !clicking() {
+            if only {
+                format!("Включено · работает в {}", filter::target_label())
+            } else if lmb {
+                "Включено · зажми ЛКМ".to_string()
+            } else {
+                "Включено · пауза".to_string()
+            }
         } else if on {
-            if a == 1 {
+            if !lmb && SHARED.action.load(Relaxed) == 1 {
                 let sec = (clicker::now_ms().saturating_sub(SHARED.started_ms.load(Relaxed))) as f64 / 1000.0;
                 format!("Работает · кнопка зажата {:.1} с", sec).replace('.', ",")
             } else {
@@ -670,6 +965,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             match wp {
                 TIMER_CAPTURE => a.capture_tick(),
+                TIMER_ZOOM => {
+                    a.apply_zoom(false);
+                    let lvl = a.zoom_level();
+                    a.zoom.tick(lvl);
+                }
                 TIMER_UI => {
                     a.ticks = a.ticks.wrapping_add(1);
                     if running() {
@@ -685,7 +985,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_APP_STATE => {
             a.refresh_indicator();
+            a.apply_zoom(false);
             a.invalidate();
+            0
+        }
+        WM_APP_RMB => {
+            a.apply_zoom(false);
+            0
+        }
+        WM_APP_PICKED => {
+            a.on_picked();
             0
         }
         WM_DPICHANGED => {
@@ -705,6 +1014,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_DESTROY => {
+            a.zoom.hide();
             SHARED.running.store(false, Relaxed);
             SHARED.quit.store(true, Relaxed);
             PostQuitMessage(0);
@@ -841,9 +1151,12 @@ fn main() {
             hover: 0,
             tracking: false,
             capturing: false,
+            picking: false,
             cap_prev: [false; 256],
+            tab: TAB_CLICKER,
             settings,
             indicator: indicator::Indicator::new(hinst),
+            zoom: zoom::Zoom::new(hinst),
             ticks: 0,
             hand,
             arrow,

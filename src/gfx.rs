@@ -297,3 +297,66 @@ pub fn dot_pixels(size: i32, color: u32) -> Vec<u32> {
     }
     out
 }
+
+/// Кольцо прицела для круга-зума: premultiplied BGRA, size×size, круг диаметром d по центру.
+/// Внутри круга — прозрачно (там картинка лупы), кроме тонкого перекрестия и точки.
+pub fn scope_pixels(size: i32, d: i32, crosshair: bool) -> Vec<u32> {
+    let mut out = vec![0u32; (size * size) as usize];
+    let c = size as f32 / 2.0;
+    let r = d as f32 / 2.0;
+    let ring = (d as f32 / 70.0).max(3.0); // толщина тёмного кольца
+    let line = (d as f32 / 320.0).max(1.2); // толщина линий перекрестия
+    let gap = r * 0.10;
+    let len = r * 0.62;
+    let dot = (d as f32 / 160.0).max(1.8);
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32 + 0.5 - c;
+            let fy = y as f32 + 0.5 - c;
+            let dist = (fx * fx + fy * fy).sqrt();
+            // (alpha, r, g, b) слоями снизу вверх
+            let mut a = 0.0f32;
+            let (mut cr, mut cg, mut cb) = (0.0f32, 0.0f32, 0.0f32);
+            let mut over = |la: f32, lr: f32, lg: f32, lb: f32| {
+                if la <= 0.0 {
+                    return;
+                }
+                let na = la + a * (1.0 - la);
+                if na > 0.0 {
+                    cr = (lr * la + cr * a * (1.0 - la)) / na;
+                    cg = (lg * la + cg * a * (1.0 - la)) / na;
+                    cb = (lb * la + cb * a * (1.0 - la)) / na;
+                }
+                a = na;
+            };
+            // мягкая тень снаружи кольца
+            let sh = ((r + ring + 6.0 - dist) / 6.0).clamp(0.0, 1.0) * ((dist - r).max(0.0) / 1.0).clamp(0.0, 1.0);
+            over(sh * 0.35, 0.0, 0.0, 0.0);
+            // тёмное кольцо (по краю круга, чуть заходит внутрь)
+            let inner = r - ring * 0.6;
+            let outer = r + ring * 0.4;
+            let ra = ((dist - inner + 0.5).clamp(0.0, 1.0)) * ((outer - dist + 0.5).clamp(0.0, 1.0));
+            over(ra * 0.95, 22.0, 20.0, 17.0);
+            // тонкая светлая окантовка снаружи
+            let la = (1.0 - ((dist - (outer + 0.8)).abs() / 0.9)).clamp(0.0, 1.0);
+            over(la * 0.55, 243.0, 237.0, 224.0);
+            if crosshair && dist < inner {
+                let ax = fx.abs();
+                let ay = fy.abs();
+                // горизонталь
+                let h = (line / 2.0 + 0.5 - ay).clamp(0.0, 1.0) * ((ax - gap).clamp(0.0, 1.0)) * ((len - ax).clamp(0.0, 1.0));
+                // вертикаль
+                let v = (line / 2.0 + 0.5 - ax).clamp(0.0, 1.0) * ((ay - gap).clamp(0.0, 1.0)) * ((len - ay).clamp(0.0, 1.0));
+                let l = h.max(v);
+                over(l * 0.85, 15.0, 15.0, 15.0);
+                // красная точка
+                let da = (dot + 0.5 - dist).clamp(0.0, 1.0);
+                over(da, 226.0, 48.0, 36.0);
+            }
+            let to = |v: f32| v.round().clamp(0.0, 255.0) as u32;
+            out[(y * size + x) as usize] =
+                to(a * 255.0) << 24 | to(cr * a) << 16 | to(cg * a) << 8 | to(cb * a);
+        }
+    }
+    out
+}
