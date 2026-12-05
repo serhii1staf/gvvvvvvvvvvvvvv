@@ -209,7 +209,7 @@ impl Zoom {
     pub unsafe fn tick(&mut self, level: f32) {
         if self.active && self.active_mode == MODE_CIRCLE && !self.mag.is_null() {
             self.update_source(level);
-            InvalidateRect(self.mag, null_mut(), 1);
+            InvalidateRect(self.mag, null_mut(), 0);
         }
     }
 
