@@ -74,8 +74,7 @@ jobs:
           function Shot($x, $y, $w, $h, $file) {
             $bmp = New-Object System.Drawing.Bitmap $w, $h
             $g = [System.Drawing.Graphics]::FromImage($bmp)
-            $op = [System.Drawing.CopyPixelOperation]([int][System.Drawing.CopyPixelOperation]::SourceCopy -bor [int][System.Drawing.CopyPixelOperation]::CaptureBlt)
-            $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size, $op)
+            $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size)
             $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
             $g.Dispose(); $bmp.Dispose()
           }
