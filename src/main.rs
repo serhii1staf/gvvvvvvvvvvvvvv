@@ -1191,6 +1191,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         a.refresh_indicator();
                     }
                     a.apply_color();
+                    // ПКМ зажата, а зум ещё не показан (например, окно игры активировалось этим же нажатием)
+                    if SHARED.phys_rmb.load(Relaxed) && !a.zoom.active {
+                        a.apply_zoom(false);
+                    }
                     if a.ticks % 20 == 1 {
                         a.detect_game();
                     }

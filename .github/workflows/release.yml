@@ -169,19 +169,6 @@ jobs:
             if (($q1 - $q0) -lt 8) { Write-Host "::error::Опрос раз в кадр (как в Roblox) заметил мало кликов: $($q1 - $q0) (сообщений: $($c1 - $c0))"; exit 1 }
             Write-Host "::notice::Держу ЛКМ: за 1,5 с сообщений $($c1 - $c0), а опрос раз в кадр (как в Roblox) заметил $($q1 - $q0) кликов; кнопка не залипла"
 
-            # ---- 1б. контроль: старый способ (игровые клики выкл) — игра, опрашивающая кнопку раз в кадр, клики не видит ----
-            ClickApp 40 522                # снять «Игровые клики»
-            [W]::SetCursorPos($gcx, $gcy) | Out-Null; Start-Sleep -Milliseconds 150
-            $cA = GameClicks; $qA = GamePolled
-            [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-            Start-Sleep -Milliseconds 1500
-            [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-            Start-Sleep -Milliseconds 500
-            $cB = GameClicks; $qB = GamePolled
-            Write-Host "::notice::Контроль, старый способ (как в 2.2): сообщений $($cB - $cA), а опрос раз в кадр заметил $($qB - $qA) — вот почему Roblox не засчитывал"
-            ClickApp 40 522                # вернуть «Игровые клики»
-            $c1 = GameClicks; $q1 = GamePolled
-
             # ---- 2. ПКМ (круг-зум) + ЛКМ -> клики проходят СКВОЗЬ круг ----
             [W]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)   # ПКМ вниз
             Start-Sleep -Milliseconds 600

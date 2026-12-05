@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, PostMessageW, SetWindowsHookExW, HC_ACTION, MSG, MSLLHOOKSTRUCT,
@@ -222,6 +222,15 @@ fn reclick(button: u8) {
     send(&[mouse(u), mouse(d)]);
 }
 
+/// Сдвиг мыши на dx пикселей (туда и сразу обратно — на глаз не видно, прицел не сбивается).
+fn nudge(dx: i32) {
+    let mut i = mouse(MOUSEEVENTF_MOVE);
+    unsafe {
+        i.Anonymous.mi.dx = dx;
+    }
+    send(&[i]);
+}
+
 fn press(button: u8, down: bool) {
     let (d, u) = flags_for(button);
     send(&[mouse(if down { d } else { u })]);
@@ -370,10 +379,14 @@ fn worker() {
                     std::thread::sleep(gap);
                     // если пользователь за это время отпустил ЛКМ — обратно не зажимаем
                     if lmb_physically_down() && SHARED.running.load(Relaxed) {
+                        nudge(1); // Roblox засчитывает клик по кнопкам интерфейса только после движения мыши
                         press(0, true);
+                        nudge(-1);
                     }
                 } else {
+                    nudge(1);
                     press(button, true);
+                    nudge(-1);
                     std::thread::sleep(gap);
                     press(button, false);
                 }
