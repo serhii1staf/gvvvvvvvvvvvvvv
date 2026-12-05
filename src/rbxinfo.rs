@@ -31,6 +31,35 @@ pub struct Info {
     pub playing: u64,
     pub visits: u64,
     pub icon: Option<Img>,
+    // ---- подробно (страница внутри приложения) ----
+    pub about: String,
+    pub joined: String,
+    pub friends: u64,
+    pub followers: u64,
+    pub following: u64,
+    pub avatar_full: Option<Img>,
+    pub game_about: String,
+    pub max_players: u64,
+    pub favorites: u64,
+    pub up_votes: u64,
+    pub down_votes: u64,
+    pub updated: String,
+    pub genre: String,
+    pub thumb: Option<Img>,
+}
+
+/// "2006-02-27T21:06:40.3Z" → "27.02.2006"
+fn date_ru(iso: &str) -> String {
+    let d: Vec<&str> = iso.get(..10).unwrap_or("").split('-').collect();
+    if d.len() == 3 {
+        format!("{}.{}.{}", d[2], d[1], d[0])
+    } else {
+        String::new()
+    }
+}
+
+fn count(url: &str) -> u64 {
+    get_json(url).and_then(|j| j.get("count")?.as_u64()).unwrap_or(0)
 }
 
 pub static INFO: Mutex<Option<Info>> = Mutex::new(None);
@@ -244,11 +273,19 @@ fn fetch_user(info: &mut Info, id: u64) -> bool {
     if let Some(j) = get_json(&format!("https://users.roblox.com/v1/users/{id}")) {
         info.user_name = j.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
         info.display = j.get("displayName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        info.about = j.get("description").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        info.joined = date_ru(j.get("created").and_then(|v| v.as_str()).unwrap_or(""));
     } else {
         ok = false;
     }
     info.avatar = thumb(&format!(
         "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={id}&size=150x150&format=Png&isCircular=false"
+    ));
+    info.friends = count(&format!("https://friends.roblox.com/v1/users/{id}/friends/count"));
+    info.followers = count(&format!("https://friends.roblox.com/v1/users/{id}/followers/count"));
+    info.following = count(&format!("https://friends.roblox.com/v1/users/{id}/followings/count"));
+    info.avatar_full = thumb(&format!(
+        "https://thumbnails.roblox.com/v1/users/avatar?userIds={id}&size=420x420&format=Png&isCircular=false"
     ));
     ok && info.avatar.is_some()
 }
@@ -270,12 +307,31 @@ fn fetch_game(info: &mut Info, mut universe: u64, place: u64) -> bool {
             info.creator = g.pointer("/creator/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
             info.playing = g.get("playing").and_then(|v| v.as_u64()).unwrap_or(0);
             info.visits = g.get("visits").and_then(|v| v.as_u64()).unwrap_or(0);
+            info.game_about = g.get("description").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            info.max_players = g.get("maxPlayers").and_then(|v| v.as_u64()).unwrap_or(0);
+            info.favorites = g.get("favoritedCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            info.updated = date_ru(g.get("updated").and_then(|v| v.as_str()).unwrap_or(""));
+            info.genre = g.get("genre").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if info.place_id == 0 {
                 info.place_id = g.get("rootPlaceId").and_then(|v| v.as_u64()).unwrap_or(0);
             }
             ok = true;
         }
     }
+    if let Some(j) = get_json(&format!("https://games.roblox.com/v1/games/votes?universeIds={universe}")) {
+        info.up_votes = j.pointer("/data/0/upVotes").and_then(|v| v.as_u64()).unwrap_or(0);
+        info.down_votes = j.pointer("/data/0/downVotes").and_then(|v| v.as_u64()).unwrap_or(0);
+    }
+    info.thumb = get_json(&format!(
+        "https://thumbnails.roblox.com/v1/games/multiget/thumbnails?universeIds={universe}&countPerUniverse=1&defaults=true&size=768x432&format=Png&isCircular=false"
+    ))
+    .and_then(|j| {
+        let t = j.pointer("/data/0/thumbnails/0")?;
+        if t.get("state")?.as_str()? != "Completed" {
+            return None;
+        }
+        decode_image(&get(t.get("imageUrl")?.as_str()?)?)
+    });
     info.icon = thumb(&format!(
         "https://thumbnails.roblox.com/v1/games/icons?universeIds={universe}&size=150x150&format=Png&isCircular=false"
     ));
@@ -330,6 +386,8 @@ pub fn spawn(hwnd: isize) {
                     info.place_id = st.place_id;
                     info.game_name.clear();
                     info.icon = None;
+                    info.thumb = None;
+                    info.game_about.clear();
                 }
                 if fetch_game(&mut info, st.universe_id, st.place_id) {
                     game_done = key;

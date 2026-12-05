@@ -37,6 +37,8 @@ pub struct Settings {
     /// свой прицел
     pub xh: crate::xhair::Look,
     pub xh_img: String,
+    /// умный подбор: следить за нагрузкой в реальном времени
+    pub smart_live: bool,
 }
 
 fn path() -> Option<PathBuf> {
@@ -58,6 +60,7 @@ pub fn load() -> Settings {
         dark: false,
         xh: crate::xhair::Look { style: 0, color: 0, size: 1, img_ver: 0 },
         xh_img: String::new(),
+        smart_live: true,
     };
     let Some(p) = path() else { return s };
     let Ok(text) = std::fs::read_to_string(p) else { return s };
@@ -114,6 +117,7 @@ pub fn load() -> Settings {
             ("dvr_off", Some(n)) => s.dvr_off = n != 0,
             ("fix_white", Some(n)) => s.fix_white = n != 0,
             ("dark", Some(n)) => s.dark = n != 0,
+            ("smart_live", Some(n)) => s.smart_live = n != 0,
             ("turbo", Some(n)) => SHARED.turbo.store(n != 0, Relaxed),
             ("xh_style", Some(n)) if n <= 4 => s.xh.style = n as u8,
             ("xh_color", Some(n)) if n <= 5 => s.xh.color = n as u8,
@@ -139,7 +143,7 @@ pub fn save(s: &Settings) {
          rb_renderer={}\r\nrb_nodpi={}\r\nrb_light={}\r\nrb_fullscreen={}\r\n\
          boost_prio={}\r\nboost_bg={}\r\nboost_power={}\r\nboost_min={}\r\n\
          gpu_high={}\r\ndvr_off={}\r\ndvr_prev={}\r\nfix_white={}\r\ndark={}\r\nturbo={}\r\n\
-         xh_style={}\r\nxh_color={}\r\nxh_size={}\r\nxh_img={}\r\n\
+         xh_style={}\r\nxh_color={}\r\nxh_size={}\r\nxh_img={}\r\nsmart_live={}\r\n\
          target={}\r\n",
         SHARED.interval_ms.load(Relaxed),
         SHARED.hotkey.load(Relaxed),
@@ -180,6 +184,7 @@ pub fn save(s: &Settings) {
         s.xh.color,
         s.xh.size,
         s.xh_img,
+        s.smart_live as u8,
         filter::target(),
     );
     let _ = std::fs::write(p, text);
