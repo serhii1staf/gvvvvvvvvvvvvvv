@@ -12,6 +12,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
@@ -117,8 +120,11 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
         if ms.dwExtraInfo != MAGIC {
             match wp as u32 {
                 WM_LBUTTONDOWN => {
-                    if SHARED.picking.swap(false, Relaxed) {
-                        // выбор окна игры: запоминаем точку, сам клик «съедаем»
+                    // выбор окна игры. Клики по панели задач / рабочему столу (переключение на игру)
+                    // и по самому автокликеру пропускаем как обычно — ждём клик именно по игре.
+                    if SHARED.picking.load(Relaxed) && crate::filter::pick_kind(ms.pt.x, ms.pt.y) == 0 {
+                        SHARED.picking.store(false, Relaxed);
+                        // запоминаем точку, сам клик «съедаем» (чтобы не выстрелить)
                         SHARED.pick_x.store(ms.pt.x, Relaxed);
                         SHARED.pick_y.store(ms.pt.y, Relaxed);
                         SWALLOW_UP.store(true, Relaxed);
@@ -152,6 +158,8 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
 /// Отдельный поток с хуком и своим циклом сообщений (хуку нужен быстрый отклик).
 pub fn spawn_hook() {
     let _ = std::thread::Builder::new().name("mouse-hook".into()).spawn(|| unsafe {
+        // хук стоит на пути КАЖДОГО движения мыши — он должен отвечать мгновенно, даже когда игра грузит CPU
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let h = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), GetModuleHandleW(null_mut()), 0);
         SHARED.hook_ok.store(!h.is_null(), Relaxed);
         let mut msg: MSG = std::mem::zeroed();
@@ -231,6 +239,9 @@ pub fn spawn() -> std::thread::JoinHandle<()> {
 }
 
 fn worker() {
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     let mut was_running = false;
     let mut was_clicking = false;
     let mut clicking_mode = TRIGGER_TOGGLE; // в каком режиме шла текущая серия

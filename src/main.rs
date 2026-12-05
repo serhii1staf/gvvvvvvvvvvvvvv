@@ -358,7 +358,16 @@ impl App {
     unsafe fn refresh_indicator(&mut self) {
         let vis = self.settings.indicator;
         let sc = self.scale;
-        self.indicator.update(running(), vis, sc);
+        // 🟢 выключено · 🔴 включено и работает · 🟡 включено, но здесь пауза (не та программа / курсор)
+        let color = if !running() {
+            GREEN
+        } else {
+            match filter::check() {
+                filter::Why::Other(_) | filter::Why::Cursor => AMBER,
+                _ => RED,
+            }
+        };
+        self.indicator.update(color, vis, sc);
     }
 
     // ---------- зум ----------
@@ -453,8 +462,6 @@ impl App {
             filter::ONLY_TARGET.store(true, Relaxed);
             self.save();
         }
-        // окно игры сейчас на переднем плане — вернём автокликер, чтобы было видно результат
-        SetForegroundWindow(self.hwnd);
         self.invalidate();
     }
 
@@ -692,7 +699,7 @@ impl App {
         let when = if lmb { "когда автокликер включён (кнопка ниже)" } else { "когда включён зум" };
         let txt = format!(
             "Работает, {when}: держишь ПКМ — приближается центр экрана, прицел остаётся на месте. \
-             В играх ставь режим «Оконный без рамки» — эксклюзивный полный экран Windows приблизить не может."
+             «Весь экран» почти не нагружает ПК, круг — тяжелее. Игру ставь в режим «Оконный без рамки»."
         );
         self.note(hdc, &txt, 404, 100);
     }
@@ -762,7 +769,12 @@ impl App {
             disc(hdc, x0 + self.s(5), cy, self.s(5), RED, rgb(120, 30, 20));
             disc(hdc, x0 + self.s(20), cy, self.s(5), GREEN, rgb(25, 80, 40));
         }
-        self.note(hdc, "В окне самого автокликера клики и зум не срабатывают никогда.", 422, 36);
+        self.note(
+            hdc,
+            "Кружок жёлтый — включено, но сейчас пауза (не та программа или виден курсор). В окне автокликера клики и зум не работают никогда.",
+            422,
+            50,
+        );
     }
 
     unsafe fn draw(&self, hdc: HDC, cw: i32) {
@@ -837,12 +849,13 @@ impl App {
         disc(hdc, self.s(M) + self.s(6), fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2);
         let only = filter::ONLY_TARGET.load(Relaxed) && !filter::target().is_empty();
         let status = if on && !clicking() {
-            if only {
-                format!("Включено · работает в {}", filter::target_label())
-            } else if lmb {
-                "Включено · зажми ЛКМ".to_string()
-            } else {
-                "Включено · пауза".to_string()
+            match filter::check() {
+                filter::Why::Other(n) if !n.is_empty() => format!("Пауза · сейчас {n}, а не игра"),
+                filter::Why::Other(_) => "Пауза · игра не выбрана".to_string(),
+                filter::Why::Cursor => "Пауза · виден курсор (меню)".to_string(),
+                _ if only => format!("Включено · работает в {}", filter::target_label()),
+                _ if lmb => "Включено · зажми ЛКМ".to_string(),
+                _ => "Включено · пауза".to_string(),
             }
         } else if on {
             if !lmb && SHARED.action.load(Relaxed) == 1 {
@@ -928,6 +941,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             SetFocus(hwnd);
             let id = a.hit(x_of(lp), y_of(lp));
+            if a.picking && id != PICK {
+                a.picking = false;
+                SHARED.picking.store(false, Relaxed);
+                a.invalidate();
+            }
             if a.capturing && id != KEYBOX {
                 a.stop_capture();
             }
@@ -975,7 +993,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if running() {
                         a.invalidate();
                     }
-                    if a.ticks % 10 == 0 {
+                    if running() || a.ticks % 10 == 0 {
                         a.refresh_indicator();
                     }
                 }

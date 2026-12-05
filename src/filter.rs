@@ -106,26 +106,40 @@ struct Cache {
     ver: u32,
     ours: bool,
     matches: bool,
+    name: String,
 }
 
 thread_local! {
-    static CACHE: RefCell<Cache> = const { RefCell::new(Cache { hwnd: -1, ver: 0, ours: false, matches: false }) };
+    static CACHE: RefCell<Cache> = const { RefCell::new(Cache { hwnd: -1, ver: 0, ours: false, matches: false, name: String::new() }) };
 }
 
 pub fn cursor_visible() -> bool {
     unsafe {
         let mut ci: CURSORINFO = std::mem::zeroed();
         ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
-        GetCursorInfo(&mut ci) != 0 && (ci.flags & CURSOR_SHOWING) != 0
+        // многие игры «прячут» курсор, ставя пустой (hCursor = NULL), а флаг SHOWING оставляют
+        GetCursorInfo(&mut ci) != 0 && (ci.flags & CURSOR_SHOWING) != 0 && !ci.hCursor.is_null()
     }
 }
 
-/// Можно ли сейчас кликать / зумить. Дёшево: тяжёлая часть кэшируется по активному окну.
-pub fn allowed() -> bool {
+/// Почему нельзя кликать прямо сейчас.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Why {
+    Ok,
+    /// активно окно самого автокликера
+    Ours,
+    /// активна другая программа, а выбрана игра
+    Other(String),
+    /// виден курсор мыши (меню / инвентарь)
+    Cursor,
+}
+
+/// Подробная проверка. Дёшево: тяжёлая часть кэшируется по активному окну.
+pub fn check() -> Why {
     let fg = unsafe { GetForegroundWindow() };
     let ver = TARGET_VER.load(Relaxed);
     let only = ONLY_TARGET.load(Relaxed);
-    let (ours, matches) = CACHE.with(|c| {
+    let (ours, matches, name) = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.hwnd != fg as isize || c.ver != ver {
             c.hwnd = fg as isize;
@@ -133,23 +147,51 @@ pub fn allowed() -> bool {
             if fg.is_null() {
                 c.ours = false;
                 c.matches = false;
+                c.name = String::new();
             } else {
                 let (pid, id) = ident(fg);
                 c.ours = pid == unsafe { GetCurrentProcessId() };
                 let t = target();
                 c.matches = !t.is_empty() && id.eq_ignore_ascii_case(&t);
+                c.name = id;
             }
         }
-        (c.ours, c.matches)
+        (c.ours, c.matches, if only && !c.matches { c.name.clone() } else { String::new() })
     });
     if ours {
-        return false; // в окне самого автокликера — никогда
+        return Why::Ours; // в окне самого автокликера — никогда
     }
     if only && !matches {
-        return false;
+        return Why::Other(name);
     }
     if HIDDEN_CURSOR_ONLY.load(Relaxed) && cursor_visible() {
-        return false;
+        return Why::Cursor;
     }
-    true
+    Why::Ok
+}
+
+pub fn allowed() -> bool {
+    check() == Why::Ok
+}
+
+/// Для выбора окна игры кликом: 0 — обычная программа, 1 — наше окно, 2 — панель задач / рабочий стол.
+pub fn pick_kind(x: i32, y: i32) -> u8 {
+    unsafe {
+        let w = WindowFromPoint(POINT { x, y });
+        if w.is_null() {
+            return 2;
+        }
+        let root = GetAncestor(w, GA_ROOT);
+        let root = if root.is_null() { w } else { root };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(root, &mut pid);
+        if pid == GetCurrentProcessId() {
+            return 1;
+        }
+        match class_name(root).as_str() {
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW" | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland" | "XamlExplorerHostIslandWindow" | "Windows.UI.Core.CoreWindow" => 2,
+            _ => 0,
+        }
+    }
 }

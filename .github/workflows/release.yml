@@ -122,15 +122,16 @@ jobs:
           try {
             $sw = [W]::GetSystemMetrics(0); $sh = [W]::GetSystemMetrics(1)
             Write-Host "::notice::Экран ${sw}x${sh}, масштаб окна $sc"
-            # «игра» — Блокнот справа от автокликера
-            $np = Start-Process notepad.exe -PassThru
-            Start-Sleep -Seconds 2
-            $np.Refresh()
-            $nh = $np.MainWindowHandle
-            if ($nh -eq [IntPtr]::Zero) { $nh = [W]::FindWindow("Notepad", [NullString]::Value) }
-            $gx = [Math]::Min($r.R + 10, $sw - 300); $gw = $sw - $gx - 10
-            [W]::MoveWindow($nh, $gx, 40, $gw, $sh - 120, $true) | Out-Null
-            $gcx = $gx + [int]($gw / 2); $gcy = 40 + [int](($sh - 120) / 2)
+            # автокликер — к левому краю, «игра» (окно, считающее клики) — справа, под центром экрана
+            [W]::MoveWindow($h, 0, 20, $ww, $wh, $true) | Out-Null
+            Start-Sleep -Milliseconds 300
+            [W]::GetWindowRect($h, [ref]$r) | Out-Null
+            $cnt = Join-Path $env:TEMP 'game_clicks.txt'
+            $gx = $ww + 8; $gw = $sw - $gx - 8; $gh = $sh - 90
+            $game = Start-Process pwsh -ArgumentList '-NoProfile', '-File', '.github\ci\game.ps1', $gx, 20, $gw, $gh, $cnt -PassThru
+            Start-Sleep -Seconds 4
+            $gcx = [int]($sw / 2); $gcy = [int]($sh / 2)   # центр экрана — там же и круг зума
+            function GameClicks { [int](Get-Content $cnt -Raw) }
 
             [W]::SetForegroundWindow($h) | Out-Null
             Start-Sleep -Milliseconds 400
@@ -143,32 +144,39 @@ jobs:
             AppShot "docs/screenshot-armed.png"
             Shot ($sw - 260) ($sh - 160) 260 160 "docs/indicator-on.png"
 
-            # «игрок» зажимает ЛКМ в окне игры
+            # ---- 1. держу ЛКМ в игре -> клики доходят до игры ----
             [W]::SetCursorPos($gcx, $gcy) | Out-Null; Start-Sleep -Milliseconds 150
+            $c0 = GameClicks
             [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
             Start-Sleep -Milliseconds 1500
             AppShot "docs/screenshot-on.png"
             [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)   # отпустил
             Start-Sleep -Milliseconds 700
             AppShot "docs/screenshot-released.png"
+            $c1 = GameClicks
             if (([W]::GetAsyncKeyState(1) -band 0x8000) -ne 0) {
               Write-Host "::error::После отпускания ЛКМ кнопка осталась зажатой"; exit 1
             }
-            Write-Host "::notice::Режим «Держу ЛКМ»: после отпускания кнопка не залипла"
+            if (($c1 - $c0) -lt 10) { Write-Host "::error::До игры дошло мало кликов: $($c1 - $c0)"; exit 1 }
+            Write-Host "::notice::Держу ЛКМ: до игры дошло $($c1 - $c0) кликов за 1,5 с, кнопка не залипла"
 
-            # ---- зум: круг-прицел на ПКМ ----
-            $lens = [W]::FindWindow("AutoClickerLensHost", [NullString]::Value)
+            # ---- 2. ПКМ (круг-зум) + ЛКМ -> клики проходят СКВОЗЬ круг ----
             [W]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)   # ПКМ вниз
-            Start-Sleep -Milliseconds 700
+            Start-Sleep -Milliseconds 600
             $lens = [W]::FindWindow("AutoClickerLensHost", [NullString]::Value)
             $vis = ($lens -ne [IntPtr]::Zero) -and [W]::IsWindowVisible($lens)
+            [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 1500
             Shot 0 0 $sw $sh "docs/zoom-circle.png"
+            [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 300
             [W]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)   # ПКМ вверх
-            Start-Sleep -Milliseconds 400
-            Press 0x1B   # закрыть контекстное меню Блокнота
+            Start-Sleep -Milliseconds 500
+            $c2 = GameClicks
             $hid = -not [W]::IsWindowVisible($lens)
-            if ($vis -and $hid) { Write-Host "::notice::Зум: круг появился на ПКМ и исчез после отпускания" }
-            else { Write-Host "::error::Зум-круг: виден на ПКМ=$vis, скрыт после=$hid"; exit 1 }
+            if (-not ($vis -and $hid)) { Write-Host "::error::Зум-круг: виден на ПКМ=$vis, скрыт после=$hid"; exit 1 }
+            if (($c2 - $c1) -lt 10) { Write-Host "::error::Во время зума до игры дошло мало кликов: $($c2 - $c1)"; exit 1 }
+            Write-Host "::notice::Зум-круг: появился и исчез; во время зума до игры дошло $($c2 - $c1) кликов"
 
             Press 0x75   # F6 — выключить
             Start-Sleep -Milliseconds 500
@@ -178,13 +186,15 @@ jobs:
             Start-Sleep -Milliseconds 300
             AppShot "docs/screenshot-zoom.png"
 
-            # ---- «Где работает»: выбрать окно игры кликом ----
+            # ---- 3. «Где работает»: выбрать игру кликом (клик по игре не должен дойти) ----
             Tab 2
             ClickApp 303 224               # «Выбрать…»
             Start-Sleep -Milliseconds 300
             AppShot "docs/screenshot-picking.png"
-            ClickAt $gcx $gcy              # клик по «игре» — запоминается
+            $c3 = GameClicks
+            ClickAt $gcx $gcy              # клик по «игре» — запоминается и «съедается»
             Start-Sleep -Milliseconds 600
+            $c4 = GameClicks
             [W]::SetForegroundWindow($h) | Out-Null
             Start-Sleep -Milliseconds 400
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
@@ -192,28 +202,63 @@ jobs:
             AppShot "docs/screenshot-where.png"
             $ini = Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw
             $tline = ($ini -split "`r?`n" | Where-Object { $_ -like 'target=*' }) -join ''
-            if ($tline -match 'notepad') { Write-Host "::notice::Выбор окна игры: $tline" }
+            if ($tline -match 'pwsh') { Write-Host "::notice::Выбор окна игры: $tline (клик выбора до игры не дошёл: $($c4 - $c3))" }
             else { Write-Host "::error::Выбор окна игры не сработал: '$tline'"; exit 1 }
 
-            # ---- зум на весь экран ----
+            # ---- 4. «Только в игре»: в окне автокликера и вне игры — пауза (жёлтый кружок) ----
+            Press 0x75                     # включить
+            Start-Sleep -Milliseconds 400
+            [W]::SetCursorPos($gcx, $gcy) | Out-Null
+            $c5 = GameClicks
+            [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)   # клик активирует игру, дальше — клики
+            Start-Sleep -Milliseconds 1200
+            [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 400
+            $c6 = GameClicks
+            if (($c6 - $c5) -lt 8) { Write-Host "::error::«Только в игре»: в самой игре мало кликов: $($c6 - $c5)"; exit 1 }
+            Write-Host "::notice::«Только в игре»: в выбранной игре кликает ($($c6 - $c5))"
+            # активируем «чужую» программу — консоль раннера (окно pwsh тестов — тоже pwsh, поэтому берём проводник)
+            $ex = Start-Process explorer.exe -ArgumentList $env:TEMP -PassThru
+            Start-Sleep -Seconds 3
+            $exw = [W]::FindWindow("CabinetWClass", [NullString]::Value)
+            if ($exw -ne [IntPtr]::Zero) {
+              [W]::MoveWindow($exw, 0, 0, 380, 300, $true) | Out-Null
+              [W]::SetForegroundWindow($exw) | Out-Null
+              Start-Sleep -Milliseconds 800
+              Shot ($sw - 260) ($sh - 160) 260 160 "docs/indicator-paused.png"
+              [W]::PostMessage($exw, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+            }
+            Press 0x75                     # выключить
+            Start-Sleep -Milliseconds 300
+
+            # ---- 5. зум на весь экран + клики ----
             Tab 1
             ClickApp 275 207               # «Весь экран»
             Press 0x75                     # включить
             Start-Sleep -Milliseconds 300
             [W]::SetCursorPos($gcx, $gcy) | Out-Null
-            ClickAt $gcx $gcy              # активировать «игру» (это клик ЛКМ — кликер покликает, не страшно)
+            ClickAt $gcx $gcy              # активировать «игру»
             Start-Sleep -Milliseconds 300
             [W]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)
-            Start-Sleep -Milliseconds 800
+            Start-Sleep -Milliseconds 500
+            $c7 = GameClicks
+            [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 1200
             Shot 0 0 $sw $sh "docs/zoom-full.png"
+            [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 300
             [W]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)
             Start-Sleep -Milliseconds 400
-            Press 0x1B
+            $c8 = GameClicks
+            if (($c8 - $c7) -lt 8) { Write-Host "::error::Зум «весь экран»: до игры дошло мало кликов: $($c8 - $c7)"; exit 1 }
+            Write-Host "::notice::Зум «весь экран»: во время зума до игры дошло $($c8 - $c7) кликов"
             Press 0x75                     # выключить
             Start-Sleep -Milliseconds 300
+            Tab 1
+            ClickApp 101 207               # вернуть «Круг-прицел»
             Tab 0
             Start-Sleep -Milliseconds 300
-            Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue
+            Stop-Process -Id $game.Id -Force -ErrorAction SilentlyContinue
             "ok=1" >> $env:GITHUB_OUTPUT
           } catch {
             Write-Host "::warning::Скриншоты не получились: $($_.Exception.Message)"

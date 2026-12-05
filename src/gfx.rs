@@ -24,6 +24,8 @@ pub const RED_HOVER: u32 = rgb(170, 42, 28);
 pub const GREEN: u32 = rgb(46, 140, 72);
 pub const GREEN_HOVER: u32 = rgb(36, 120, 60);
 pub const KRAFT_INK: u32 = rgb(74, 52, 26);
+/// «включено, но здесь не работает» (не та программа / виден курсор)
+pub const AMBER: u32 = rgb(236, 172, 32);
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
