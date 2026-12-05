@@ -1,4 +1,4 @@
-//! Простой HTTPS GET через WinHTTP (встроен в Windows — без лишних библиотек и без OpenSSL).
+//! HTTPS-запросы через WinHTTP (встроен в Windows — без лишних библиотек и без OpenSSL).
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -20,6 +20,21 @@ impl Drop for H {
 
 /// GET https://host/path → тело ответа (только при коде 200). Максимум 4 МБ.
 pub fn get(url: &str) -> Option<Vec<u8>> {
+    match request("GET", url, &[], None, 8000) {
+        Some((200, body)) => Some(body),
+        _ => None,
+    }
+}
+
+/// POST JSON → (код ответа, тело). `headers` — строки вида "Authorization: Bearer …".
+pub fn post_json(url: &str, headers: &[String], body: &serde_json::Value, timeout_ms: u32) -> Option<(u32, Vec<u8>)> {
+    let mut h: Vec<String> = headers.to_vec();
+    h.push("Content-Type: application/json".into());
+    request("POST", url, &h, Some(body.to_string().as_bytes()), timeout_ms)
+}
+
+/// Любой HTTPS-запрос через WinHTTP → (код ответа, тело до 4 МБ).
+pub fn request(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, timeout_ms: u32) -> Option<(u32, Vec<u8>)> {
     let rest = url.strip_prefix("https://")?;
     let (host, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -34,20 +49,30 @@ pub fn get(url: &str) -> Option<Vec<u8>> {
                 return None;
             }
         }
-        WinHttpSetTimeouts(s.0, 5000, 5000, 8000, 8000);
+        let t = timeout_ms as i32;
+        WinHttpSetTimeouts(s.0, 5000, 5000, t, t);
         let h = wide(host);
         let c = H(WinHttpConnect(s.0, h.as_ptr(), 443, 0));
         if c.0.is_null() {
             return None;
         }
-        let verb = wide("GET");
+        let verb = wide(method);
         let p = wide(path);
         let r = H(WinHttpOpenRequest(c.0, verb.as_ptr(), p.as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE));
         if r.0.is_null() {
             return None;
         }
-        let hdr = wide("Accept: application/json, image/png, */*\r\n");
-        if WinHttpSendRequest(r.0, hdr.as_ptr(), u32::MAX, null(), 0, 0, 0) == 0 {
+        let mut hs = String::from("Accept: application/json, image/png, */*\r\n");
+        for x in headers {
+            hs.push_str(x);
+            hs.push_str("\r\n");
+        }
+        let hdr = wide(&hs);
+        let (bp, bl) = match body {
+            Some(b) => (b.as_ptr() as *const c_void, b.len() as u32),
+            None => (null(), 0),
+        };
+        if WinHttpSendRequest(r.0, hdr.as_ptr(), u32::MAX, bp, bl, bl, 0) == 0 {
             return None;
         }
         if WinHttpReceiveResponse(r.0, null_mut()) == 0 {
@@ -63,15 +88,12 @@ pub fn get(url: &str) -> Option<Vec<u8>> {
             &mut len,
             null_mut(),
         );
-        if code != 200 {
-            return None;
-        }
         let mut out = Vec::new();
         let mut buf = vec![0u8; 16 * 1024];
         loop {
             let mut n = 0u32;
             if WinHttpReadData(r.0, buf.as_mut_ptr() as _, buf.len() as u32, &mut n) == 0 {
-                return None;
+                break;
             }
             if n == 0 {
                 break;
@@ -81,7 +103,7 @@ pub fn get(url: &str) -> Option<Vec<u8>> {
                 return None;
             }
         }
-        Some(out)
+        Some((code, out))
     }
 }
 

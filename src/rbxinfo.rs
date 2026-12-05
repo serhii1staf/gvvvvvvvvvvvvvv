@@ -46,6 +46,136 @@ pub struct Info {
     pub updated: String,
     pub genre: String,
     pub thumb: Option<Img>,
+    // ---- сервер ----
+    /// какой лог читаем (для проверки) и запущен ли Roblox
+    pub log_file: String,
+    pub joined_at: String,
+    pub server_ip: String,
+    pub server_loc: String,
+    pub server_ping: u32,
+    pub server_fps: f32,
+    pub server_players: u64,
+    pub server_max: u64,
+    /// 0 — нет данных, 1 — ищу, 2 — нашёл, 3 — не нашёл в открытом списке
+    pub server_state: u8,
+    pub faces: Vec<Img>,
+}
+
+/// Код страны → по-русски (самые частые места серверов Roblox).
+fn country_ru(c: &str) -> String {
+    match c {
+        "DE" => "Германия",
+        "NL" => "Нидерланды",
+        "FR" => "Франция",
+        "GB" => "Великобритания",
+        "PL" => "Польша",
+        "US" => "США",
+        "CA" => "Канада",
+        "SG" => "Сингапур",
+        "JP" => "Япония",
+        "IN" => "Индия",
+        "AU" => "Австралия",
+        "BR" => "Бразилия",
+        "HK" => "Гонконг",
+        "SE" => "Швеция",
+        "NO" => "Норвегия",
+        "FI" => "Финляндия",
+        "ES" => "Испания",
+        "IT" => "Италия",
+        "UA" => "Украина",
+        "RU" => "Россия",
+        "TR" => "Турция",
+        "KR" => "Корея",
+        "MX" => "Мексика",
+        "ZA" => "ЮАР",
+        "AE" => "ОАЭ",
+        _ => c,
+    }
+    .to_string()
+}
+
+/// Город сервера по IP (ipinfo.io — бесплатно, без ключа; так же делает Bloxstrap).
+fn locate(ip: &str) -> String {
+    let Some(j) = get_json(&format!("https://ipinfo.io/{ip}/json")) else { return String::new() };
+    let city = j.get("city").and_then(|v| v.as_str()).unwrap_or("");
+    let country = country_ru(j.get("country").and_then(|v| v.as_str()).unwrap_or(""));
+    match (city.is_empty(), country.is_empty()) {
+        (false, false) => format!("{city}, {country}"),
+        (true, false) => country,
+        (false, true) => city.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Ищем свой сервер в открытом списке серверов игры (по jobId): пинг, FPS сервера, игроки, аватарки.
+/// Ники и профили других игроков Roblox в этом списке не отдаёт — только картинки-аватарки.
+fn fetch_server(info: &mut Info, place: u64, job: &str) -> bool {
+    let mut cursor = String::new();
+    for _page in 0..12 {
+        let url = format!(
+            "https://games.roblox.com/v1/games/{place}/servers/Public?limit=100&excludeFullGames=false{}",
+            if cursor.is_empty() { String::new() } else { format!("&cursor={cursor}") }
+        );
+        let Some(j) = get_json(&url) else { return false };
+        if let Some(list) = j.get("data").and_then(|d| d.as_array()) {
+            if let Some(sv) = list.iter().find(|sv| sv.get("id").and_then(|v| v.as_str()) == Some(job)) {
+                info.server_ping = sv.get("ping").and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+                info.server_fps = sv.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                info.server_players = sv.get("playing").and_then(|v| v.as_u64()).unwrap_or(0);
+                info.server_max = sv.get("maxPlayers").and_then(|v| v.as_u64()).unwrap_or(0);
+                let tokens: Vec<String> = sv
+                    .get("playerTokens")
+                    .and_then(|t| t.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(24).collect())
+                    .unwrap_or_default();
+                info.faces = faces(&tokens);
+                return true;
+            }
+        }
+        match j.get("nextPageCursor").and_then(|v| v.as_str()) {
+            Some(c) if !c.is_empty() => cursor = c.to_string(),
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Аватарки игроков сервера по токенам (thumbnails batch).
+fn faces(tokens: &[String]) -> Vec<Img> {
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let req: Vec<serde_json::Value> = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            serde_json::json!({
+                "requestId": format!("{i}"),
+                "token": t,
+                "type": "AvatarHeadShot",
+                "size": "48x48",
+                "format": "png",
+                "isCircular": false
+            })
+        })
+        .collect();
+    let Some((200, body)) = crate::net::post_json("https://thumbnails.roblox.com/v1/batch", &[], &serde_json::Value::Array(req), 10000)
+    else {
+        return Vec::new();
+    };
+    let Ok(j) = serde_json::from_slice::<serde_json::Value>(&body) else { return Vec::new() };
+    let mut out = Vec::new();
+    if let Some(list) = j.get("data").and_then(|d| d.as_array()) {
+        for d in list {
+            if d.get("state").and_then(|v| v.as_str()) != Some("Completed") {
+                continue;
+            }
+            if let Some(img) = d.get("imageUrl").and_then(|v| v.as_str()).and_then(get).and_then(|b| decode_image(&b)) {
+                out.push(img);
+            }
+        }
+    }
+    out
 }
 
 /// "2006-02-27T21:06:40.3Z" → "27.02.2006"
@@ -85,24 +215,52 @@ struct LogState {
     universe_id: u64,
     job_id: String,
     in_game: bool,
+    /// время (из лога, UTC) последнего входа/выхода — по нему выбираем «живой» лог
+    last_event: String,
+    /// когда зашли на этот сервер (UTC из лога)
+    joined_at: String,
+    /// внешний адрес сервера (UDMUX) — по нему город сервера
+    server_ip: String,
 }
 
-fn logs_dir() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Roblox").join("logs"))
+/// Папки с логами: обычный Roblox и Roblox из Microsoft Store.
+fn logs_dirs() -> Vec<(PathBuf, bool)> {
+    let mut v = Vec::new();
+    let Some(la) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return v };
+    v.push((la.join("Roblox").join("logs"), false));
+    if let Ok(rd) = std::fs::read_dir(la.join("Packages")) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().to_uppercase().starts_with("ROBLOXCORPORATION.ROBLOX") {
+                v.push((e.path().join("LocalState").join("logs"), true));
+            }
+        }
+    }
+    v
+}
+
+/// Точное время файла: Windows обновляет время в списке папки с опозданием, пока Roblox держит лог
+/// открытым, поэтому спрашиваем сам файл и берём max(создан, изменён).
+fn file_time(p: &PathBuf) -> std::time::SystemTime {
+    let m = std::fs::metadata(p);
+    let a = m.as_ref().ok().and_then(|m| m.modified().ok());
+    let b = m.as_ref().ok().and_then(|m| m.created().ok());
+    a.max(b).unwrap_or(std::time::UNIX_EPOCH)
 }
 
 /// Логи игрока, новые первыми.
 fn player_logs() -> Vec<PathBuf> {
-    let Some(dir) = logs_dir() else { return Vec::new() };
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut v: Vec<(std::time::SystemTime, PathBuf)> = rd
-        .flatten()
-        .filter(|e| {
+    let mut v: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for (dir, store) in logs_dirs() {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_lowercase();
-            n.contains("player") && n.ends_with(".log")
-        })
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
+            if !n.ends_with(".log") || !(store || n.contains("player")) {
+                continue;
+            }
+            let p = e.path();
+            v.push((file_time(&p), p));
+        }
+    }
     v.sort_by(|a, b| b.0.cmp(&a.0));
     v.into_iter().map(|(_, p)| p).collect()
 }
@@ -111,6 +269,16 @@ fn digits_after(s: &str, key: &str) -> Option<u64> {
     let i = s.find(key)? + key.len();
     let d: String = s[i..].chars().skip_while(|c| *c == ' ').take_while(|c| c.is_ascii_digit()).collect();
     d.parse().ok()
+}
+
+/// "2025-01-05T12:00:00.123Z,1.23,abcd,6 [FLog::…" → "2025-01-05T12:00:00.123Z"
+fn stamp(line: &str) -> &str {
+    let t = line.split(',').next().unwrap_or("");
+    if t.len() >= 19 && t.starts_with("20") && t.as_bytes().get(10) == Some(&b'T') {
+        t
+    } else {
+        ""
+    }
 }
 
 fn parse_line(st: &mut LogState, line: &str) {
@@ -127,6 +295,19 @@ fn parse_line(st: &mut LogState, line: &str) {
         }
         st.universe_id = 0;
         st.in_game = true;
+        st.server_ip.clear();
+        let t = stamp(line);
+        if !t.is_empty() {
+            st.last_event = t.to_string();
+            st.joined_at = t.to_string();
+        }
+    } else if line.contains("UDMUX Address = ") {
+        if let Some(a) = line.find("UDMUX Address = ") {
+            let ip: String = line[a + 16..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            if ip.split('.').count() == 4 {
+                st.server_ip = ip;
+            }
+        }
     } else if line.contains("game_join_loadtime") || line.contains("universeid:") {
         if let Some(u) = digits_after(line, "universeid:") {
             st.universe_id = u;
@@ -134,11 +315,29 @@ fn parse_line(st: &mut LogState, line: &str) {
         if let Some(u) = digits_after(line, "userid:") {
             st.user_id = u;
         }
+        // загрузка игры завершилась — значит, мы точно в игре (на случай, если строку входа не увидели)
+        if line.contains("game_join_loadtime") && st.place_id != 0 {
+            st.in_game = true;
+        }
+        if let Some(p) = digits_after(line, "placeid:") {
+            if st.place_id == 0 {
+                st.place_id = p;
+            }
+        }
+    } else if line.contains("[FLog::Network] serverId:") || line.contains("Replicator created") {
+        // соединение с сервером установлено
+        if st.place_id != 0 {
+            st.in_game = true;
+        }
     } else if line.contains("leaveUGCGameInternal") || line.contains("Time to disconnect replication data") {
         st.in_game = false;
+        let t = stamp(line);
+        if !t.is_empty() {
+            st.last_event = t.to_string();
+        }
     } else if st.user_id == 0 {
         // запасной вариант: в логе приложения id встречается как userId / UserId
-        for key in ["userId=", "\"userId\":", "UserId:"] {
+        for key in ["userId=", "\"userId\":", "UserId:", "userid:"] {
             if let Some(u) = digits_after(line, key) {
                 if u > 0 {
                     st.user_id = u;
@@ -151,64 +350,130 @@ fn parse_line(st: &mut LogState, line: &str) {
 
 /// Читаем лог по мере дописывания (только новые байты — почти без нагрузки).
 struct Tail {
-    path: Option<PathBuf>,
+    path: PathBuf,
     pos: u64,
     carry: String,
     st: LogState,
 }
 
 impl Tail {
+    fn new(path: PathBuf) -> Tail {
+        Tail { path, pos: 0, carry: String::new(), st: LogState::default() }
+    }
+    fn poll(&mut self) {
+        let Ok(mut f) = std::fs::File::open(&self.path) else { return };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.pos {
+            self.pos = 0;
+            self.st = LogState::default();
+        }
+        // очень большой лог — читаем только последние 32 МБ
+        if self.pos == 0 && len > 32 << 20 {
+            self.pos = len - (32 << 20);
+        }
+        if len > self.pos && f.seek(SeekFrom::Start(self.pos)).is_ok() {
+            let mut buf = Vec::with_capacity((len - self.pos) as usize);
+            if f.take(len - self.pos).read_to_end(&mut buf).is_ok() {
+                self.pos += buf.len() as u64;
+                let text = std::mem::take(&mut self.carry) + &String::from_utf8_lossy(&buf);
+                let mut lines: Vec<&str> = text.split('\n').collect();
+                let last = lines.pop().unwrap_or("");
+                for l in lines {
+                    parse_line(&mut self.st, l);
+                }
+                self.carry = last.to_string();
+            }
+        }
+    }
+}
+
+/// Следим сразу за несколькими свежими логами (Roblox иногда пишет несколько) и берём тот,
+/// где последнее событие входа/выхода самое новое.
+struct Logs {
+    tails: Vec<Tail>,
+    user_id: u64,
+    pub file: String,
+}
+
+impl Logs {
     fn poll(&mut self) -> LogState {
         let logs = player_logs();
-        let Some(newest) = logs.first().cloned() else { return self.st.clone() };
-        if self.path.as_ref() != Some(&newest) {
-            // новый запуск Roblox: начинаем новый файл, id пользователя помним
-            let user = self.st.user_id;
-            self.path = Some(newest.clone());
-            self.pos = 0;
-            self.carry.clear();
-            self.st = LogState { user_id: user, ..Default::default() };
-            // если в старых логах был id, а в новом его ещё нет
-            if user == 0 {
-                for old in logs.iter().skip(1).take(6) {
+        let fresh: Vec<PathBuf> = logs.iter().take(3).cloned().collect();
+        self.tails.retain(|t| fresh.contains(&t.path));
+        for p in &fresh {
+            if !self.tails.iter().any(|t| &t.path == p) {
+                self.tails.push(Tail::new(p.clone()));
+            }
+        }
+        for t in self.tails.iter_mut() {
+            t.poll();
+        }
+        if self.user_id == 0 {
+            // id игрока: из свежих логов, иначе — из старых
+            self.user_id = fresh
+                .iter()
+                .filter_map(|p| self.tails.iter().find(|t| &t.path == p))
+                .map(|t| t.st.user_id)
+                .find(|u| *u != 0)
+                .unwrap_or(0);
+            if self.user_id == 0 {
+                for old in logs.iter().skip(3).take(6) {
                     if let Ok(t) = std::fs::read(old) {
                         let mut s = LogState::default();
                         for l in String::from_utf8_lossy(&t).lines() {
                             parse_line(&mut s, l);
                         }
                         if s.user_id != 0 {
-                            self.st.user_id = s.user_id;
+                            self.user_id = s.user_id;
                             break;
                         }
                     }
                 }
             }
-        }
-        if let Ok(mut f) = std::fs::File::open(&newest) {
-            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-            if len < self.pos {
-                self.pos = 0;
-            }
-            // очень большой лог — читаем только последние 8 МБ
-            if self.pos == 0 && len > 8 << 20 {
-                self.pos = len - (8 << 20);
-            }
-            if len > self.pos && f.seek(SeekFrom::Start(self.pos)).is_ok() {
-                let mut buf = Vec::with_capacity((len - self.pos) as usize);
-                if f.take(len - self.pos).read_to_end(&mut buf).is_ok() {
-                    self.pos += buf.len() as u64;
-                    let text = std::mem::take(&mut self.carry) + &String::from_utf8_lossy(&buf);
-                    let mut lines: Vec<&str> = text.split('\n').collect();
-                    let last = lines.pop().unwrap_or("");
-                    for l in lines {
-                        parse_line(&mut self.st, l);
-                    }
-                    self.carry = last.to_string();
-                }
+        } else if let Some(u) = self.tails.iter().map(|t| t.st.user_id).find(|u| *u != 0 && *u != self.user_id) {
+            // зашёл с другого аккаунта
+            if fresh.first().and_then(|p| self.tails.iter().find(|t| &t.path == p)).map(|t| t.st.user_id) == Some(u) {
+                self.user_id = u;
             }
         }
-        self.st.clone()
+        let best = self
+            .tails
+            .iter()
+            .filter(|t| !t.st.last_event.is_empty())
+            .max_by(|a, b| a.st.last_event.cmp(&b.st.last_event))
+            .or_else(|| fresh.first().and_then(|p| self.tails.iter().find(|t| &t.path == p)));
+        let mut st = best.map(|t| t.st.clone()).unwrap_or_default();
+        self.file = best
+            .and_then(|t| t.path.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if st.user_id == 0 {
+            st.user_id = self.user_id;
+        }
+        st
     }
+}
+
+/// "2025-01-05T12:00:00.123Z" → секунды с 1970 (UTC)
+fn epoch_of(iso: &str) -> Option<u64> {
+    let n = |a: usize, b: usize| iso.get(a..b)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, s) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
+    // дни от 1970-01-01 (алгоритм Хиннанта)
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let t = days * 86400 + h * 3600 + mi * 60 + s;
+    (t > 0).then_some(t as u64)
+}
+
+/// Сколько секунд прошло с момента из лога.
+pub fn since(iso: &str) -> Option<u64> {
+    let t = epoch_of(iso)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    now.checked_sub(t)
 }
 
 // ---------------- API Roblox ----------------
@@ -354,7 +619,10 @@ fn publish(info: &Info) {
 pub fn spawn(hwnd: isize) {
     HWND.store(hwnd, Relaxed);
     let _ = std::thread::Builder::new().name("rbxinfo".into()).spawn(|| {
-        let mut tail = Tail { path: None, pos: 0, carry: String::new(), st: LogState::default() };
+        let mut logs = Logs { tails: Vec::new(), user_id: 0, file: String::new() };
+        let mut server_done = String::new();
+        let mut server_retry = Instant::now();
+        let mut ip_done = String::new();
         let mut info = Info::default();
         let mut user_done = 0u64;
         let mut game_done: (u64, u64) = (0, 0);
@@ -363,13 +631,50 @@ pub fn spawn(hwnd: isize) {
         let mut refresh = Instant::now();
         let mut first = true;
         loop {
-            let st = tail.poll();
+            let mut st = logs.poll();
+            // Roblox закрыт — значит, точно не в игре (лог мог оборваться без строки выхода)
+            if !crate::boost::roblox_running() {
+                st.in_game = false;
+            }
             let mut changed = first;
             first = false;
-            if st.in_game != info.in_game || st.job_id != info.job_id {
+            if logs.file != info.log_file {
+                info.log_file = logs.file.clone();
+                changed = true;
+            }
+            if st.in_game != info.in_game || st.job_id != info.job_id || st.joined_at != info.joined_at {
                 info.in_game = st.in_game;
                 info.job_id = st.job_id.clone();
+                info.joined_at = st.joined_at.clone();
+                if !st.in_game {
+                    info.server_state = 0;
+                    info.faces.clear();
+                }
                 changed = true;
+            }
+            // город сервера
+            if st.in_game && !st.server_ip.is_empty() && st.server_ip != ip_done {
+                ip_done = st.server_ip.clone();
+                info.server_ip = st.server_ip.clone();
+                info.server_loc = locate(&st.server_ip);
+                changed = true;
+            }
+            // свой сервер в списке серверов игры (раз при входе и раз в 2 минуты)
+            if st.in_game && st.place_id != 0 && !st.job_id.is_empty() && Instant::now() >= server_retry {
+                let new = st.job_id != server_done;
+                if new {
+                    info.server_state = 1;
+                    info.faces.clear();
+                    publish(&info);
+                }
+                let ok = fetch_server(&mut info, st.place_id, &st.job_id);
+                info.server_state = if ok { 2 } else { 3 };
+                server_done = st.job_id.clone();
+                server_retry = Instant::now() + Duration::from_secs(if ok { 120 } else { 300 });
+                changed = true;
+            }
+            if st.job_id != server_done && !st.job_id.is_empty() {
+                server_retry = Instant::now();
             }
             if st.user_id != 0 && st.user_id != user_done && Instant::now() >= retry_user {
                 info.user_id = st.user_id;
