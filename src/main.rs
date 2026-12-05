@@ -16,6 +16,7 @@ use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETMARGINS, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -802,7 +803,7 @@ fn main() {
         );
         SendMessageW(edit, EM_LIMITTEXT, 6, 0);
 
-        let app = Box::new(App {
+        let boxed = Box::new(App {
             hwnd,
             edit,
             scale,
@@ -820,7 +821,7 @@ fn main() {
             hand,
             arrow,
         });
-        APP.store(Box::into_raw(app), Relaxed);
+        APP.store(Box::into_raw(boxed), Relaxed);
         let a = app().unwrap();
         a.place_edit();
         a.set_edit_value(SHARED.interval_ms.load(Relaxed));
