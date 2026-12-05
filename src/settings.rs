@@ -24,6 +24,19 @@ pub struct Settings {
     pub boost_power: bool,
     /// сворачивать автокликер, когда запускается игра
     pub boost_min: bool,
+    /// FPS: Roblox на мощной видеокарте (ноутбуки с двумя видеокартами)
+    pub gpu_high: bool,
+    /// FPS: выключить фоновую запись Xbox Game Bar
+    pub dvr_off: bool,
+    /// как было до нас (чтобы вернуть): "GameDVR_Enabled,AppCaptureEnabled"
+    pub dvr_prev: String,
+    /// чинить белый экран после сворачивания игры
+    pub fix_white: bool,
+    /// тёмная тема
+    pub dark: bool,
+    /// свой прицел
+    pub xh: crate::xhair::Look,
+    pub xh_img: String,
 }
 
 fn path() -> Option<PathBuf> {
@@ -38,6 +51,13 @@ pub fn load() -> Settings {
         boost_bg: true,
         boost_power: true,
         boost_min: false,
+        gpu_high: true,
+        dvr_off: false,
+        dvr_prev: String::new(),
+        fix_white: true,
+        dark: false,
+        xh: crate::xhair::Look { style: 0, color: 0, size: 1, img_ver: 0 },
+        xh_img: String::new(),
     };
     let Some(p) = path() else { return s };
     let Ok(text) = std::fs::read_to_string(p) else { return s };
@@ -47,6 +67,14 @@ pub fn load() -> Settings {
         let v = v.trim();
         if k == "target" {
             filter::set_target(v);
+            continue;
+        }
+        if k == "xh_img" {
+            s.xh_img = v.to_string();
+            continue;
+        }
+        if k == "dvr_prev" {
+            s.dvr_prev = v.to_string();
             continue;
         }
         let n = v.parse::<u32>().ok();
@@ -82,6 +110,14 @@ pub fn load() -> Settings {
             ("boost_bg", Some(n)) => s.boost_bg = n != 0,
             ("boost_power", Some(n)) => s.boost_power = n != 0,
             ("boost_min", Some(n)) => s.boost_min = n != 0,
+            ("gpu_high", Some(n)) => s.gpu_high = n != 0,
+            ("dvr_off", Some(n)) => s.dvr_off = n != 0,
+            ("fix_white", Some(n)) => s.fix_white = n != 0,
+            ("dark", Some(n)) => s.dark = n != 0,
+            ("turbo", Some(n)) => SHARED.turbo.store(n != 0, Relaxed),
+            ("xh_style", Some(n)) if n <= 4 => s.xh.style = n as u8,
+            ("xh_color", Some(n)) if n <= 5 => s.xh.color = n as u8,
+            ("xh_size", Some(n)) if n <= 2 => s.xh.size = n as u8,
             ("only_target", Some(n)) => filter::ONLY_TARGET.store(n != 0, Relaxed),
             ("hidden_cursor", Some(n)) => filter::HIDDEN_CURSOR_ONLY.store(n != 0, Relaxed),
             _ => {}
@@ -102,6 +138,8 @@ pub fn save(s: &Settings) {
          rb_quality={}\r\nrb_textures={}\r\nrb_msaa={}\r\nrb_grass={}\r\nrb_sky={}\r\nrb_detail={}\r\n\
          rb_renderer={}\r\nrb_nodpi={}\r\nrb_light={}\r\nrb_fullscreen={}\r\n\
          boost_prio={}\r\nboost_bg={}\r\nboost_power={}\r\nboost_min={}\r\n\
+         gpu_high={}\r\ndvr_off={}\r\ndvr_prev={}\r\nfix_white={}\r\ndark={}\r\nturbo={}\r\n\
+         xh_style={}\r\nxh_color={}\r\nxh_size={}\r\nxh_img={}\r\n\
          target={}\r\n",
         SHARED.interval_ms.load(Relaxed),
         SHARED.hotkey.load(Relaxed),
@@ -132,6 +170,16 @@ pub fn save(s: &Settings) {
         s.boost_bg as u8,
         s.boost_power as u8,
         s.boost_min as u8,
+        s.gpu_high as u8,
+        s.dvr_off as u8,
+        s.dvr_prev,
+        s.fix_white as u8,
+        s.dark as u8,
+        SHARED.turbo.load(Relaxed) as u8,
+        s.xh.style,
+        s.xh.color,
+        s.xh.size,
+        s.xh_img,
         filter::target(),
     );
     let _ = std::fs::write(p, text);

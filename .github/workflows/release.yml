@@ -92,6 +92,13 @@ jobs:
           Copy-Item C:\Windows\System32\PING.EXE (Join-Path $rbv 'RobloxPlayerBeta.exe')
           $rbjson = Join-Path $rbv 'ClientSettings\ClientAppSettings.json'
           [IO.File]::WriteAllText($rbjson, '{ "FFlagUserOwnFlag": "True" }')
+          # лог Roblox (как его пишет сам Roblox): официальный аккаунт Roblox (id 1) зашёл в Crossroads (place 1818)
+          $rblogs = Join-Path $env:LOCALAPPDATA 'Roblox\logs'
+          New-Item -ItemType Directory -Force $rblogs | Out-Null
+          [IO.File]::WriteAllLines((Join-Path $rblogs '0.650.0.6500000_20261205T100000Z_Player_CI000_last.log'), [string[]]@(
+            "2026-12-05T10:00:00.000Z,0.000000,1a2b,6 [FLog::Output] ! Joining game '11111111-2222-3333-4444-555555555555' place 1818 at 10.0.0.1",
+            "2026-12-05T10:00:05.000Z,0.000000,1a2b,6 [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:1818, universeid:0, userid:1"
+          ))
 
           $p = Start-Process target\release\AutoClicker.exe -PassThru
           Start-Sleep -Seconds 4
@@ -341,6 +348,36 @@ jobs:
               Write-Host "::error::«Максимум FPS» записал не те флаги: $($j -replace '\s+', ' ')"; exit 1
             }
             Write-Host "::notice::«Максимум FPS»: $($j -replace '\s+', ' ')"
+
+            # ---- 6б. вкладка «Прицел» и тёмная тема (Roblox ещё «запущен» — видна карточка с аватаркой) ----
+            Tab 5
+            ClickApp 749 135                               # прицел «Круг»
+            ClickApp 434 207                               # цвет «Зелёный»
+            Start-Sleep -Milliseconds 500
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Start-Sleep -Milliseconds 300
+            AppShot "docs/screenshot-crosshair.png"
+            $xw = [W]::FindWindow("AutoClickerCrosshair", [NullString]::Value)
+            $xvis = ($xw -ne [IntPtr]::Zero) -and [W]::IsWindowVisible($xw)
+            Shot ([int]($sw / 2) - 160) ([int]($sh / 2) - 110) 320 220 "docs/crosshair-screen.png"
+            if (-not $xvis) { Write-Host "::error::Прицел поверх экрана не показался"; exit 1 }
+            Write-Host "::notice::Свой прицел: окно поверх экрана показано"
+            ClickApp 810 35                                # тёмная тема
+            Start-Sleep -Milliseconds 400
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-dark-crosshair.png"
+            Tab 4
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Start-Sleep -Milliseconds 300
+            AppShot "docs/screenshot-dark-fps.png"
+            Tab 0
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Start-Sleep -Milliseconds 300
+            AppShot "docs/screenshot-dark.png"
+            ClickApp 810 35                                # обратно светлая
+            Tab 5
+            ClickApp 329 135                               # прицел «Выкл»
+            Start-Sleep -Milliseconds 300
 
             # ---- 7. вкладка «FPS»: ускорение и перезапуск Roblox ----
             Tab 4

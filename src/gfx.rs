@@ -7,25 +7,210 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
 }
 
-// ---- палитра «бумага / картон / чернила» ----
-pub const PAPER: (u8, u8, u8) = (243, 237, 224);
+// ---- палитра «бумага / картон / чернила»: светлая и тёмная тема ----
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// Тёмная тема включена.
+pub static DARK: AtomicBool = AtomicBool::new(false);
+
+pub fn dark() -> bool {
+    DARK.load(Relaxed)
+}
+
+macro_rules! themed {
+    ($($(#[$m:meta])* $name:ident = $light:expr, $dark:expr;)*) => {
+        $(
+            $(#[$m])*
+            #[allow(non_snake_case)]
+            #[inline]
+            pub fn $name() -> u32 {
+                if dark() { $dark } else { $light }
+            }
+        )*
+    };
+}
+
+themed! {
+    INK = rgb(38, 34, 28), rgb(238, 228, 210);
+    INK2 = rgb(112, 102, 86), rgb(178, 166, 146);
+    INK3 = rgb(150, 139, 120), rgb(122, 112, 98);
+    CARD = rgb(250, 247, 239), rgb(46, 42, 38);
+    CARD_HOVER = rgb(236, 228, 211), rgb(62, 56, 49);
+    /// неактивная карточка
+    CARD_OFF = rgb(238, 232, 219), rgb(38, 35, 32);
+    SHADOW = rgb(208, 197, 176), rgb(16, 14, 12);
+    LINE = rgb(196, 184, 162), rgb(84, 76, 66);
+    /// выбранный вариант: тёмные чернила / в тёмной теме — янтарь
+    SEL = rgb(52, 47, 40), rgb(234, 190, 112);
+    SEL_HOVER = rgb(28, 25, 21), rgb(246, 206, 136);
+    SEL_TEXT = rgb(248, 243, 232), rgb(30, 25, 18);
+    SEL_SUB = rgb(196, 184, 160), rgb(92, 70, 36);
+    KRAFT_INK = rgb(74, 52, 26), rgb(244, 216, 170);
+    KRAFT_SUB = rgb(96, 70, 38), rgb(206, 176, 128);
+    /// цвет свечения выбранного / активного
+    GLOW = rgb(190, 52, 36), rgb(240, 186, 96);
+}
+
+pub fn paper() -> (u8, u8, u8) {
+    if dark() { (33, 30, 27) } else { (243, 237, 224) }
+}
+pub fn kraft() -> (u8, u8, u8) {
+    if dark() { (74, 56, 36) } else { (198, 165, 118) }
+}
+/// Обратная совместимость: картон для заголовка окна.
 pub const KRAFT: (u8, u8, u8) = (198, 165, 118);
-pub const INK: u32 = rgb(38, 34, 28);
-pub const INK2: u32 = rgb(112, 102, 86);
-pub const INK3: u32 = rgb(150, 139, 120);
-pub const CARD: u32 = rgb(250, 247, 239);
-pub const CARD_HOVER: u32 = rgb(236, 228, 211);
-pub const SHADOW: u32 = rgb(208, 197, 176);
-pub const LINE: u32 = rgb(196, 184, 162);
-pub const SEL: u32 = rgb(52, 47, 40);
-pub const SEL_TEXT: u32 = rgb(248, 243, 232);
 pub const RED: u32 = rgb(190, 52, 36);
 pub const RED_HOVER: u32 = rgb(170, 42, 28);
 pub const GREEN: u32 = rgb(46, 140, 72);
 pub const GREEN_HOVER: u32 = rgb(36, 120, 60);
-pub const KRAFT_INK: u32 = rgb(74, 52, 26);
 /// «включено, но здесь не работает» (не та программа / виден курсор)
 pub const AMBER: u32 = rgb(236, 172, 32);
+
+// ---------------- свечение и картинки (прямо в пикселях буфера) ----------------
+
+/// Буфер кадра: пиксели 0x00RRGGBB, сверху вниз.
+pub struct Px<'a> {
+    pub p: &'a mut [u32],
+    pub w: i32,
+    pub h: i32,
+}
+
+#[inline]
+fn blend(dst: u32, r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let dr = ((dst >> 16) & 0xFF) as f32;
+    let dg = ((dst >> 8) & 0xFF) as f32;
+    let db = (dst & 0xFF) as f32;
+    let mix = |d: f32, s: f32| (d + (s - d) * a).clamp(0.0, 255.0) as u32;
+    mix(dr, r) << 16 | mix(dg, g) << 8 | mix(db, b)
+}
+
+impl Px<'_> {
+    /// Мягкое свечение вокруг прямоугольника (внутрь не рисуем — там карточка).
+    /// `bg` — чистый фон: если задан, свечение ложится только на него (текст и карточки рядом не трогает).
+    pub fn glow(&mut self, r: &RECT, rad: i32, color: u32, strength: f32, bg: Option<&[u32]>) {
+        if rad <= 0 || strength <= 0.0 {
+            return;
+        }
+        let (cr, cg, cb) = ((color & 0xFF) as f32, ((color >> 8) & 0xFF) as f32, ((color >> 16) & 0xFF) as f32);
+        let x0 = (r.left - rad).max(0);
+        let x1 = (r.right + rad).min(self.w);
+        let y0 = (r.top - rad).max(0);
+        let y1 = (r.bottom + rad).min(self.h);
+        let radf = rad as f32;
+        for y in y0..y1 {
+            let dy = if y < r.top { r.top - y } else if y >= r.bottom { y - r.bottom + 1 } else { 0 };
+            let row = (y * self.w) as usize;
+            for x in x0..x1 {
+                let dx = if x < r.left { r.left - x } else if x >= r.right { x - r.right + 1 } else { 0 };
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let d = ((dx * dx + dy * dy) as f32).sqrt();
+                if d >= radf {
+                    continue;
+                }
+                let t = 1.0 - d / radf;
+                let a = strength * t * t;
+                let i = row + x as usize;
+                if let Some(bg) = bg {
+                    if bg.get(i).map_or(true, |b| (b ^ self.p[i]) & 0xFF_FFFF != 0) {
+                        continue;
+                    }
+                }
+                self.p[i] = blend(self.p[i], cr, cg, cb, a);
+            }
+        }
+    }
+
+    /// Нарисовать картинку (RGBA, уже нужного размера) в точке; круглая — с мягким краем.
+    pub fn image(&mut self, img: &Img, x: i32, y: i32, round: bool) {
+        let rad = img.w.min(img.h) as f32 / 2.0;
+        let (cx, cy) = (img.w as f32 / 2.0, img.h as f32 / 2.0);
+        for iy in 0..img.h {
+            let ty = y + iy;
+            if ty < 0 || ty >= self.h {
+                continue;
+            }
+            for ix in 0..img.w {
+                let tx = x + ix;
+                if tx < 0 || tx >= self.w {
+                    continue;
+                }
+                let s = img.px[(iy * img.w + ix) as usize];
+                let mut a = ((s >> 24) & 0xFF) as f32 / 255.0;
+                if round {
+                    let d = ((ix as f32 + 0.5 - cx).powi(2) + (iy as f32 + 0.5 - cy).powi(2)).sqrt();
+                    a *= (rad - d + 0.5).clamp(0.0, 1.0);
+                }
+                if a <= 0.0 {
+                    continue;
+                }
+                let i = (ty * self.w + tx) as usize;
+                self.p[i] = blend(self.p[i], (s & 0xFF) as f32, ((s >> 8) & 0xFF) as f32, ((s >> 16) & 0xFF) as f32, a);
+            }
+        }
+    }
+}
+
+/// Картинка RGBA: пиксель = A<<24 | B<<16 | G<<8 | R.
+#[derive(Clone, Default)]
+pub struct Img {
+    pub w: i32,
+    pub h: i32,
+    pub px: Vec<u32>,
+}
+
+impl Img {
+    /// Из байт RGBA.
+    pub fn from_rgba(w: i32, h: i32, rgba: &[u8]) -> Img {
+        let px = rgba
+            .chunks_exact(4)
+            .map(|c| (c[3] as u32) << 24 | (c[2] as u32) << 16 | (c[1] as u32) << 8 | c[0] as u32)
+            .collect();
+        Img { w, h, px }
+    }
+
+    /// Уменьшить/увеличить, вписав в tw×th (с сохранением пропорций, усреднение по площади).
+    pub fn fit(&self, tw: i32, th: i32) -> Img {
+        if self.w <= 0 || self.h <= 0 || tw <= 0 || th <= 0 {
+            return Img::default();
+        }
+        let k = (tw as f32 / self.w as f32).min(th as f32 / self.h as f32);
+        let nw = ((self.w as f32 * k).round() as i32).max(1);
+        let nh = ((self.h as f32 * k).round() as i32).max(1);
+        let mut px = vec![0u32; (nw * nh) as usize];
+        let sx = self.w as f32 / nw as f32;
+        let sy = self.h as f32 / nh as f32;
+        for y in 0..nh {
+            let ya = (y as f32 * sy) as i32;
+            let yb = (((y + 1) as f32 * sy).ceil() as i32).clamp(ya + 1, self.h);
+            for x in 0..nw {
+                let xa = (x as f32 * sx) as i32;
+                let xb = (((x + 1) as f32 * sx).ceil() as i32).clamp(xa + 1, self.w);
+                let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                for yy in ya..yb {
+                    for xx in xa..xb {
+                        let s = self.px[(yy * self.w + xx) as usize];
+                        let al = s >> 24;
+                        // premultiplied-усреднение, чтобы прозрачные края не темнели
+                        r += (s & 0xFF) * al;
+                        g += ((s >> 8) & 0xFF) * al;
+                        b += ((s >> 16) & 0xFF) * al;
+                        a += al;
+                        n += 1;
+                    }
+                }
+                let v = if a == 0 {
+                    0
+                } else {
+                    ((a / n) << 24) | ((b / a) << 16) | ((g / a) << 8) | (r / a)
+                };
+                px[(y * nw + x) as usize] = v;
+            }
+        }
+        Img { w: nw, h: nh, px }
+    }
+}
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -77,7 +262,7 @@ pub unsafe fn hline_dotted(hdc: HDC, x1: i32, x2: i32, y: i32, c: u32, step: i32
 /// Бумажная карточка: тень со сдвигом + заливка + тонкая рамка.
 pub unsafe fn card(hdc: HDC, r: &RECT, fill_c: u32, border: u32, sh: i32) {
     if sh > 0 {
-        fill(hdc, &rect(r.left + sh, r.top + sh, r.right + sh, r.bottom + sh), SHADOW);
+        fill(hdc, &rect(r.left + sh, r.top + sh, r.right + sh, r.bottom + sh), SHADOW());
     }
     fill(hdc, r, fill_c);
     frame(hdc, r, border, 1);
@@ -203,6 +388,9 @@ pub fn paper_texture(w: i32, h: i32, header: i32, scale: f32) -> Vec<u32> {
     let mut out = vec![0u32; (w * h) as usize];
     let mut rng = Rng(0x9E37_79B9);
     let edge: Vec<i32> = (0..w).map(|x| torn_edge(x, header, scale, 7)).collect();
+    let (paper, kraft) = (paper(), kraft());
+    // волокна на светлой бумаге темнее фона, на тёмной — светлее
+    let fiber_sign = if dark() { -1 } else { 1 };
 
     // мягкие пятна (неравномерность бумаги)
     let blotch = |x: i32, y: i32| -> i32 {
@@ -217,14 +405,14 @@ pub fn paper_texture(w: i32, h: i32, header: i32, scale: f32) -> Vec<u32> {
             let n = rng.range(9) - 4;
             let v = if y < e {
                 let grain = if rng.range(7) == 0 { -6 } else { 0 };
-                px(KRAFT, n + grain + blotch(x, y) * 2 - (y * 6 / e.max(1)))
+                px(kraft, n + grain + blotch(x, y) * 2 - (y * 6 / e.max(1)))
             } else {
                 let d = y - e;
                 let shade = if d < (4.0 * scale) as i32 { -14 + d * 14 / (4.0 * scale).max(1.0) as i32 } else { 0 };
                 // лёгкая виньетка у краёв
                 let edge_dist = x.min(w - 1 - x).min(h - 1 - y) as f32 / (24.0 * scale);
                 let vig = if edge_dist < 1.0 { (-(1.0 - edge_dist) * 7.0) as i32 } else { 0 };
-                px(PAPER, n / 2 + shade + blotch(x, y) + vig)
+                px(paper, n / 2 + shade + blotch(x, y) + vig)
             };
             out[(y * w + x) as usize] = v;
         }
@@ -238,7 +426,7 @@ pub fn paper_texture(w: i32, h: i32, header: i32, scale: f32) -> Vec<u32> {
         let ang = rng.range(628) as f32 / 100.0;
         let len = (6 + rng.range(18)) as f32 * scale;
         let (dx, dy) = (ang.cos(), ang.sin());
-        let dark = 5 + rng.range(6);
+        let dark = (5 + rng.range(6)) * fiber_sign;
         let mut t = 0.0;
         while t < len {
             let (ix, iy) = (x as i32, y as i32);

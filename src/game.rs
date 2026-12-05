@@ -393,6 +393,19 @@ fn targets(running: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
+/// Все установленные RobloxPlayerBeta.exe (у Roblox и у Bloxstrap/Fishstrap) + запущенный.
+pub fn roblox_exes(running: Option<&Path>) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = targets(running)
+        .into_iter()
+        .filter(|f| !f.to_string_lossy().contains("Modifications"))
+        .filter_map(|f| Some(f.parent()?.parent()?.join("RobloxPlayerBeta.exe")))
+        .filter(|e| e.is_file())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// Самый свежий установленный RobloxPlayerBeta.exe (чтобы запустить Roblox, если он закрыт).
 pub fn installed_exe() -> Option<PathBuf> {
     let mut best: Option<(SystemTime, PathBuf)> = None;

@@ -180,6 +180,13 @@ impl Zoom {
         self.color = if ok { m } else { None };
     }
 
+    /// Применить цветовой фильтр заново (после того как игру свернули и развернули).
+    pub unsafe fn reapply_color(&mut self) {
+        if let Some(m) = self.color.take() {
+            self.set_color(Some(m));
+        }
+    }
+
     fn monitor_rect() -> RECT {
         unsafe {
             let mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);

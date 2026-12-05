@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
 use std::time::Duration;
 
 use windows_sys::core::GUID;
@@ -379,5 +380,194 @@ pub fn restart_roblox(installed: Option<PathBuf>, rewrite: impl FnOnce(Option<&P
         "Roblox закрыт, но запустить снова не получилось — открой его сам.".into()
     } else {
         "Roblox не найден на этом ПК.".into()
+    }
+}
+
+// ---------------- видеокарта и запись Xbox (реестр текущего пользователя, без админа) ----------------
+
+use windows_sys::Win32::System::Registry::{
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD,
+    RRF_RT_REG_SZ,
+};
+
+const GPU_KEY: &str = "Software\\Microsoft\\DirectX\\UserGpuPreferences";
+const GPU_HIGH: &str = "GpuPreference=2;";
+
+fn reg_get_sz(key: &str, name: &str) -> Option<String> {
+    let k = wide(key);
+    let n = wide(name);
+    let mut buf = [0u16; 512];
+    let mut len = (buf.len() * 2) as u32;
+    unsafe {
+        let r = RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), RRF_RT_REG_SZ, null_mut(), buf.as_mut_ptr() as _, &mut len);
+        if r != 0 {
+            return None;
+        }
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+fn reg_set_sz(key: &str, name: &str, val: &str) -> bool {
+    let k = wide(key);
+    let n = wide(name);
+    let v = wide(val);
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), REG_SZ, v.as_ptr() as _, (v.len() * 2) as u32) == 0 }
+}
+
+fn reg_get_dword(key: &str, name: &str) -> Option<u32> {
+    let k = wide(key);
+    let n = wide(name);
+    let mut v = 0u32;
+    let mut len = 4u32;
+    unsafe {
+        let r = RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut v as *mut u32 as _, &mut len);
+        if r == 0 {
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+fn reg_set_dword(key: &str, name: &str, v: u32) -> bool {
+    let k = wide(key);
+    let n = wide(name);
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), REG_DWORD, &v as *const u32 as _, 4) == 0 }
+}
+
+fn reg_delete(key: &str, name: &str) {
+    let k = wide(key);
+    let n = wide(name);
+    unsafe {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr());
+    }
+}
+
+/// «Мощная видеокарта» для всех установленных Roblox (то же, что Параметры → Дисплей → Графика).
+/// На ноутбуках с двумя видеокартами Roblox иначе часто идёт на слабой встроенной.
+/// Возвращает, сколько exe настроено.
+pub fn set_gpu_high(on: bool, exes: &[PathBuf]) -> usize {
+    let mut n = 0;
+    for exe in exes {
+        let name = exe.to_string_lossy().to_string();
+        let cur = reg_get_sz(GPU_KEY, &name);
+        if on {
+            if cur.as_deref() == Some(GPU_HIGH) || reg_set_sz(GPU_KEY, &name, GPU_HIGH) {
+                n += 1;
+            }
+        } else if cur.as_deref() == Some(GPU_HIGH) {
+            reg_delete(GPU_KEY, &name);
+        }
+    }
+    n
+}
+
+const DVR_KEY1: &str = "System\\GameConfigStore";
+const DVR_KEY2: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR";
+
+/// Выключить фоновую запись Xbox Game Bar. Возвращает прежние значения ("a,b", 9 — не было),
+/// чтобы потом вернуть как было.
+pub fn dvr_off() -> String {
+    let a = reg_get_dword(DVR_KEY1, "GameDVR_Enabled").unwrap_or(9);
+    let b = reg_get_dword(DVR_KEY2, "AppCaptureEnabled").unwrap_or(9);
+    reg_set_dword(DVR_KEY1, "GameDVR_Enabled", 0);
+    reg_set_dword(DVR_KEY2, "AppCaptureEnabled", 0);
+    format!("{a},{b}")
+}
+
+pub fn dvr_restore(prev: &str) {
+    let mut it = prev.split(',').map(|v| v.trim().parse::<u32>().unwrap_or(9));
+    let (a, b) = (it.next().unwrap_or(9), it.next().unwrap_or(9));
+    if a == 9 {
+        reg_delete(DVR_KEY1, "GameDVR_Enabled");
+    } else {
+        reg_set_dword(DVR_KEY1, "GameDVR_Enabled", a);
+    }
+    if b == 9 {
+        reg_delete(DVR_KEY2, "AppCaptureEnabled");
+    } else {
+        reg_set_dword(DVR_KEY2, "AppCaptureEnabled", b);
+    }
+}
+
+// ---------------- белый экран после сворачивания ----------------
+
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClientRect, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+    PostMessageW, SetWindowPos, GW_OWNER, SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, WM_SIZE,
+};
+
+/// Главное окно процесса (видимое, без владельца, самое большое).
+pub fn main_window(pid: u32) -> HWND {
+    struct Ctx {
+        pid: u32,
+        best: HWND,
+        area: i64,
+    }
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+        let c = &mut *(l as *mut Ctx);
+        let mut p = 0u32;
+        GetWindowThreadProcessId(h, &mut p);
+        if p == c.pid && IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() {
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(h, &mut r);
+            let a = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+            if a >= c.area {
+                c.area = a;
+                c.best = h;
+            }
+        }
+        1
+    }
+    let mut c = Ctx { pid, best: null_mut(), area: -1 };
+    unsafe {
+        EnumWindows(Some(cb), &mut c as *mut Ctx as LPARAM);
+    }
+    c.best
+}
+
+pub fn is_iconic(h: HWND) -> bool {
+    !h.is_null() && unsafe { IsIconic(h) != 0 }
+}
+
+/// Заставить игру пересоздать картинку: как будто окно чуть-чуть потянули и вернули.
+/// Помогает от белого/чёрного экрана после сворачивания в оконном режиме.
+pub fn kick_redraw(h: HWND) {
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        if IsIconic(h) != 0 {
+            return;
+        }
+        if IsZoomed(h) != 0 {
+            let mut c: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut c);
+            let lp = ((c.bottom as u32 & 0xFFFF) << 16 | (c.right as u32 & 0xFFFF)) as LPARAM;
+            PostMessageW(h, WM_SIZE, SIZE_MAXIMIZED as usize, lp);
+            windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+                h,
+                std::ptr::null(),
+                null_mut(),
+                windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE | windows_sys::Win32::Graphics::Gdi::RDW_FRAME,
+            );
+            return;
+        }
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(h, &mut r);
+        let (w, hh) = (r.right - r.left, r.bottom - r.top);
+        let f = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+        SetWindowPos(h, null_mut(), 0, 0, w + 1, hh, f);
+        SetWindowPos(h, null_mut(), 0, 0, w, hh, f);
+        windows_sys::Win32::Graphics::Gdi::RedrawWindow(
+            h,
+            std::ptr::null(),
+            null_mut(),
+            windows_sys::Win32::Graphics::Gdi::RDW_INVALIDATE
+                | windows_sys::Win32::Graphics::Gdi::RDW_FRAME
+                | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+        );
     }
 }
