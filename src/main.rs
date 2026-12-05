@@ -691,7 +691,7 @@ impl App {
         let lmb = SHARED.trigger.load(Relaxed) == TRIGGER_LMB;
         let when = if lmb { "когда автокликер включён (кнопка ниже)" } else { "когда включён зум" };
         let txt = format!(
-            "Работает {when}: держишь ПКМ — приближается центр экрана, прицел остаётся на месте. \
+            "Работает, {when}: держишь ПКМ — приближается центр экрана, прицел остаётся на месте. \
              В играх ставь режим «Оконный без рамки» — эксклюзивный полный экран Windows приблизить не может."
         );
         self.note(hdc, &txt, 404, 100);
@@ -818,7 +818,7 @@ impl App {
         text_ex(hdc, big, &sr, f.big, SEL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE, self.s(5));
         let hint2 = if lmb {
             if self.settings.zoom_on {
-                format!("{hk} — вкл/выкл в любой программе · ЛКМ — клики · ПКМ — зум")
+                format!("{hk} — вкл/выкл · держи ЛКМ — клики, ПКМ — зум")
             } else {
                 format!("или {hk} — в любой программе, даже когда окно свёрнуто")
             }
