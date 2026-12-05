@@ -27,6 +27,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// Пауза «кнопка отпущена» в игровом режиме: от 1 кадра (60 FPS = 16,7 мс) с запасом.
 const GAME_GAP_MIN_MS: u64 = 20;
 const GAME_GAP_MAX_MS: u64 = 40;
+/// «Турбо»: пауза 8 мс — до ~60 кликов в секунду. Игра с FPS 120+ видит каждый клик,
+/// при 60 FPS часть кликов может склеиться (это предел самой игры, не автокликера).
+const TURBO_GAP_MS: u64 = 8;
 
 /// Метка наших собственных кликов (dwExtraInfo). Окно и хук игнорируют такие события.
 pub const MAGIC: usize = 0x4143_4C4B; // "ACLK"
@@ -75,6 +78,8 @@ pub struct Shared {
     pub picking: AtomicBool,
     pub pick_x: AtomicI32,
     pub pick_y: AtomicI32,
+    /// Турбо для игровых кликов (пауза 8 мс вместо 20).
+    pub turbo: AtomicBool,
 }
 
 pub static SHARED: Shared = Shared {
@@ -99,6 +104,7 @@ pub static SHARED: Shared = Shared {
     picking: AtomicBool::new(false),
     pick_x: AtomicI32::new(0),
     pick_y: AtomicI32::new(0),
+    turbo: AtomicBool::new(false),
 };
 
 static SWALLOW_UP: AtomicBool = AtomicBool::new(false);
@@ -391,7 +397,8 @@ fn worker() {
                 // Если «отпустить» и «нажать» прилетают в один момент, игра клика не видит —
                 // поэтому в игровом режиме между ними пауза минимум в кадр с запасом.
                 let gap = if SHARED.game_clicks.load(Relaxed) {
-                    Duration::from_millis((interval_ms / 2).clamp(GAME_GAP_MIN_MS, GAME_GAP_MAX_MS))
+                    let min = if SHARED.turbo.load(Relaxed) { TURBO_GAP_MS } else { GAME_GAP_MIN_MS };
+                    Duration::from_millis((interval_ms / 2).clamp(min, GAME_GAP_MAX_MS))
                 } else {
                     Duration::ZERO
                 };
@@ -427,13 +434,13 @@ fn worker() {
                     next = after + gap;
                 }
             }
-            // ждём следующий клик: спим кусками (проверяя клавишу/кнопку), последние мс — крутимся
+            // ждём следующий клик: только спим (таймер Windows 1 мс), процессор не крутим —
+            // иначе поток с высоким приоритетом отнимал бы ядро у игры и всё лагало
             let left = next.saturating_duration_since(Instant::now());
-            if left > Duration::from_millis(3) {
-                let chunk = (left - Duration::from_millis(1)).min(Duration::from_millis(4));
-                std::thread::sleep(chunk);
+            if left > Duration::from_millis(5) {
+                std::thread::sleep(Duration::from_millis(4));
             } else if !left.is_zero() {
-                std::thread::yield_now();
+                std::thread::sleep(left.max(Duration::from_micros(500)));
             }
         } else {
             std::thread::sleep(Duration::from_millis(3));

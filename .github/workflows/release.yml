@@ -66,6 +66,9 @@ jobs:
             [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
             [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int cy, bool r);
             [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint f);
+            [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
           }
           "@
           [W]::SetProcessDPIAware() | Out-Null
@@ -89,6 +92,13 @@ jobs:
           Copy-Item C:\Windows\System32\PING.EXE (Join-Path $rbv 'RobloxPlayerBeta.exe')
           $rbjson = Join-Path $rbv 'ClientSettings\ClientAppSettings.json'
           [IO.File]::WriteAllText($rbjson, '{ "FFlagUserOwnFlag": "True" }')
+          # лог Roblox (как его пишет сам Roblox): официальный аккаунт Roblox (id 1) зашёл в Crossroads (place 1818)
+          $rblogs = Join-Path $env:LOCALAPPDATA 'Roblox\logs'
+          New-Item -ItemType Directory -Force $rblogs | Out-Null
+          [IO.File]::WriteAllLines((Join-Path $rblogs '0.650.0.6500000_20261205T100000Z_Player_CI000_last.log'), [string[]]@(
+            "2026-12-05T10:00:00.000Z,0.000000,1a2b,6 [FLog::Output] ! Joining game '11111111-2222-3333-4444-555555555555' place 1818 at 10.0.0.1",
+            "2026-12-05T10:00:05.000Z,0.000000,1a2b,6 [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:1818, universeid:0, userid:1"
+          ))
 
           $p = Start-Process target\release\AutoClicker.exe -PassThru
           Start-Sleep -Seconds 4
@@ -106,7 +116,9 @@ jobs:
           # координаты внутри окна автокликера (логические, как в main.rs) -> экран
           $cr = New-Object W+RECT
           [W]::GetClientRect($h, [ref]$cr) | Out-Null
-          $sc = $cr.R / 380.0
+          $sc = [W]::GetDpiForWindow($h) / 96.0
+          Write-Host "::notice::Клиентская область: $($cr.R)x$($cr.B)"
+          $script:gameWnd = [IntPtr]::Zero
           function AppPt($lx, $ly) {
             $pt = New-Object W+POINT
             $pt.X = [int]($lx * $sc); $pt.Y = [int]($ly * $sc)
@@ -118,25 +130,51 @@ jobs:
             [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60
             [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 350
           }
+          # «игра» лежит по центру экрана поверх окна автокликера: перед кликами по автокликеру
+          # снимаем с неё «поверх всех», перед проверками в игре — возвращаем
+          function GameBack {
+            if ($script:gameWnd -ne [IntPtr]::Zero) { [W]::SetWindowPos($script:gameWnd, [IntPtr](-2), 0, 0, 0, 0, 0x13) | Out-Null }
+          }
+          function GameFront {
+            if ($script:gameWnd -ne [IntPtr]::Zero) {
+              [W]::SetWindowPos($script:gameWnd, [IntPtr](-1), 0, 0, 0, 0, 0x13) | Out-Null
+              [W]::SetForegroundWindow($script:gameWnd) | Out-Null
+            }
+            Start-Sleep -Milliseconds 300
+          }
           function ClickApp($lx, $ly) {
+            GameBack
             [W]::SetForegroundWindow($h) | Out-Null; Start-Sleep -Milliseconds 250
             $pt = AppPt $lx $ly
             ClickAt $pt.X $pt.Y
           }
-          function Tab($i) { ClickApp (22 + 40 + $i * 85) 101 }
-          function AppShot($file) { Shot $r.L $r.T $ww $wh $file }
+          # вкладки — карточки в левой колонке (как tab_rect в main.rs)
+          function Tab($i) { ClickApp 122 (121 + $i * 52) }
+          # снимок окна через DWM — даже если его частично закрывает «игра»
+          function AppShot($file) {
+            $bmp = New-Object System.Drawing.Bitmap $ww, $wh
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $dc = $g.GetHdc()
+            $ok = [W]::PrintWindow($h, $dc, 2)
+            $g.ReleaseHdc($dc); $g.Dispose()
+            if ($ok) { $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png) } else { Shot $r.L $r.T $ww $wh $file }
+            $bmp.Dispose()
+          }
 
           try {
             $sw = [W]::GetSystemMetrics(0); $sh = [W]::GetSystemMetrics(1)
             Write-Host "::notice::Экран ${sw}x${sh}, масштаб окна $sc"
-            # автокликер — к левому краю, «игра» (окно, считающее клики) — справа, под центром экрана
-            [W]::MoveWindow($h, 0, 20, $ww, $wh, $true) | Out-Null
+            # автокликер — в левый верхний угол, «игра» (окно, считающее клики) — по центру экрана
+            [W]::MoveWindow($h, 0, 0, $ww, $wh, $true) | Out-Null
             Start-Sleep -Milliseconds 300
             [W]::GetWindowRect($h, [ref]$r) | Out-Null
             $cnt = Join-Path $env:TEMP 'game_clicks.txt'
-            $gx = $ww + 8; $gw = $sw - $gx - 8; $gh = $sh - 90
-            $game = Start-Process pwsh -ArgumentList '-NoProfile', '-File', '.github\ci\game.ps1', $gx, 20, $gw, $gh, $cnt -PassThru
+            $gw = 520; $gh = 420; $gx = [int](($sw - $gw) / 2); $gy = [int](($sh - $gh) / 2)
+            $game = Start-Process pwsh -ArgumentList '-NoProfile', '-File', '.github\ci\game.ps1', $gx, $gy, $gw, $gh, $cnt -PassThru
             Start-Sleep -Seconds 4
+            $script:gameWnd = [W]::FindWindow([NullString]::Value, 'Game')
+            if ($script:gameWnd -eq [IntPtr]::Zero) { Write-Host "::warning::Окно «игры» не найдено по заголовку" }
+            GameBack
             $gcx = [int]($sw / 2); $gcy = [int]($sh / 2)   # центр экрана — там же и круг зума
             function GameClicks { [int]((Get-Content $cnt -Raw).Split(';')[0]) }
             function GamePolled { [int]((Get-Content $cnt -Raw).Split(';')[1]) }
@@ -153,6 +191,7 @@ jobs:
             Shot ($sw - 260) ($sh - 160) 260 160 "docs/indicator-on.png"
 
             # ---- 1. держу ЛКМ в игре -> клики доходят до игры ----
+            GameFront
             [W]::SetCursorPos($gcx, $gcy) | Out-Null; Start-Sleep -Milliseconds 150
             $c0 = GameClicks; $q0 = GamePolled
             [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
@@ -199,13 +238,17 @@ jobs:
 
             # ---- 3. «Где работает»: выбрать игру кликом (клик по игре не должен дойти) ----
             Tab 2
-            ClickApp 303 224               # «Выбрать…»
+            ClickApp 903 188               # «Выбрать…»
             Start-Sleep -Milliseconds 300
             AppShot "docs/screenshot-picking.png"
+            # поднять «игру» без клика (SetWindowPos клик не создаёт — режим выбора не сбивается)
+            if ($script:gameWnd -ne [IntPtr]::Zero) { [W]::SetWindowPos($script:gameWnd, [IntPtr](-1), 0, 0, 0, 0, 0x13) | Out-Null }
+            Start-Sleep -Milliseconds 300
             $c3 = GameClicks
             ClickAt $gcx $gcy              # клик по «игре» — запоминается и «съедается»
             Start-Sleep -Milliseconds 600
             $c4 = GameClicks
+            GameBack
             [W]::SetForegroundWindow($h) | Out-Null
             Start-Sleep -Milliseconds 400
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
@@ -219,6 +262,8 @@ jobs:
             # ---- 4. «Только в игре»: в окне автокликера и вне игры — пауза (жёлтый кружок) ----
             Press 0x75                     # включить
             Start-Sleep -Milliseconds 400
+            if ($script:gameWnd -ne [IntPtr]::Zero) { [W]::SetWindowPos($script:gameWnd, [IntPtr](-1), 0, 0, 0, 0, 0x13) | Out-Null }
+            Start-Sleep -Milliseconds 200
             [W]::SetCursorPos($gcx, $gcy) | Out-Null
             $c5 = GameClicks
             [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)   # клик активирует игру, дальше — клики
@@ -244,9 +289,10 @@ jobs:
 
             # ---- 5. зум на весь экран + клики ----
             Tab 1
-            ClickApp 275 207               # «Весь экран»
+            ClickApp 785 171               # «Весь экран»
             Press 0x75                     # включить
             Start-Sleep -Milliseconds 300
+            GameFront
             [W]::SetCursorPos($gcx, $gcy) | Out-Null
             ClickAt $gcx $gcy              # активировать «игру»
             Start-Sleep -Milliseconds 300
@@ -266,7 +312,7 @@ jobs:
             Press 0x75                     # выключить
             Start-Sleep -Milliseconds 300
             Tab 1
-            ClickApp 101 207               # вернуть «Круг-прицел»
+            ClickApp 434 171               # вернуть «Круг-прицел»
             Tab 0
             Start-Sleep -Milliseconds 300
             Stop-Process -Id $game.Id -Force -ErrorAction SilentlyContinue
@@ -275,9 +321,9 @@ jobs:
             $rbp = Start-Process (Join-Path $rbv 'RobloxPlayerBeta.exe') -ArgumentList '-n', '120', '127.0.0.1' -WindowStyle Hidden -PassThru
             Start-Sleep -Seconds 3                         # автокликер ищет игру раз в 2 с
             Tab 3
-            ClickApp 146 232                               # цвета «Сочные»
-            ClickApp 191 343                               # Графика: «Мин»
-            ClickApp 40 439                                # «Без травы»
+            ClickApp 389 129                               # цвета «Сочные»
+            ClickApp 576 211                               # Графика: «Мин»
+            ClickApp 272 337                               # «Без травы»
             Start-Sleep -Milliseconds 400
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             Start-Sleep -Milliseconds 200
@@ -287,14 +333,69 @@ jobs:
             if ($j -notmatch '"DFIntDebugFRMQualityLevelOverride":\s*"1"' -or $j -notmatch 'FIntFRMMaxGrassDistance' -or $j -notmatch 'FFlagUserOwnFlag') {
               Write-Host "::error::Флаги Roblox записаны неправильно"; exit 1
             }
-            ClickApp 312 467                               # «Сбросить»
+            ClickApp 535 426                               # «Сбросить»
             Start-Sleep -Milliseconds 400
             $j = Get-Content $rbjson -Raw
             if ($j -match 'DFIntDebugFRMQualityLevelOverride' -or $j -notmatch 'FFlagUserOwnFlag') {
               Write-Host "::error::«Сбросить» не убрал наши флаги или удалил чужой"; exit 1
             }
             Write-Host "::notice::Roblox: флаги из allowlist записываются и сбрасываются, чужие флаги не трогаются"
-            ClickApp 61 232                                # цвета «Обычные»
+            ClickApp 302 129                               # цвета «Обычные»
+            ClickApp 367 426                               # «Максимум FPS»
+            Start-Sleep -Milliseconds 400
+            $j = Get-Content $rbjson -Raw
+            if ($j -notmatch 'DFFlagDisableDPIScale' -or $j -notmatch 'DFFlagDebugPauseVoxelizer' -or $j -notmatch 'FFlagUserOwnFlag') {
+              Write-Host "::error::«Максимум FPS» записал не те флаги: $($j -replace '\s+', ' ')"; exit 1
+            }
+            Write-Host "::notice::«Максимум FPS»: $($j -replace '\s+', ' ')"
+
+            # ---- 6б. вкладка «Прицел» и тёмная тема (Roblox ещё «запущен» — видна карточка с аватаркой) ----
+            Tab 5
+            ClickApp 749 135                               # прицел «Круг»
+            ClickApp 434 207                               # цвет «Зелёный»
+            Start-Sleep -Milliseconds 500
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Start-Sleep -Milliseconds 300
+            AppShot "docs/screenshot-crosshair.png"
+            $xw = [W]::FindWindow("AutoClickerCrosshair", [NullString]::Value)
+            $xvis = ($xw -ne [IntPtr]::Zero) -and [W]::IsWindowVisible($xw)
+            Shot ([int]($sw / 2) - 160) ([int]($sh / 2) - 110) 320 220 "docs/crosshair-screen.png"
+            if (-not $xvis) { Write-Host "::error::Прицел поверх экрана не показался"; exit 1 }
+            Write-Host "::notice::Свой прицел: окно поверх экрана показано"
+            ClickApp 810 35                                # тёмная тема
+            Start-Sleep -Milliseconds 400
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-dark-crosshair.png"
+            Tab 4
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Start-Sleep -Milliseconds 300
+            AppShot "docs/screenshot-dark-fps.png"
+            Tab 0
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Start-Sleep -Milliseconds 300
+            AppShot "docs/screenshot-dark.png"
+            ClickApp 810 35                                # обратно светлая
+            Tab 5
+            ClickApp 329 135                               # прицел «Выкл»
+            Start-Sleep -Milliseconds 300
+
+            # ---- 7. вкладка «FPS»: ускорение и перезапуск Roblox ----
+            Tab 4
+            Start-Sleep -Milliseconds 2500                 # ускорение пересчитывается раз в 2 с
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-fps.png"
+            ClickApp 387 139                               # «Перезапустить Roblox» → «Точно?»
+            ClickApp 387 139                               # подтверждение
+            Start-Sleep -Seconds 4
+            $rbp.Refresh()
+            if (-not $rbp.HasExited) { Write-Host "::error::«Перезапустить Roblox» не закрыл Roblox"; exit 1 }
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-restart.png"
+            Write-Host "::notice::«Перезапустить Roblox»: старый процесс закрыт, запуск снова выполнен"
+            Get-Process -Name RobloxPlayerBeta -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Tab 3
+            ClickApp 535 426                               # «Сбросить»
+            Tab 0
             Stop-Process -Id $rbp.Id -Force -ErrorAction SilentlyContinue
             "ok=1" >> $env:GITHUB_OUTPUT
           } catch {
