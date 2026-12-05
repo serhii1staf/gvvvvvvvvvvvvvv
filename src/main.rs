@@ -2071,7 +2071,8 @@ impl App {
         for (k, (name, val)) in cells.iter().enumerate() {
             let cx = tx + (k as i32 % 3) * cw;
             let cy = gc.top + self.s(68) + (k as i32 / 3) * self.s(54);
-            text(hdc, val, &rect(cx, cy, cx + cw - self.s(6), cy + self.s(30)), f.key, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let vf = if val.chars().count() > 8 { f.body_b } else { f.key };
+            text(hdc, val, &rect(cx, cy, cx + cw - self.s(6), cy + self.s(30)), vf, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             text(hdc, name, &rect(cx, cy + self.s(28), cx + cw - self.s(6), cy + self.s(44)), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         let about = if i.game_about.is_empty() { String::new() } else { i.game_about.replace('\r', "").replace('\n', " ") };
