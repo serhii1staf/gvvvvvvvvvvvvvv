@@ -14,7 +14,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Rust stable
         shell: pwsh
@@ -31,31 +31,42 @@ jobs:
         id: pkg
         shell: pwsh
         run: |
-          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
-          $tag = "v$ver"
-          New-Item -ItemType Directory -Force dist, dist\AutoClicker | Out-Null
-          Copy-Item target\release\AutoClicker.exe dist\AutoClicker.exe
-          Copy-Item target\release\AutoClicker.exe dist\AutoClicker\AutoClicker.exe
-          Copy-Item README.md dist\AutoClicker\README.md
-          Copy-Item src\main.rs dist\AutoClicker\auto_clicker.rs
-          Compress-Archive -Path dist\AutoClicker\* -DestinationPath "dist\AutoClicker-$tag-windows-x64.zip" -Force
-          Push-Location dist
-          Get-ChildItem -File | ForEach-Object {
-            "{0}  {1}" -f (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLower(), $_.Name
-          } | Out-File -Encoding ascii SHA256SUMS.txt
-          Get-Content SHA256SUMS.txt
-          Pop-Location
-          Get-Item dist\AutoClicker.exe | Select-Object Name, Length
-          "tag=$tag" >> $env:GITHUB_OUTPUT
+          try {
+            $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+            $tag = "v$ver"
+            New-Item -ItemType Directory -Force dist, dist\AutoClicker | Out-Null
+            Copy-Item target\release\AutoClicker.exe dist\AutoClicker.exe
+            Copy-Item target\release\AutoClicker.exe dist\AutoClicker\AutoClicker.exe
+            Copy-Item README.md dist\AutoClicker\README.md
+            Copy-Item src\main.rs dist\AutoClicker\auto_clicker.rs
+            Compress-Archive -Path dist\AutoClicker\* -DestinationPath "dist\AutoClicker-$tag-windows-x64.zip" -Force
+            $files = @(Get-ChildItem dist -File)
+            $lines = foreach ($f in $files) {
+              "{0}  {1}" -f (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower(), $f.Name
+            }
+            [IO.File]::WriteAllLines("$PWD\dist\SHA256SUMS.txt", [string[]]$lines)
+            $lines
+            $size = (Get-Item dist\AutoClicker.exe).Length
+            Write-Host "::notice::AutoClicker.exe $tag - $size байт"
+            "tag=$tag" >> $env:GITHUB_OUTPUT
+          } catch {
+            Write-Host "::error::Упаковка: $($_.Exception.Message)"
+            Get-ChildItem target\release -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "::warning::$($_.Name)" }
+            exit 1
+          }
 
       - name: Проверка запуска exe
         shell: pwsh
         run: |
           # Выбираем пункт 0 (Выход) — программа должна стартовать и корректно закрыться
-          "0" | .\dist\AutoClicker.exe
-          if ($LASTEXITCODE -ne 0) { throw "exe завершился с кодом $LASTEXITCODE" }
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          $out = "0" | .\dist\AutoClicker.exe 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::exe завершился с кодом $LASTEXITCODE"; exit 1 }
+          if ($out -notmatch "Пока") { Write-Host "::error::Неожиданный вывод exe"; exit 1 }
+          Write-Host "::notice::Запуск exe проверен"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: AutoClicker-windows-x64
           path: |
