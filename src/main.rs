@@ -434,7 +434,7 @@ impl App {
         let trig = SHARED.trigger.load(Relaxed);
         let lmb = trig == TRIGGER_LMB;
         self.label(hdc, "КОГДА КЛИКАТЬ", 218);
-        for (i, t) in ["Держу ЛКМ", "Клавиша вкл/выкл", "Держу клавишу"].iter().enumerate() {
+        for (i, t) in ["Держу ЛКМ", "Вкл / выкл", "Держу клавишу"].iter().enumerate() {
             self.option(hdc, TRIG0 + i as u32, &self.trig_rect(i), t, trig == i as u8, f.body);
         }
         let kr = self.key_rect();
@@ -450,7 +450,7 @@ impl App {
             let tr = rect(kr.left, kr.top, kr.right, kr.bottom - self.s(8));
             text(hdc, &hk, &tr, kf, INK, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             let cap = rect(kr.left, kr.bottom - self.s(15), kr.right, kr.bottom - self.s(2));
-            text(hdc, "клавиша · нажми, чтобы сменить", &cap, f.small, INK3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            text(hdc, "нажми, чтобы сменить", &cap, f.small, INK3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         let hint = if self.capturing {
             "Нажмите любую клавишу или боковую кнопку мыши. Esc — отмена.".to_string()
@@ -548,7 +548,7 @@ impl App {
         let fh = self.s(24);
         disc(hdc, self.s(M) + self.s(6), fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2);
         let status = if on && lmb && !clicking() {
-            "Включено · зажми ЛКМ — пойдут клики".to_string()
+            "Включено · зажми ЛКМ".to_string()
         } else if on {
             if a == 1 {
                 let sec = (clicker::now_ms().saturating_sub(SHARED.started_ms.load(Relaxed))) as f64 / 1000.0;
