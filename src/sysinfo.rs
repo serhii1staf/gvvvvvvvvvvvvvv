@@ -293,7 +293,7 @@ pub fn tips(spec: &Spec, load: &Load, roblox: bool) -> Vec<String> {
     if spec.on_battery {
         v.push("Ноутбук работает от батареи — подключи зарядку: без неё Windows режет частоту процессора и видеокарты.".into());
     }
-    if spec.hz > 60 {
+    if spec.hz >= 75 {
         v.push(format!(
             "Экран {} Гц: в Roblox (Esc → Настройки → «Максимальная частота кадров») поставь {} или больше — иначе FPS упрётся в 60.",
             spec.hz, spec.hz

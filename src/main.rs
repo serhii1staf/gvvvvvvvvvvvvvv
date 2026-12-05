@@ -285,6 +285,23 @@ fn group(n: u64) -> String {
     out
 }
 
+/// 40 123 456 → «40,1 млн», 321 421 → «321 тыс.»
+fn compact(n: u64) -> String {
+    let f = |v: f64, u: &str| {
+        let t = if v >= 100.0 { format!("{:.0}", v) } else { format!("{:.1}", v).replace('.', ",") };
+        format!("{} {u}", t.trim_end_matches(",0"))
+    };
+    if n >= 1_000_000_000 {
+        f(n as f64 / 1e9, "млрд")
+    } else if n >= 1_000_000 {
+        f(n as f64 / 1e6, "млн")
+    } else if n >= 10_000 {
+        f(n as f64 / 1e3, "тыс.")
+    } else {
+        group(n)
+    }
+}
+
 fn plural(n: u64, one: &str, few: &str, many: &str) -> String {
     let (m10, m100) = (n % 10, n % 100);
     let w = if m10 == 1 && m100 != 11 {
@@ -2005,7 +2022,7 @@ impl App {
             let stats = [("друзей", i.friends), ("подписчиков", i.followers), ("подписок", i.following)];
             let mut x = tx;
             for (k, v) in stats {
-                let num = group(v);
+                let num = compact(v);
                 let w = text_width(hdc, &num, f.num).max(self.s(20));
                 text(hdc, &num, &rect(x, pc.top + self.s(66), x + w + self.s(4), pc.top + self.s(96)), f.num, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 text(hdc, k, &rect(x, pc.top + self.s(94), x + self.s(130), pc.top + self.s(110)), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -2043,10 +2060,10 @@ impl App {
             "—".into()
         };
         let cells: [(&str, String); 6] = [
-            ("играют сейчас", group(i.playing)),
-            ("посещений", group(i.visits)),
+            ("играют сейчас", compact(i.playing)),
+            ("посещений", compact(i.visits)),
             ("лайков", likes),
-            ("в избранном", group(i.favorites)),
+            ("в избранном", compact(i.favorites)),
             ("игроков на сервере", if i.max_players > 0 { format!("до {}", i.max_players) } else { "—".into() }),
             ("обновлена", if i.updated.is_empty() { "—".into() } else { i.updated.clone() }),
         ];
@@ -2054,7 +2071,7 @@ impl App {
         for (k, (name, val)) in cells.iter().enumerate() {
             let cx = tx + (k as i32 % 3) * cw;
             let cy = gc.top + self.s(68) + (k as i32 / 3) * self.s(54);
-            text(hdc, val, &rect(cx, cy, cx + cw - self.s(6), cy + self.s(30)), f.num, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(hdc, val, &rect(cx, cy, cx + cw - self.s(6), cy + self.s(30)), f.key, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             text(hdc, name, &rect(cx, cy + self.s(28), cx + cw - self.s(6), cy + self.s(44)), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         let about = if i.game_about.is_empty() { String::new() } else { i.game_about.replace('\r', "").replace('\n', " ") };
