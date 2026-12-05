@@ -785,7 +785,7 @@ impl App {
             hdc,
             GAMECLK,
             &self.gameclk_rect(),
-            "Игровые клики — чтобы засчитывали Roblox и др.",
+            "Игровые клики (для Roblox и др. игр)",
             SHARED.game_clicks.load(Relaxed),
         );
     }
