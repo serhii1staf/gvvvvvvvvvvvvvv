@@ -66,6 +66,8 @@ pub struct Running {
     pub roblox_exe: Option<PathBuf>,
     /// Когда запущен Roblox (чтобы понять, видел ли он новые настройки).
     pub roblox_started: Option<SystemTime>,
+    /// pid процесса игры (0 — нет)
+    pub pid: u32,
 }
 
 impl Running {
@@ -92,6 +94,10 @@ fn start_time(pid: u32) -> Option<SystemTime> {
         let unix = t.checked_sub(116_444_736_000_000_000)?;
         Some(UNIX_EPOCH + Duration::from_nanos(unix * 100))
     }
+}
+
+pub fn exe_path_of(pid: u32) -> Option<PathBuf> {
+    exe_path(pid)
 }
 
 fn exe_path(pid: u32) -> Option<PathBuf> {
@@ -140,7 +146,7 @@ pub fn detect(fg_exe: &str) -> Running {
     };
     let (roblox_exe, roblox_started) =
         if *nice == "Roblox" { (exe_path(*pid), start_time(*pid)) } else { (None, None) };
-    Running { name: nice.to_string(), roblox_exe, roblox_started }
+    Running { name: nice.to_string(), roblox_exe, roblox_started, pid: *pid }
 }
 
 // ---------------- цветовой фильтр (любая игра) ----------------
@@ -226,10 +232,42 @@ pub struct Rbx {
     pub no_grass: bool,
     pub gray_sky: bool,
     pub low_detail: bool,
+    /// 0 авто, 1 DirectX 11, 2 Vulkan, 3 OpenGL
+    pub renderer: u8,
+    /// не увеличивать картинку под масштаб Windows (на ноутбуках с 125–150% — заметно больше FPS)
+    pub no_dpi: bool,
+    /// не пересчитывать освещение (свет «замирает», FPS выше)
+    pub pause_light: bool,
+    /// настоящий полный экран по Alt+Enter
+    pub exclusive_fs: bool,
+}
+
+impl Rbx {
+    /// «Картошка» — всё на минимум ради FPS.
+    pub fn potato() -> Rbx {
+        Rbx {
+            quality: 1,
+            textures: 1,
+            msaa: 1,
+            no_grass: true,
+            gray_sky: true,
+            low_detail: true,
+            renderer: 0,
+            no_dpi: true,
+            pause_light: true,
+            exclusive_fs: false,
+        }
+    }
 }
 
 /// Все флаги, которыми управляет автокликер (все — из allowlist Roblox).
-const OUR_KEYS: [&str; 12] = [
+const OUR_KEYS: [&str; 18] = [
+    "FFlagDebugGraphicsPreferD3D11",
+    "FFlagDebugGraphicsPreferVulkan",
+    "FFlagDebugGraphicsPreferOpenGL",
+    "DFFlagDisableDPIScale",
+    "DFFlagDebugPauseVoxelizer",
+    "FFlagHandleAltEnterFullscreenManually",
     "DFIntDebugFRMQualityLevelOverride",
     "DFFlagTextureQualityOverrideEnabled",
     "DFIntTextureQualityOverride",
@@ -286,6 +324,21 @@ fn desired(r: &Rbx) -> Vec<(&'static str, String)> {
             v.push((k, "0".into()));
         }
     }
+    match r.renderer {
+        1 => v.push(("FFlagDebugGraphicsPreferD3D11", "True".into())),
+        2 => v.push(("FFlagDebugGraphicsPreferVulkan", "True".into())),
+        3 => v.push(("FFlagDebugGraphicsPreferOpenGL", "True".into())),
+        _ => {}
+    }
+    if r.no_dpi {
+        v.push(("DFFlagDisableDPIScale", "True".into()));
+    }
+    if r.pause_light {
+        v.push(("DFFlagDebugPauseVoxelizer", "True".into()));
+    }
+    if r.exclusive_fs {
+        v.push(("FFlagHandleAltEnterFullscreenManually", "False".into()));
+    }
     v
 }
 
@@ -338,6 +391,23 @@ fn targets(running: Option<&Path>) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Самый свежий установленный RobloxPlayerBeta.exe (чтобы запустить Roblox, если он закрыт).
+pub fn installed_exe() -> Option<PathBuf> {
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for f in targets(None) {
+        if f.to_string_lossy().contains("Modifications") {
+            continue;
+        }
+        let Some(dir) = f.parent().and_then(|d| d.parent()) else { continue };
+        let exe = dir.join("RobloxPlayerBeta.exe");
+        let t = std::fs::metadata(&exe).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+        if best.as_ref().map_or(true, |(bt, _)| t > *bt) {
+            best = Some((t, exe));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 /// Есть ли Roblox на этом ПК вообще.

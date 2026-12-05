@@ -1,8 +1,9 @@
 #![windows_subsystem = "windows"]
 //! Автокликер для Windows — окно в «бумажном» стиле.
 //! Rust + чистый Win32/GDI: без браузера, без рантаймов, один маленький exe.
-//! Вкладки: «Кликер», «Зум», «Где», «Графика».
+//! Большое окно с боковыми вкладками: «Кликер», «Зум», «Где», «Графика», «FPS».
 
+mod boost;
 mod clicker;
 mod filter;
 mod game;
@@ -14,6 +15,7 @@ mod zoom;
 
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
@@ -32,21 +34,32 @@ pub const MAX_INTERVAL: u32 = 600_000;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CLASS: &str = "AutoClickerPaperWindow";
 
-// логические размеры окна (при 100% масштабе)
-const W: i32 = 380;
-const H: i32 = 676;
+// логические размеры окна (при 100% масштабе). Окно можно растягивать и разворачивать.
+const W0: i32 = 980;
+const H0: i32 = 640;
+const MIN_W: i32 = 900;
+const MIN_H: i32 = 600;
 const M: i32 = 22;
 const HEADER: i32 = 74;
-const TAB_Y: i32 = 86;
-const TAB_H: i32 = 30;
+/// ширина боковой панели с вкладками
+const SB: i32 = 236;
+/// левый край содержимого вкладки
+const CX: i32 = SB + 26;
+/// максимальная ширина содержимого (на широком экране не растягиваем бесконечно)
+const CMAX: i32 = 760;
+const TAB_Y: i32 = 98;
+const TAB_H: i32 = 46;
+const TAB_GAP: i32 = 6;
+const WIN_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
 const ID_EDIT: usize = 100;
 const TIMER_UI: usize = 1;
 const TIMER_CAPTURE: usize = 2;
 const TIMER_ZOOM: usize = 3;
+const WM_APP_RESTARTED: u32 = 0x8000 + 20;
 
 // кликабельные элементы
-const TAB0: u32 = 1; // 1..=3
+const TAB0: u32 = 1; // 1..=5
 const CHIP0: u32 = 10; // 10..=15
 const KEYBOX: u32 = 20;
 const TRIG0: u32 = 30; // 30..=32
@@ -71,11 +84,32 @@ const RGRASS: u32 = 190;
 const RSKY: u32 = 191;
 const RLOD: u32 = 192;
 const RRESET: u32 = 193;
+const RREN0: u32 = 200; // 200..=203
+const RDPI: u32 = 210;
+const RLIGHT: u32 = 211;
+const RFS: u32 = 212;
+const RPOTATO: u32 = 213;
+const RESTART: u32 = 220;
+const BPRIO: u32 = 230;
+const BBG: u32 = 231;
+const BPOWER: u32 = 232;
+const BMIN: u32 = 233;
 
 const TAB_CLICKER: u8 = 0;
 const TAB_ZOOM: u8 = 1;
 const TAB_WHERE: u8 = 2;
 const TAB_GFX: u8 = 3;
+const TAB_BOOST: u8 = 4;
+const TAB_NAMES: [(&str, &str); 5] = [
+    ("Кликер", "интервал, кнопка, режим"),
+    ("Зум", "приближение на ПКМ"),
+    ("Где", "только в игре, индикатор"),
+    ("Графика", "цвета экрана, Roblox"),
+    ("FPS", "ускорение, рестарт Roblox"),
+];
+
+/// Результат перезапуска Roblox из фонового потока.
+static RESTART_MSG: Mutex<String> = Mutex::new(String::new());
 
 const CHIPS: [u32; 6] = [1, 10, 50, 100, 500, 1000];
 
@@ -126,6 +160,9 @@ struct App {
     edit_brush: HBRUSH,
     texture: Vec<u32>,
     tex_size: (i32, i32),
+    /// логический размер клиентской области
+    lw: i32,
+    lh: i32,
     hover: u32,
     tracking: bool,
     capturing: bool,
@@ -139,6 +176,15 @@ struct App {
     rbx_status: String,
     /// состояние настроек у запущенного Roblox (ок?, текст)
     rbx_live: Option<(bool, String)>,
+    boost: boost::Boost,
+    /// какие фоновые программы сейчас приторможены
+    boosted: Vec<String>,
+    /// перезапуск Roblox: идёт сейчас / ждёт подтверждения (до какого тика) / итог
+    restarting: bool,
+    restart_armed: u32,
+    restart_msg: String,
+    /// до какого тика показывать restart_msg
+    msg_until: u32,
     ticks: u32,
     hand: HCURSOR,
     arrow: HCURSOR,
@@ -215,99 +261,123 @@ impl App {
     fn r(&self, l: i32, t: i32, w: i32, h: i32) -> RECT {
         rect(self.s(l), self.s(t), self.s(l + w), self.s(t + h))
     }
+    /// ширина содержимого вкладки (логическая)
+    fn cw(&self) -> i32 {
+        (self.lw - M - CX).min(CMAX)
+    }
+    /// левый/правый край содержимого в пикселях
+    fn cl(&self) -> i32 {
+        self.s(CX)
+    }
+    fn cr(&self) -> i32 {
+        self.s(CX + self.cw())
+    }
     fn cols(&self, n: i32, i: usize, y: i32, h: i32) -> RECT {
         let gap = 6;
-        let w = (W - 2 * M - gap * (n - 1)) / n;
-        self.r(M + i as i32 * (w + gap), y, w, h)
+        let w = (self.cw() - gap * (n - 1)) / n;
+        self.r(CX + i as i32 * (w + gap), y, w, h)
+    }
+    fn row(&self, y: i32, h: i32) -> RECT {
+        self.r(CX, y, self.cw(), h)
     }
 
     // ---------- раскладка ----------
+    // боковая панель
     fn tab_rect(&self, i: usize) -> RECT {
-        let w = (W - 2 * M - 12) / 4;
-        self.r(M + i as i32 * (w + 4), TAB_Y, w, TAB_H)
+        self.r(M, TAB_Y + i as i32 * (TAB_H + TAB_GAP), SB - M - 14, TAB_H)
+    }
+    fn side_game_rect(&self) -> RECT {
+        self.r(M, TAB_Y + 5 * (TAB_H + TAB_GAP) + 8, SB - M - 14, 40)
+    }
+    fn start_rect(&self) -> RECT {
+        self.r(M, self.lh - 160, SB - M - 14, 58)
     }
     // вкладка «Кликер»
     fn field_rect(&self) -> RECT {
-        self.r(M, 152, W - 2 * M, 50)
+        self.r(CX, 116, self.cw() / 2 - 3, 50)
     }
     fn chip_rect(&self, i: usize) -> RECT {
-        self.cols(6, i, 212, 28)
+        self.cols(6, i, 176, 28)
     }
     fn trig_rect(&self, i: usize) -> RECT {
-        self.cols(3, i, 274, 38)
+        self.cols(3, i, 238, 38)
     }
     fn key_rect(&self) -> RECT {
-        self.r(M, 322, 150, 44)
+        self.r(CX, 286, 160, 44)
     }
     fn btn_rect(&self, i: usize) -> RECT {
-        self.cols(3, i, 400, 34)
+        self.cols(3, i, 364, 34)
     }
     fn act_rect(&self, i: usize) -> RECT {
-        self.cols(2, i, 466, 34)
+        self.cols(2, i, 430, 34)
     }
     fn gameclk_rect(&self) -> RECT {
-        self.r(M, 510, W - 2 * M, 24)
+        self.row(474, 24)
     }
     // вкладка «Графика»
     fn gcol_rect(&self, i: usize) -> RECT {
-        self.cols(4, i % 4, if i < 4 { 218 } else { 252 }, 28)
+        self.cols(8, i, 114, 30)
     }
     fn rrow_rect(&self, row: i32, i: usize) -> RECT {
-        let x0 = M + 72;
-        let w = (W - M - x0 - 18) / 4;
-        self.r(x0 + i as i32 * (w + 6), 330 + row * 32, w, 26)
+        let x0 = CX + 86;
+        let w = (CX + self.cw() - x0 - 18) / 4;
+        self.r(x0 + i as i32 * (w + 6), 198 + row * 31, w, 26)
     }
     fn rchk_rect(&self, i: usize) -> RECT {
-        let half = (W - 2 * M) / 2;
+        let half = self.cw() / 2;
+        let (col, row) = ((i % 2) as i32, (i / 2) as i32);
+        self.r(CX + col * (half + 6), 326 + row * 26, half - 6, 22)
+    }
+    fn rbtn_rect(&self, i: usize) -> RECT {
         match i {
-            0 => self.r(M, 428, half, 22),
-            1 => self.r(M + half + 6, 428, half - 6, 22),
-            _ => self.r(M, 456, W - 2 * M - 100, 22),
+            0 => self.r(CX, 410, 210, 32),
+            1 => self.r(CX + 218, 410, 110, 32),
+            _ => self.r(CX + self.cw() - 230, 410, 230, 32),
         }
     }
-    fn rreset_rect(&self) -> RECT {
-        self.r(W - M - 92, 454, 92, 26)
+    // вкладка «FPS»
+    fn restart_rect(&self) -> RECT {
+        self.r(CX, 116, 250, 46)
+    }
+    fn bchk_rect(&self, i: usize) -> RECT {
+        self.row(198 + i as i32 * 58, 22)
     }
     // вкладка «Зум»
     fn zon_rect(&self) -> RECT {
-        self.r(M, 134, W - 2 * M, 22)
+        self.row(98, 22)
     }
     fn zmode_rect(&self, i: usize) -> RECT {
-        self.cols(2, i, 188, 38)
+        self.cols(2, i, 152, 38)
     }
     fn zlvl_rect(&self, i: usize) -> RECT {
-        self.cols(6, i, 260, 30)
+        self.cols(6, i, 224, 30)
     }
     fn zsize_rect(&self, i: usize) -> RECT {
-        self.cols(3, i, 326, 34)
+        self.cols(3, i, 290, 34)
     }
     fn zcross_rect(&self) -> RECT {
-        self.r(M, 372, W - 2 * M, 22)
+        self.row(336, 22)
     }
     // вкладка «Где работает»
     fn where_rect(&self, i: usize) -> RECT {
-        self.cols(2, i, 152, 38)
+        self.cols(2, i, 116, 38)
     }
     fn prog_rect(&self) -> RECT {
-        self.r(M, 202, W - 2 * M - 118, 44)
+        self.r(CX, 166, self.cw() - 118, 44)
     }
     fn pick_rect(&self) -> RECT {
-        self.r(W - M - 110, 202, 110, 44)
+        self.r(CX + self.cw() - 110, 166, 110, 44)
     }
     fn hidcur_rect(&self) -> RECT {
-        self.r(M, 304, W - 2 * M, 22)
+        self.row(268, 22)
     }
     fn ind_rect(&self) -> RECT {
-        self.r(M, 388, W - 2 * M, 22)
-    }
-    // общее
-    fn start_rect(&self) -> RECT {
-        self.r(M, 548, W - 2 * M, 58)
+        self.row(352, 22)
     }
 
     fn items(&self) -> Vec<(u32, RECT)> {
-        let mut v = Vec::with_capacity(24);
-        for i in 0..4 {
+        let mut v = Vec::with_capacity(32);
+        for i in 0..TAB_NAMES.len() {
             v.push((TAB0 + i as u32, self.tab_rect(i)));
         }
         match self.tab {
@@ -337,11 +407,20 @@ impl App {
                     v.push((RQ0 + i as u32, self.rrow_rect(0, i)));
                     v.push((RT0 + i as u32, self.rrow_rect(1, i)));
                     v.push((RM0 + i as u32, self.rrow_rect(2, i)));
+                    v.push((RREN0 + i as u32, self.rrow_rect(3, i)));
                 }
-                v.push((RGRASS, self.rchk_rect(0)));
-                v.push((RSKY, self.rchk_rect(1)));
-                v.push((RLOD, self.rchk_rect(2)));
-                v.push((RRESET, self.rreset_rect()));
+                for (i, id) in [RGRASS, RSKY, RLOD, RDPI, RLIGHT, RFS].iter().enumerate() {
+                    v.push((*id, self.rchk_rect(i)));
+                }
+                v.push((RPOTATO, self.rbtn_rect(0)));
+                v.push((RRESET, self.rbtn_rect(1)));
+                v.push((RESTART, self.rbtn_rect(2)));
+            }
+            TAB_BOOST => {
+                v.push((RESTART, self.restart_rect()));
+                for (i, id) in [BPRIO, BBG, BPOWER, BMIN].iter().enumerate() {
+                    v.push((*id, self.bchk_rect(i)));
+                }
             }
             TAB_ZOOM => {
                 v.push((ZON, self.zon_rect()));
@@ -381,6 +460,19 @@ impl App {
         }
     }
 
+    /// Пересчитать логический размер после изменения окна.
+    unsafe fn update_size(&mut self) {
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(self.hwnd, &mut cr);
+        if cr.right <= 0 || cr.bottom <= 0 {
+            return; // свёрнуто
+        }
+        self.lw = (cr.right as f32 / self.scale).round() as i32;
+        self.lh = (cr.bottom as f32 / self.scale).round() as i32;
+        self.place_edit();
+        self.invalidate();
+    }
+
     unsafe fn place_edit(&self) {
         let f = self.field_rect();
         let h = self.s(32);
@@ -390,7 +482,7 @@ impl App {
             null_mut(),
             f.left + self.s(14),
             y,
-            f.right - f.left - self.s(80),
+            (f.right - f.left - self.s(80)).min(self.s(300)),
             h,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
@@ -452,7 +544,7 @@ impl App {
     // ---------- действия ----------
     unsafe fn on_click(&mut self, id: u32) {
         match id {
-            TAB0..=4 => {
+            TAB0..=5 => {
                 self.tab = (id - TAB0) as u8;
                 if self.capturing {
                     self.stop_capture();
@@ -506,6 +598,20 @@ impl App {
             RSKY => self.set_rbx(|r| r.gray_sky = !r.gray_sky),
             RLOD => self.set_rbx(|r| r.low_detail = !r.low_detail),
             RRESET => self.set_rbx(|r| *r = game::Rbx::default()),
+            RREN0..=203 => self.set_rbx(|r| r.renderer = (id - RREN0) as u8),
+            RDPI => self.set_rbx(|r| r.no_dpi = !r.no_dpi),
+            RLIGHT => self.set_rbx(|r| r.pause_light = !r.pause_light),
+            RFS => self.set_rbx(|r| r.exclusive_fs = !r.exclusive_fs),
+            RPOTATO => self.set_rbx(|r| *r = game::Rbx::potato()),
+            RESTART => {
+                self.on_restart();
+                self.invalidate();
+                return;
+            }
+            BPRIO => self.settings.boost_prio = !self.settings.boost_prio,
+            BBG => self.settings.boost_bg = !self.settings.boost_bg,
+            BPOWER => self.settings.boost_power = !self.settings.boost_power,
+            BMIN => self.settings.boost_min = !self.settings.boost_min,
             HIDCUR => {
                 let v = !filter::HIDDEN_CURSOR_ONLY.load(Relaxed);
                 filter::HIDDEN_CURSOR_ONLY.store(v, Relaxed);
@@ -516,8 +622,80 @@ impl App {
             _ => return,
         }
         self.save();
+        if matches!(id, BPRIO | BBG | BPOWER) {
+            self.run_boost();
+        }
         self.apply_zoom(true);
         self.invalidate();
+    }
+
+    // ---------- FPS ----------
+    /// Игра сейчас на переднем плане?
+    fn game_foreground(&self) -> bool {
+        if self.game.pid == 0 {
+            return false;
+        }
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, &mut pid);
+            pid == self.game.pid
+        }
+    }
+
+    fn run_boost(&mut self) {
+        let s = &self.settings;
+        let want = boost::Want { prio: s.boost_prio, background: s.boost_bg, power: s.boost_power };
+        let pid = if self.game.pid != 0 { Some(self.game.pid) } else { None };
+        let fg = self.game_foreground();
+        let names = self.boost.tick(&want, pid, fg);
+        if names != self.boosted {
+            self.boosted = names;
+            self.invalidate();
+        }
+    }
+
+    /// Кнопка «Перезапустить Roblox»: первый клик — «точно?», второй — перезапуск (в фоне, окно не замирает).
+    unsafe fn on_restart(&mut self) {
+        if self.restarting {
+            return;
+        }
+        let running = self.game.is_roblox() || boost::roblox_running();
+        if running && self.restart_armed <= self.ticks {
+            self.restart_armed = self.ticks + 40; // 4 секунды на подтверждение
+            return;
+        }
+        self.restart_armed = 0;
+        self.restarting = true;
+        self.restart_msg = if running { "Закрываю Roblox…".into() } else { "Запускаю Roblox…".into() };
+        let rbx = self.settings.rbx;
+        let hwnd = self.hwnd as isize;
+        std::thread::spawn(move || {
+            let msg = boost::restart_roblox(game::installed_exe(), |exe| {
+                game::apply(&rbx, exe);
+            });
+            if let Ok(mut m) = RESTART_MSG.lock() {
+                *m = msg;
+            }
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_APP_RESTARTED, 0, 0);
+            }
+        });
+    }
+
+    fn restart_label(&self) -> &'static str {
+        if self.restarting {
+            "Перезапускаю…"
+        } else if self.restart_armed > self.ticks {
+            "Точно? Нажми ещё раз"
+        } else if self.game.is_roblox() {
+            "↻ Перезапустить Roblox"
+        } else {
+            "▶ Запустить Roblox"
+        }
     }
 
     // ---------- графика ----------
@@ -533,6 +711,7 @@ impl App {
 
     unsafe fn set_rbx(&mut self, f: impl FnOnce(&mut game::Rbx)) {
         f(&mut self.settings.rbx);
+        self.restart_msg.clear();
         self.write_rbx(true);
         self.refresh_rbx_live();
     }
@@ -573,13 +752,19 @@ impl App {
         self.refresh_rbx_live();
         if g != self.game {
             let became_roblox = g.is_roblox() && !self.game.is_roblox();
+            let became_game = g.pid != 0 && self.game.pid == 0;
             self.game = g;
+            // свернуть себя, когда запускается игра (свёрнутое окно не рисуется вообще)
+            if became_game && self.settings.boost_min && self.ticks > 30 {
+                ShowWindow(self.hwnd, SW_MINIMIZE);
+            }
             if became_roblox && self.settings.rbx != game::Rbx::default() {
                 self.write_rbx(false);
             }
             self.refresh_rbx_live();
             self.invalidate();
         }
+        self.run_boost();
     }
 
     unsafe fn on_picked(&mut self) {
@@ -665,7 +850,7 @@ impl App {
     }
 
     unsafe fn label(&self, hdc: HDC, txt: &str, y: i32) {
-        let r = self.r(M, y, W - 2 * M, 16);
+        let r = self.row(y, 16);
         text_ex(hdc, txt, &r, self.fonts.label, INK2, DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
         // точечная линия до правого края
         let tw = text_width(hdc, txt, self.fonts.label) + txt.chars().count() as i32 * self.s(2).max(1);
@@ -698,54 +883,86 @@ impl App {
     }
 
     unsafe fn note(&self, hdc: HDC, txt: &str, y: i32, h: i32) {
-        let r = self.r(M, y, W - 2 * M, h);
+        let r = self.row(y, h);
         text(hdc, txt, &r, self.fonts.small, INK2, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
+    /// Боковая панель: вкладки-карточки, карточка игры, пунктир-разделитель.
     unsafe fn draw_tabs(&self, hdc: HDC) {
         let f = &self.fonts;
-        let names = ["Кликер", "Зум", "Где", "Графика"];
-        let base = self.s(TAB_Y + TAB_H);
-        // линия под вкладками
-        fill(hdc, &rect(self.s(M) - self.s(6), base - 1, self.s(W - M) + self.s(6), base), INK3);
-        for (i, n) in names.iter().enumerate() {
+        for (i, (name, cap)) in TAB_NAMES.iter().enumerate() {
             let r = self.tab_rect(i);
             let id = TAB0 + i as u32;
-            if self.tab as usize == i {
-                let rr = rect(r.left, r.top, r.right, base);
-                fill(hdc, &rr, CARD);
-                // рамка без нижней стороны
-                fill(hdc, &rect(rr.left, rr.top, rr.right, rr.top + 1), INK);
-                fill(hdc, &rect(rr.left, rr.top, rr.left + 1, rr.bottom), INK);
-                fill(hdc, &rect(rr.right - 1, rr.top, rr.right, rr.bottom), INK);
-                // «загнутый» уголок
-                fill(hdc, &rect(rr.left + 1, rr.top + 1, rr.right - 1, rr.top + self.s(3)), rgb(214, 186, 140));
-                text(hdc, n, &rr, f.body_b, INK, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            let sel = self.tab as usize == i;
+            let (bg, border, fg, fg2) = if sel {
+                (SEL, SEL, SEL_TEXT, rgb(196, 184, 160))
+            } else if self.hover == id {
+                (CARD_HOVER, INK3, INK, INK2)
             } else {
-                let rr = rect(r.left, r.top + self.s(4), r.right, base - 1);
-                let bg = if self.hover == id { rgb(232, 221, 200) } else { rgb(222, 209, 186) };
-                fill(hdc, &rr, bg);
-                frame(hdc, &rr, INK3, 1);
-                text(hdc, n, &rr, f.body, INK2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                (CARD, LINE, INK, INK2)
+            };
+            card(hdc, &r, bg, border, if sel { self.s(3) } else { self.s(2) });
+            if sel {
+                // красная «закладка» слева
+                fill(hdc, &rect(r.left, r.top, r.left + self.s(5), r.bottom), RED);
+                let ar = rect(r.right - self.s(26), r.top, r.right - self.s(6), r.bottom);
+                text(hdc, "›", &ar, f.title, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
+            let pad = self.s(17);
+            let t1 = rect(r.left + pad, r.top + self.s(6), r.right - self.s(26), r.top + self.s(27));
+            text(hdc, name, &t1, f.body_b, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            let t2 = rect(r.left + pad, r.top + self.s(26), r.right - self.s(26), r.bottom - self.s(5));
+            text(hdc, cap, &t2, f.small, fg2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+
+        // карточка «какая игра запущена»
+        let gr = self.side_game_rect();
+        dashed(hdc, &gr, LINE);
+        let found = !self.game.name.is_empty();
+        let cy = (gr.top + gr.bottom) / 2;
+        let (dc, db) = if found { (GREEN, rgb(25, 80, 40)) } else { (LINE, INK3) };
+        disc(hdc, gr.left + self.s(16), cy, self.s(6), dc, db);
+        let tr = rect(gr.left + self.s(30), gr.top, gr.right - self.s(6), gr.bottom);
+        let (t, col) = if found { (format!("Игра: {}", self.game.name), INK) } else { ("Игра не запущена".to_string(), INK2) };
+        text(hdc, &t, &tr, f.body_b, col, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // пунктир между панелью и содержимым
+        let x = self.s(SB);
+        let step = self.s(4).max(3);
+        let mut y = self.s(HEADER + 22);
+        let y2 = self.s(self.lh - 48);
+        while y < y2 {
+            fill(hdc, &rect(x, y, x + 1, y + 1), INK3);
+            y += step;
         }
     }
 
     unsafe fn draw_clicker(&self, hdc: HDC, hk: &str) {
         let f = &self.fonts;
-        self.label(hdc, "ИНТЕРВАЛ МЕЖДУ КЛИКАМИ", 132);
+        self.label(hdc, "ИНТЕРВАЛ МЕЖДУ КЛИКАМИ", 96);
         let fr = self.field_rect();
         card(hdc, &fr, CARD, INK, self.s(3));
         let unit = rect(fr.right - self.s(64), fr.top, fr.right - self.s(14), fr.bottom);
         text(hdc, "мс", &unit, f.body_b, INK2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         let cur = SHARED.interval_ms.load(Relaxed);
+        // справа от поля — сколько это кликов в секунду
+        let per = 1000.0 / cur.max(1) as f64;
+        let rate = if per >= 10.0 { format!("{}", per.round() as u64) } else { format!("{:.1}", per).replace('.', ",") };
+        let gc = SHARED.game_clicks.load(Relaxed);
+        let info = if gc && per > 25.0 {
+            format!("≈ {rate} кликов в секунду по таймеру. С игровыми кликами — до ~25 в секунду: каждый клик честно нажимается и отпускается.")
+        } else {
+            format!("≈ {rate} кликов в секунду. Меньше число — быстрее.")
+        };
+        let ir = rect(fr.right + self.s(14), fr.top, self.cr(), fr.bottom);
+        text(hdc, &info, &ir, f.small, INK2, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         for (i, v) in CHIPS.iter().enumerate() {
             self.option(hdc, CHIP0 + i as u32, &self.chip_rect(i), &v.to_string(), cur == *v, f.body);
         }
 
         let trig = SHARED.trigger.load(Relaxed);
         let lmb = trig == TRIGGER_LMB;
-        self.label(hdc, "КОГДА КЛИКАТЬ", 254);
+        self.label(hdc, "КОГДА КЛИКАТЬ", 218);
         for (i, t) in ["Держу ЛКМ", "Вкл / выкл", "Держу клавишу"].iter().enumerate() {
             self.option(hdc, TRIG0 + i as u32, &self.trig_rect(i), t, trig == i as u8, f.body);
         }
@@ -773,20 +990,20 @@ impl App {
         } else {
             format!("{hk}: нажал — кликает, нажал ещё раз — стоп.")
         };
-        let hr = rect(kr.right + self.s(12), kr.top - self.s(1), self.s(W - M), kr.bottom + self.s(2));
+        let hr = rect(kr.right + self.s(14), kr.top - self.s(1), self.cr(), kr.bottom + self.s(2));
         text(hdc, &hint, &hr, f.small, INK2, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
 
-        self.label(hdc, "КНОПКА МЫШИ", 380);
+        self.label(hdc, "КНОПКА МЫШИ", 344);
         let b = SHARED.button.load(Relaxed);
         for (i, t) in ["Левая", "Правая", "Средняя"].iter().enumerate() {
             self.option(hdc, BTN0 + i as u32, &self.btn_rect(i), t, b == i as u8, f.body);
         }
 
-        self.label(hdc, "ЧТО ДЕЛАТЬ", 446);
+        self.label(hdc, "ЧТО ДЕЛАТЬ", 410);
         if lmb {
             // в режиме «Держу ЛКМ» кнопку и так держит пользователь — только клики
             let a0 = self.act_rect(0);
-            let r = rect(self.s(M), a0.top, self.s(W - M), a0.bottom);
+            let r = rect(self.cl(), a0.top, self.cr(), a0.bottom);
             dashed(hdc, &r, LINE);
             text(hdc, "Кликать, пока зажата ЛКМ", &r, f.body, INK2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else {
@@ -801,6 +1018,13 @@ impl App {
             "Игровые клики (для Roblox и др. игр)",
             SHARED.game_clicks.load(Relaxed),
         );
+        self.note(
+            hdc,
+            "Игровые клики — нажатие и отпускание с паузой, как живой палец: игры (Roblox, оружие) их точно видят. \
+             Для оружия ставь 30–50 мс: чаще, чем стреляет оружие, игра всё равно не засчитает.",
+            504,
+            52,
+        );
     }
 
     unsafe fn draw_zoom(&self, hdc: HDC) {
@@ -808,17 +1032,17 @@ impl App {
         let s = &self.settings;
         self.checkbox(hdc, ZON, &self.zon_rect(), "Приближать, пока держу правую кнопку", s.zoom_on);
 
-        self.label(hdc, "ВИД", 168);
+        self.label(hdc, "ВИД", 132);
         self.option(hdc, ZMODE0, &self.zmode_rect(0), "Круг-прицел", s.zoom_mode == 0, f.body);
         self.option(hdc, ZMODE0 + 1, &self.zmode_rect(1), "Весь экран", s.zoom_mode == 1, f.body);
 
-        self.label(hdc, "УВЕЛИЧЕНИЕ", 240);
+        self.label(hdc, "УВЕЛИЧЕНИЕ", 204);
         for (i, v) in zoom::LEVELS.iter().enumerate() {
             self.option(hdc, ZLVL0 + i as u32, &self.zlvl_rect(i), &level_label(*v), s.zoom_level == i, f.body);
         }
 
         let circle = s.zoom_mode == zoom::MODE_CIRCLE;
-        self.label(hdc, "РАЗМЕР КРУГА", 306);
+        self.label(hdc, "РАЗМЕР КРУГА", 270);
         if circle {
             for (i, t) in ["Маленький", "Средний", "Большой"].iter().enumerate() {
                 self.option(hdc, ZSIZE0 + i as u32, &self.zsize_rect(i), t, s.zoom_size == i, f.body);
@@ -826,7 +1050,7 @@ impl App {
             self.checkbox(hdc, ZCROSS, &self.zcross_rect(), "Перекрестие и точка в центре круга", s.crosshair);
         } else {
             let r0 = self.zsize_rect(0);
-            let r = rect(self.s(M), r0.top, self.s(W - M), r0.bottom);
+            let r = rect(self.cl(), r0.top, self.cr(), r0.bottom);
             dashed(hdc, &r, LINE);
             text(hdc, "Приближается весь экран целиком", &r, f.body, INK2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
@@ -837,13 +1061,13 @@ impl App {
             "Работает, {when}: держишь ПКМ — приближается центр экрана, прицел остаётся на месте. \
              «Весь экран» почти не нагружает ПК, круг — тяжелее. Игру ставь в режим «Оконный без рамки»."
         );
-        self.note(hdc, &txt, 404, 100);
+        self.note(hdc, &txt, 368, 100);
     }
 
     unsafe fn draw_where(&self, hdc: HDC) {
         let f = &self.fonts;
         let only = filter::ONLY_TARGET.load(Relaxed);
-        self.label(hdc, "ГДЕ РАБОТАЮТ КЛИКИ И ЗУМ", 132);
+        self.label(hdc, "ГДЕ РАБОТАЮТ КЛИКИ И ЗУМ", 96);
         self.option(hdc, WHERE0, &self.where_rect(0), "Везде", !only, f.body);
         self.option(hdc, WHERE0 + 1, &self.where_rect(1), "Только в игре", only, f.body);
 
@@ -878,7 +1102,7 @@ impl App {
         } else {
             "«Только в игре» — нажми «Выбрать…» и кликни по окну игры. В других окнах ЛКМ и ПКМ будут как обычно."
         };
-        let hr = self.r(M, 252, W - 2 * M, 44);
+        let hr = self.row(216, 44);
         text(hdc, hint, &hr, f.small, if self.picking { RED } else { INK2 }, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
 
         self.checkbox(
@@ -891,7 +1115,7 @@ impl App {
         self.note(
             hdc,
             "В шутерах курсор скрыт, пока целишься, и виден в меню и инвентаре — так клики будут только при стрельбе. Работает не во всех играх.",
-            328,
+            292,
             48,
         );
 
@@ -908,71 +1132,179 @@ impl App {
         self.note(
             hdc,
             "Кружок жёлтый — включено, но сейчас пауза (не та программа или виден курсор). В окне автокликера клики и зум не работают никогда.",
-            422,
+            386,
             50,
         );
     }
 
+    /// Кнопка-действие (тёмная, как «Выбрать…»).
+    unsafe fn action_btn(&self, hdc: HDC, id: u32, r: &RECT, txt: &str, accent: bool) {
+        let hov = self.hover == id;
+        let bg = match (accent, hov) {
+            (true, false) => RED,
+            (true, true) => RED_HOVER,
+            (false, false) => SEL,
+            (false, true) => rgb(28, 25, 21),
+        };
+        card(hdc, r, bg, bg, self.s(2));
+        text(hdc, txt, r, self.fonts.body_b, SEL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
     unsafe fn draw_gfx(&self, hdc: HDC) {
         let f = &self.fonts;
-        self.label(hdc, "ИГРА", 132);
-        let gr = self.r(M, 150, W - 2 * M, 38);
-        card(hdc, &gr, CARD, INK, self.s(2));
-        let found = !self.game.name.is_empty();
-        let cy = (gr.top + gr.bottom) / 2;
-        disc(hdc, gr.left + self.s(16), cy, self.s(6), if found { GREEN } else { LINE }, if found { rgb(25, 80, 40) } else { INK3 });
-        let tr = rect(gr.left + self.s(30), gr.top, gr.right - self.s(10), gr.bottom);
-        let (t, col) = if found {
-            (format!("Запущена: {}", self.game.name), INK)
-        } else {
-            ("Игра не запущена".to_string(), INK2)
-        };
-        text(hdc, &t, &tr, f.body_b, col, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        self.label(hdc, "ЦВЕТА ЭКРАНА · ЛЮБАЯ ИГРА", 200);
+        self.label(hdc, "ЦВЕТА ЭКРАНА · ЛЮБАЯ ИГРА", 96);
         for (i, n) in game::COLOR_NAMES.iter().enumerate() {
             self.option(hdc, GCOL0 + i as u32, &self.gcol_rect(i), n, self.settings.color as usize == i, f.small);
         }
-        let note = if self.zoom.color_failed {
-            "Windows не дала включить фильтр на этом ПК."
+        let (note, nc) = if self.zoom.color_failed {
+            ("Windows не дала включить фильтр на этом ПК.", RED)
         } else {
-            "Фильтр Windows поверх картинки — игру не трогает."
+            ("Фильтр Windows поверх всего экрана: видеокарта почти не замечает, FPS не падает.", INK2)
         };
-        text(hdc, note, &self.r(M, 284, W - 2 * M, 18), f.small, if self.zoom.color_failed { RED } else { INK2 }, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        text(hdc, note, &self.row(148, 18), f.small, nc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
-        self.label(hdc, "ROBLOX · БЕЗ БАНА", 310);
+        self.label(hdc, "ROBLOX · ТОЛЬКО РАЗРЕШЁННЫЕ НАСТРОЙКИ, БЕЗ БАНА", 176);
         let r = &self.settings.rbx;
-        let rows: [(&str, u32, u8, [&str; 4]); 3] = [
+        let rows: [(&str, u32, u8, [&str; 4]); 4] = [
             ("Графика", RQ0, r.quality, ["Авто", "Мин", "Сред", "Макс"]),
             ("Текстуры", RT0, r.textures, ["Авто", "Низк", "Сред", "Выс"]),
             ("Сглаж.", RM0, r.msaa, ["Авто", "Выкл", "2×", "4×"]),
+            ("Рендер", RREN0, r.renderer, ["Авто", "DirectX 11", "Vulkan", "OpenGL"]),
         ];
         for (row, (name, id0, cur, opts)) in rows.iter().enumerate() {
             let c0 = self.rrow_rect(row as i32, 0);
-            let lr = rect(self.s(M), c0.top, c0.left - self.s(4), c0.bottom);
+            let lr = rect(self.cl(), c0.top, c0.left - self.s(4), c0.bottom);
             text(hdc, name, &lr, f.body, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             for (i, o) in opts.iter().enumerate() {
                 self.option(hdc, id0 + i as u32, &self.rrow_rect(row as i32, i), o, *cur as usize == i, f.small);
             }
         }
-        self.checkbox(hdc, RGRASS, &self.rchk_rect(0), "Без травы", r.no_grass);
-        self.checkbox(hdc, RSKY, &self.rchk_rect(1), "Серое небо", r.gray_sky);
-        self.checkbox(hdc, RLOD, &self.rchk_rect(2), "Простые модели (FPS)", r.low_detail);
-        let rr = self.rreset_rect();
-        self.option(hdc, RRESET, &rr, "Сбросить", false, f.small);
-        let (st, col) = if let Some((ok, t)) = &self.rbx_live {
+        let checks: [(u32, &str, bool); 6] = [
+            (RGRASS, "Без травы", r.no_grass),
+            (RSKY, "Серое небо", r.gray_sky),
+            (RLOD, "Простые модели (FPS)", r.low_detail),
+            (RDPI, "Без масштаба Windows (FPS)", r.no_dpi),
+            (RLIGHT, "Заморозить освещение (FPS)", r.pause_light),
+            (RFS, "Настоящий полный экран (Alt+Enter)", r.exclusive_fs),
+        ];
+        for (i, (id, t, on)) in checks.iter().enumerate() {
+            self.checkbox(hdc, *id, &self.rchk_rect(i), t, *on);
+        }
+        self.action_btn(hdc, RPOTATO, &self.rbtn_rect(0), "⚡ Максимум FPS", false);
+        self.option(hdc, RRESET, &self.rbtn_rect(1), "Сбросить", false, f.body);
+        self.action_btn(hdc, RESTART, &self.rbtn_rect(2), self.restart_label(), true);
+
+        let (st, col) = if !self.restart_msg.is_empty() {
+            (self.restart_msg.clone(), if self.restart_msg.starts_with('✓') { GREEN } else { INK2 })
+        } else if let Some((ok, t)) = &self.rbx_live {
             (t.clone(), if *ok { GREEN } else { RED })
         } else if self.rbx_status.is_empty() {
             (
-                "Только настройки из официального списка Roblox — их разрешено менять. Применяются после перезапуска Roblox. FPS выше 60 — в настройках самого Roblox."
+                "Применяются после перезапуска Roblox — красная кнопка сделает это сама. FPS выше 60 — в настройках самого Roblox."
                     .to_string(),
                 INK2,
             )
         } else {
             (self.rbx_status.clone(), INK2)
         };
-        let sr = self.r(M, 486, W - 2 * M, 56);
-        text(hdc, &st, &sr, f.small, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        text(hdc, &st, &self.row(450, 36), f.small, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        self.note(
+            hdc,
+            "Небо Roblox разрешает сделать только серым, а свои текстуры или фото на оружие — уже мод игры \
+             (за это бывает бан), поэтому их нет. «Полный экран»: зум и цвета поверх игры могут не показываться.",
+            490,
+            50,
+        );
+    }
+
+    unsafe fn draw_boost(&self, hdc: HDC) {
+        let f = &self.fonts;
+        self.label(hdc, "ROBLOX", 96);
+        let rr = self.restart_rect();
+        self.action_btn(hdc, RESTART, &rr, self.restart_label(), true);
+        let msg = if !self.restart_msg.is_empty() {
+            self.restart_msg.clone()
+        } else if self.game.is_roblox() {
+            "Закроет Roblox и сразу откроет снова — новые настройки графики применятся. \
+             Если зашёл в игру с сайта — вернёт в ту же игру."
+                .to_string()
+        } else {
+            "Откроет Roblox с новыми настройками графики.".to_string()
+        };
+        let mc = if self.restart_msg.starts_with('✓') { GREEN } else { INK2 };
+        let mr = rect(rr.right + self.s(14), rr.top - self.s(2), self.cr(), rr.bottom + self.s(4));
+        text(hdc, &msg, &mr, f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+
+        self.label(hdc, "УСКОРЕНИЕ, ПОКА ИГРАЕШЬ · ЛЮБАЯ ИГРА", 178);
+        let s = &self.settings;
+        let rows: [(u32, &str, bool, &str); 4] = [
+            (
+                BPRIO,
+                "Высокий приоритет игре",
+                s.boost_prio,
+                "Windows отдаёт процессор игре в первую очередь — пока окно игры активно. Как в Диспетчере задач.",
+            ),
+            (
+                BBG,
+                "Притормозить фоновые программы",
+                s.boost_bg,
+                "Браузеры, лаунчеры, облака, мессенджеры — низкий приоритет, пока ты в игре. Ничего не закрывается; Discord не трогаем.",
+            ),
+            (
+                BPOWER,
+                "Питание «Высокая производительность»",
+                s.boost_power,
+                "Процессор не сбрасывает частоту, пока запущена игра. Потом схема питания вернётся как была.",
+            ),
+            (
+                BMIN,
+                "Сворачивать автокликер, когда запускается игра",
+                s.boost_min,
+                "Свёрнутое окно вообще не рисуется — ноль нагрузки. Горячая клавиша, клики и зум работают.",
+            ),
+        ];
+        for (i, (id, t, on, n)) in rows.iter().enumerate() {
+            let r = self.bchk_rect(i);
+            self.checkbox(hdc, *id, &r, t, *on);
+            let nr = rect(r.left + self.s(28), r.bottom + self.s(1), r.right, r.bottom + self.s(32));
+            text(hdc, n, &nr, f.small, INK2, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        }
+
+        // что включено прямо сейчас
+        let sr = self.row(440, 46);
+        card(hdc, &sr, CARD, INK3, self.s(2));
+        let (st, col) = if self.game.pid == 0 {
+            ("Игра не запущена — ускорение включится само, когда ты в неё зайдёшь.".to_string(), INK2)
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            if self.boost.game_boosted() {
+                parts.push(format!("{} — высокий приоритет", self.game.name));
+            } else if s.boost_prio {
+                parts.push(format!("{} в фоне — приоритет обычный", self.game.name));
+            }
+            if !self.boosted.is_empty() {
+                let n = self.boosted.len() as u64;
+                parts.push(format!("приторможено {} {}", n, plural(n, "программа", "программы", "программ")));
+            }
+            if self.boost.power_on() {
+                parts.push("питание на максимум".into());
+            } else if s.boost_power && self.boost.power_failed {
+                parts.push("схему питания Windows сменить не дала".into());
+            }
+            if parts.is_empty() {
+                ("Ускорение выключено.".to_string(), INK2)
+            } else {
+                (format!("✓ {}", parts.join(" · ")), GREEN)
+            }
+        };
+        let tr = rect(sr.left + self.s(12), sr.top + self.s(5), sr.right - self.s(10), sr.bottom - self.s(3));
+        text(hdc, &st, &tr, f.body_b, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        self.note(
+            hdc,
+            "В память игр ничего не пишем — античит это не волнует. Закрыл игру или автокликер — всё вернётся как было.",
+            494,
+            40,
+        );
     }
 
     unsafe fn draw(&self, hdc: HDC, cw: i32) {
@@ -983,12 +1315,12 @@ impl App {
         let lmb = trig == TRIGGER_LMB;
 
         // ----- шапка (картон) -----
-        text(hdc, "Автокликер", &self.r(M, 12, 240, 36), f.title, KRAFT_INK, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        text(hdc, "Автокликер", &self.r(M, 12, 300, 36), f.title, KRAFT_INK, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         if self.game.name.is_empty() {
             text(
                 hdc,
                 "кликает за тебя · бумажная версия",
-                &self.r(M + 1, 45, 260, 18),
+                &self.r(M + 1, 45, 400, 18),
                 f.sub,
                 rgb(96, 70, 38),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -999,13 +1331,13 @@ impl App {
             text(
                 hdc,
                 &format!("запущена игра: {}", self.game.name),
-                &self.r(M + 16, 45, 250, 18),
+                &self.r(M + 16, 45, 400, 18),
                 f.sub,
                 KRAFT_INK,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
             );
         }
-        let st = self.r(W - M - 78, 20, 78, 30);
+        let st = self.r(self.lw - M - 78, 20, 78, 30);
         let sc = if on { RED } else { GREEN };
         frame(hdc, &st, sc, self.s(2).max(2));
         let inner = rect(st.left + self.s(4), st.top + self.s(4), st.right - self.s(4), st.bottom - self.s(4));
@@ -1017,10 +1349,11 @@ impl App {
             TAB_CLICKER => self.draw_clicker(hdc, &hk),
             TAB_ZOOM => self.draw_zoom(hdc),
             TAB_GFX => self.draw_gfx(hdc),
+            TAB_BOOST => self.draw_boost(hdc),
             _ => self.draw_where(hdc),
         }
 
-        // ----- большая кнопка -----
+        // ----- большая кнопка (внизу боковой панели) -----
         let sr = self.start_rect();
         let hov = self.hover == START;
         let col = match (on, hov) {
@@ -1039,7 +1372,7 @@ impl App {
             (false, false) => "СТАРТ",
             (false, true) => "СТОП",
         };
-        text_ex(hdc, big, &sr, f.big, SEL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE, self.s(5));
+        text_ex(hdc, big, &sr, f.big, SEL_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE, self.s(3));
         let hint2 = if lmb {
             if self.settings.zoom_on {
                 format!("{hk} — вкл/выкл · держи ЛКМ — клики, ПКМ — зум")
@@ -1051,13 +1384,14 @@ impl App {
         } else {
             format!("или {hk} — в любой программе, даже свёрнутой")
         };
-        text(hdc, &hint2, &self.r(M, 612, W - 2 * M, 18), f.small, INK2, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let hr = rect(sr.left, sr.bottom + self.s(8), sr.right, sr.bottom + self.s(50));
+        text(hdc, &hint2, &hr, f.small, INK2, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
 
         // ----- подвал -----
-        let ly = self.s(638);
+        let ly = self.s(self.lh - 42);
         hline_dotted(hdc, self.s(M), cw - self.s(M), ly, INK3, self.s(4).max(3));
-        let fy = self.s(644);
-        let fh = self.s(24);
+        let fy = self.s(self.lh - 36);
+        let fh = self.s(26);
         disc(hdc, self.s(M) + self.s(6), fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2);
         let only = filter::ONLY_TARGET.load(Relaxed) && !filter::target().is_empty();
         let status = if on && !clicking() {
@@ -1087,9 +1421,9 @@ impl App {
         } else {
             "Выключено".to_string()
         };
-        let sr2 = rect(self.s(M) + self.s(20), fy, cw - self.s(M) - self.s(50), fy + fh);
+        let sr2 = rect(self.s(M) + self.s(20), fy, cw - self.s(M) - self.s(80), fy + fh);
         text(hdc, &status, &sr2, f.body_b, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let vr = rect(cw - self.s(M) - self.s(60), fy, cw - self.s(M), fy + fh);
+        let vr = rect(cw - self.s(M) - self.s(80), fy, cw - self.s(M), fy + fh);
         text(hdc, &format!("v{VERSION}"), &vr, f.small, INK3, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 }
@@ -1097,11 +1431,35 @@ impl App {
 // ---------------- оконная процедура ----------------
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_GETMINMAXINFO {
+        // окно можно растягивать, но не меньше, чем влезает всё содержимое
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let sc = dpi as f32 / 96.0;
+        let mut r = rect(0, 0, (MIN_W as f32 * sc).round() as i32, (MIN_H as f32 * sc).round() as i32);
+        AdjustWindowRectExForDpi(&mut r, WIN_STYLE, 0, 0, dpi);
+        let mmi = &mut *(lp as *mut MINMAXINFO);
+        mmi.ptMinTrackSize = POINT { x: r.right - r.left, y: r.bottom - r.top };
+        return 0;
+    }
     let Some(a) = app() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
     match msg {
         WM_ERASEBKGND => 1,
+        WM_SIZE => {
+            if wp as u32 != SIZE_MINIMIZED {
+                a.update_size();
+            }
+            0
+        }
+        WM_APP_RESTARTED => {
+            a.restarting = false;
+            a.restart_msg = RESTART_MSG.lock().map(|m| m.clone()).unwrap_or_default();
+            a.msg_until = a.ticks + 200;
+            a.detect_game();
+            a.invalidate();
+            0
+        }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -1202,6 +1560,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 TIMER_UI => {
                     a.ticks = a.ticks.wrapping_add(1);
+                    // «Точно? Нажми ещё раз» истекло / сообщение о перезапуске устарело
+                    if a.restart_armed != 0 && a.ticks == a.restart_armed {
+                        a.restart_armed = 0;
+                        a.invalidate();
+                    }
+                    if !a.restart_msg.is_empty() && !a.restarting && a.ticks == a.msg_until {
+                        a.restart_msg.clear();
+                        a.invalidate();
+                    }
                     // окно за игрой перерисовываем редко — чтобы не отнимать у игры ни капли
                     if running() && (GetForegroundWindow() == hwnd || a.ticks % 10 == 0) {
                         a.invalidate();
@@ -1257,6 +1624,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_DESTROY => {
+            a.boost.restore_all();
             a.zoom.hide();
             a.zoom.set_color(None);
             SHARED.running.store(false, Relaxed);
@@ -1325,7 +1693,7 @@ fn main() {
             fail("Не удалось зарегистрировать окно");
         }
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let style = WIN_STYLE;
         let title = wide("Автокликер");
         let hwnd = CreateWindowExW(
             0,
@@ -1348,14 +1716,16 @@ fn main() {
         // размер под DPI монитора, по центру рабочей области
         let dpi = GetDpiForWindow(hwnd).max(96);
         let scale = dpi as f32 / 96.0;
-        let mut wr = rect(0, 0, (W as f32 * scale).round() as i32, (H as f32 * scale).round() as i32);
+        let mut wr = rect(0, 0, (W0 as f32 * scale).round() as i32, (H0 as f32 * scale).round() as i32);
         AdjustWindowRectExForDpi(&mut wr, style, 0, 0, dpi);
-        let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(mon, &mut mi);
         let wa = mi.rcWork;
+        // на маленьком экране — не больше рабочей области
+        let ww = (wr.right - wr.left).min(wa.right - wa.left);
+        let wh = (wr.bottom - wr.top).min(wa.bottom - wa.top);
         let x = wa.left + ((wa.right - wa.left) - ww) / 2;
         let y = wa.top + ((wa.bottom - wa.top) - wh).max(0) / 2;
         SetWindowPos(hwnd, null_mut(), x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1392,6 +1762,8 @@ fn main() {
             edit_brush: CreateSolidBrush(CARD),
             texture: Vec::new(),
             tex_size: (0, 0),
+            lw: W0,
+            lh: H0,
             hover: 0,
             tracking: false,
             capturing: false,
@@ -1404,12 +1776,19 @@ fn main() {
             game: game::Running::default(),
             rbx_status: String::new(),
             rbx_live: None,
+            boost: boost::Boost::default(),
+            boosted: Vec::new(),
+            restarting: false,
+            restart_armed: 0,
+            restart_msg: String::new(),
+            msg_until: 0,
             ticks: 0,
             hand,
             arrow,
         });
         APP.store(Box::into_raw(boxed), Relaxed);
         let a = app().unwrap();
+        a.update_size();
         a.place_edit();
         a.set_edit_value(SHARED.interval_ms.load(Relaxed));
         a.refresh_indicator();
