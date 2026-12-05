@@ -149,7 +149,7 @@ jobs:
             ClickAt $pt.X $pt.Y
           }
           # вкладки — карточки в левой колонке (как tab_rect в main.rs)
-          function Tab($i) { ClickApp 122 (121 + $i * 52) }
+          function Tab($i) { ClickApp 122 (119 + $i * 47) }
           # снимок окна через DWM — даже если его частично закрывает «игра»
           function AppShot($file) {
             $bmp = New-Object System.Drawing.Bitmap $ww, $wh
@@ -374,7 +374,28 @@ jobs:
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             Start-Sleep -Milliseconds 300
             AppShot "docs/screenshot-dark.png"
+            ClickApp 122 455                               # карточка Roblox → страница профиля и игры
+            Start-Sleep -Seconds 2
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Start-Sleep -Milliseconds 300
+            AppShot "docs/screenshot-dark-roblox.png"
+            Tab 6                                          # «Умный подбор»
+            Start-Sleep -Seconds 3
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-dark-smart.png"
             ClickApp 810 35                                # обратно светлая
+            ClickApp 122 455
+            Start-Sleep -Milliseconds 800
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-roblox.png"
+            Tab 6
+            ClickApp 412 433                               # «Подобрать и применить всё»
+            Start-Sleep -Seconds 3
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-smart.png"
+            $j = Get-Content $rbjson -Raw
+            Write-Host "::notice::Умный подбор: $($j -replace '\s+', ' ')"
+            if ($j -notmatch 'FFlagUserOwnFlag') { Write-Host "::error::Умный подбор удалил чужой флаг"; exit 1 }
             Tab 5
             ClickApp 329 135                               # прицел «Выкл»
             Start-Sleep -Milliseconds 300

@@ -304,9 +304,54 @@ pub unsafe fn text_ex(hdc: HDC, s: &str, r: &RECT, font: HFONT, color: u32, flag
     let of = SelectObject(hdc, font);
     SetTextColor(hdc, color);
     SetBkMode(hdc, TRANSPARENT as _);
-    SetTextCharacterExtra(hdc, extra);
     let mut rc = *r;
+    let mut flags = flags;
+    if extra != 0 && flags & DT_CENTER != 0 && flags & DT_SINGLELINE != 0 && !w.is_empty() {
+        // DrawText центрирует без учёта межбуквенного интервала — текст уезжает вправо.
+        // Считаем ширину сами (интервал между буквами, без хвоста после последней).
+        let mut sz: windows_sys::Win32::Foundation::SIZE = std::mem::zeroed();
+        SetTextCharacterExtra(hdc, 0);
+        GetTextExtentPoint32W(hdc, w.as_ptr(), w.len() as i32, &mut sz);
+        let n = s.chars().count() as i32;
+        let total = sz.cx + extra * (n - 1);
+        rc.left = (r.left + r.right) / 2 - total / 2;
+        rc.right = rc.left + total + extra + 4;
+        flags &= !DT_CENTER;
+    }
+    SetTextCharacterExtra(hdc, extra);
     DrawTextW(hdc, w.as_ptr(), w.len() as i32, &mut rc, flags | DT_NOPREFIX);
+    SetTextCharacterExtra(hdc, 0);
+    SelectObject(hdc, of);
+}
+
+/// Текст ЗАГЛАВНЫМИ ровно по центру прямоугольника — по высоте самих букв, а не строки шрифта.
+pub unsafe fn text_caps(hdc: HDC, s: &str, r: &RECT, font: HFONT, color: u32, extra: i32) {
+    let w: Vec<u16> = s.encode_utf16().collect();
+    if w.is_empty() {
+        return;
+    }
+    let of = SelectObject(hdc, font);
+    SetTextColor(hdc, color);
+    SetBkMode(hdc, TRANSPARENT as _);
+    let mut tm: TEXTMETRICW = std::mem::zeroed();
+    GetTextMetricsW(hdc, &mut tm);
+    let mut sz: windows_sys::Win32::Foundation::SIZE = std::mem::zeroed();
+    SetTextCharacterExtra(hdc, 0);
+    GetTextExtentPoint32W(hdc, w.as_ptr(), w.len() as i32, &mut sz);
+    let n = s.chars().count() as i32;
+    let mut extra = extra;
+    // не влезает с разрядкой — без разрядки
+    if sz.cx + extra * (n - 1) > (r.right - r.left) - (r.bottom - r.top) / 3 {
+        extra = 0;
+    }
+    let total = sz.cx + extra * (n - 1);
+    let em = (tm.tmHeight - tm.tmInternalLeading) as f32;
+    let cap = em * 0.70;
+    let cy = (r.top + r.bottom) as f32 / 2.0;
+    let x = (r.left + r.right) / 2 - total / 2;
+    let y = (cy + cap / 2.0 - tm.tmAscent as f32).round() as i32;
+    SetTextCharacterExtra(hdc, extra);
+    TextOutW(hdc, x, y, w.as_ptr(), w.len() as i32);
     SetTextCharacterExtra(hdc, 0);
     SelectObject(hdc, of);
 }

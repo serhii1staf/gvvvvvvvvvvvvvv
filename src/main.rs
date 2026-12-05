@@ -13,6 +13,7 @@ mod keys;
 mod net;
 mod rbxinfo;
 mod settings;
+mod sysinfo;
 mod xhair;
 mod zoom;
 
@@ -42,7 +43,7 @@ const CLASS: &str = "AutoClickerPaperWindow";
 const W0: i32 = 980;
 const H0: i32 = 690;
 const MIN_W: i32 = 900;
-const MIN_H: i32 = 670;
+const MIN_H: i32 = 680;
 const M: i32 = 22;
 const HEADER: i32 = 74;
 /// ширина боковой панели с вкладками
@@ -52,8 +53,8 @@ const CX: i32 = SB + 26;
 /// максимальная ширина содержимого (на широком экране не растягиваем бесконечно)
 const CMAX: i32 = 760;
 const TAB_Y: i32 = 98;
-const TAB_H: i32 = 46;
-const TAB_GAP: i32 = 6;
+const TAB_H: i32 = 42;
+const TAB_GAP: i32 = 5;
 const WIN_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
 const ID_EDIT: usize = 100;
@@ -63,7 +64,7 @@ const TIMER_ZOOM: usize = 3;
 const WM_APP_RESTARTED: u32 = 0x8000 + 20;
 
 // кликабельные элементы
-const TAB0: u32 = 1; // 1..=6
+const TAB0: u32 = 1; // 1..=8 (8 — страница Roblox, без карточки слева)
 const CHIP0: u32 = 10; // 10..=15
 const KEYBOX: u32 = 20;
 const TRIG0: u32 = 30; // 30..=32
@@ -109,6 +110,10 @@ const XSTYLE0: u32 = 250; // 250..=254
 const XCOLOR0: u32 = 260; // 260..=265
 const XSIZE0: u32 = 270; // 270..=272
 const XPICK: u32 = 275;
+const SMART_APPLY: u32 = 280;
+const SMART_LIVE: u32 = 281;
+const RBXOPENP: u32 = 282;
+const RBXOPENG: u32 = 283;
 
 const TAB_CLICKER: u8 = 0;
 const TAB_ZOOM: u8 = 1;
@@ -116,13 +121,17 @@ const TAB_WHERE: u8 = 2;
 const TAB_GFX: u8 = 3;
 const TAB_BOOST: u8 = 4;
 const TAB_XHAIR: u8 = 5;
-const TAB_NAMES: [(&str, &str); 6] = [
+const TAB_SMART: u8 = 6;
+/// страница профиля и игры Roblox (открывается из карточки слева)
+const TAB_RBX: u8 = 7;
+const TAB_NAMES: [(&str, &str); 7] = [
     ("Кликер", "интервал, кнопка, режим"),
     ("Зум", "приближение на ПКМ"),
     ("Где", "только в игре, индикатор"),
     ("Графика", "цвета экрана, Roblox"),
     ("FPS", "ускорение, рестарт Roblox"),
     ("Прицел", "свой прицел, картинка"),
+    ("Умный подбор", "анализ ПК, авто-FPS"),
 ];
 
 /// Результат перезапуска Roblox из фонового потока.
@@ -222,6 +231,14 @@ struct App {
     game_hwnd: HWND,
     game_iconic: bool,
     kick_at: u32,
+    /// «Умный подбор»: характеристики ПК, нагрузка, что сделано
+    spec: sysinfo::Spec,
+    meter: sysinfo::Meter,
+    smart_boost: bool,
+    smart_msg: String,
+    /// большая аватарка и картинка игры для страницы Roblox
+    avatar_full_px: Option<Img>,
+    thumb_px: Option<Img>,
 }
 
 static APP: AtomicPtr<App> = AtomicPtr::new(null_mut());
@@ -340,7 +357,7 @@ impl App {
         self.r(self.lw - M - 78 - 14 - 112, 20, 112, 30)
     }
     fn start_rect(&self) -> RECT {
-        self.r(M, self.lh - 160, SB - M - 14, 58)
+        self.r(M, self.lh - 148, SB - M - 14, 52)
     }
     // вкладка «Кликер»
     fn field_rect(&self) -> RECT {
@@ -414,6 +431,28 @@ impl App {
     fn xprev_rect(&self) -> RECT {
         self.r(CX, 384, 210, 130)
     }
+    // вкладка «Умный подбор»
+    fn smart_live_rect(&self) -> RECT {
+        self.row(354, 22)
+    }
+    fn smart_apply_rect(&self) -> RECT {
+        self.r(CX, 410, 300, 46)
+    }
+    // страница Roblox
+    fn rbx_prof_card(&self) -> RECT {
+        self.row(116, 172)
+    }
+    fn rbx_game_card(&self) -> RECT {
+        self.row(326, 250)
+    }
+    fn rbx_openp_rect(&self) -> RECT {
+        let c = self.rbx_prof_card();
+        rect(c.right - self.s(250), c.bottom - self.s(42), c.right - self.s(10), c.bottom - self.s(10))
+    }
+    fn rbx_openg_rect(&self) -> RECT {
+        let c = self.rbx_game_card();
+        rect(c.right - self.s(250), c.bottom - self.s(42), c.right - self.s(10), c.bottom - self.s(10))
+    }
     // вкладка «Зум»
     fn zon_rect(&self) -> RECT {
         self.row(98, 22)
@@ -472,6 +511,18 @@ impl App {
                 v.push((GAMECLK, self.gameclk_rect()));
                 if SHARED.game_clicks.load(Relaxed) {
                     v.push((TURBO, self.turbo_rect()));
+                }
+            }
+            TAB_SMART => {
+                v.push((SMART_LIVE, self.smart_live_rect()));
+                v.push((SMART_APPLY, self.smart_apply_rect()));
+            }
+            TAB_RBX => {
+                if self.rbx.user_id != 0 {
+                    v.push((RBXOPENP, self.rbx_openp_rect()));
+                }
+                if self.rbx.in_game && self.rbx.place_id != 0 {
+                    v.push((RBXOPENG, self.rbx_openg_rect()));
                 }
             }
             TAB_XHAIR => {
@@ -640,7 +691,7 @@ impl App {
     // ---------- действия ----------
     unsafe fn on_click(&mut self, id: u32) {
         match id {
-            TAB0..=6 => {
+            TAB0..=8 => {
                 self.tab = (id - TAB0) as u8;
                 if self.capturing {
                     self.stop_capture();
@@ -690,18 +741,30 @@ impl App {
                 self.settings.dark = !self.settings.dark;
                 self.apply_theme();
             }
-            RBXPROF => {
+            RBXPROF | RBXGAME => {
+                // профиль и игра открываются прямо в окне (кнопка «в браузере» — там же)
+                self.tab = TAB_RBX;
+                if self.capturing {
+                    self.stop_capture();
+                }
+                self.place_edit();
+                self.invalidate();
+                return;
+            }
+            RBXOPENP => {
                 if self.rbx.user_id != 0 {
                     open_url(&rbxinfo::profile_url(self.rbx.user_id));
                 }
                 return;
             }
-            RBXGAME => {
+            RBXOPENG => {
                 if self.rbx.place_id != 0 {
                     open_url(&rbxinfo::game_url(self.rbx.place_id));
                 }
                 return;
             }
+            SMART_LIVE => self.settings.smart_live = !self.settings.smart_live,
+            SMART_APPLY => self.smart_apply(),
             XSTYLE0..=254 => {
                 let st = (id - XSTYLE0) as u8;
                 if st == xhair::STYLE_IMAGE && self.xh_img.is_none() {
@@ -804,6 +867,71 @@ impl App {
         let g = self.s(30);
         self.avatar_px = self.rbx.avatar.as_ref().map(|i| i.fit(a, a));
         self.icon_px = self.rbx.icon.as_ref().map(|i| i.fit(g, g));
+        let f = self.s(152);
+        self.avatar_full_px = self.rbx.avatar_full.as_ref().or(self.rbx.avatar.as_ref()).map(|i| i.fit(f, f));
+        let (tw, th) = (self.s(304), self.s(171));
+        self.thumb_px = self.rbx.thumb.as_ref().map(|i| i.fit(tw, th));
+    }
+
+    // ---------- умный подбор ----------
+    /// Подобрать всё под этот ПК и сразу применить.
+    unsafe fn smart_apply(&mut self) {
+        self.spec = sysinfo::detect();
+        let rbx = sysinfo::pick_rbx(&self.spec);
+        let st = &mut self.settings;
+        st.boost_prio = true;
+        st.boost_bg = true;
+        st.boost_power = true;
+        st.gpu_high = true;
+        st.fix_white = true;
+        st.smart_live = true;
+        if !st.dvr_off {
+            st.dvr_off = true;
+            st.dvr_prev = boost::dvr_off();
+        }
+        st.rbx = rbx;
+        self.apply_gpu();
+        self.write_rbx(false);
+        self.refresh_rbx_live();
+        self.run_boost();
+        let what = match self.spec.tier {
+            0 => "графика Roblox — «Максимум FPS»",
+            1 => "графика Roblox — минимум, без травы и сглаживания",
+            _ => "графика Roblox — как в игре, без сглаживания",
+        };
+        self.smart_msg = format!(
+            "✓ Подобрано для «{}»: {}; приоритет, фон, питание, видеокарта, без записи Game Bar. {}",
+            sysinfo::TIER_NAMES[self.spec.tier as usize],
+            what,
+            if self.game.is_roblox() { "Перезапусти Roblox (кнопка на вкладке «FPS»)." } else { "Применится при запуске Roblox." }
+        );
+    }
+
+    /// Раз в 2 с: нагрузка на ПК; в игре при перегрузе — сами включаем ускорение.
+    fn smart_tick(&mut self) {
+        let watch = self.tab == TAB_SMART || (self.settings.smart_live && self.game.pid != 0);
+        if !watch {
+            return;
+        }
+        let threads = self.spec.threads;
+        self.meter.sample(self.game.pid, threads);
+        let l = self.meter.smooth;
+        let hot = self.settings.smart_live && self.game.pid != 0 && l.valid && (l.cpu >= 80.0 || l.ram >= 88.0);
+        if hot != self.smart_boost {
+            self.smart_boost = hot;
+            self.smart_msg = if hot {
+                format!(
+                    "⚡ Перегруз (процессор {:.0}%, память {:.0}%) — включил ускорение: игре приоритет, фон притормозил.",
+                    l.cpu, l.ram
+                )
+            } else {
+                "Нагрузка в норме — ускорение снова как в настройках.".into()
+            };
+            self.run_boost();
+        }
+        if self.tab == TAB_SMART {
+            self.invalidate();
+        }
     }
 
     // ---------- свой прицел ----------
@@ -876,7 +1004,8 @@ impl App {
 
     fn run_boost(&mut self) {
         let s = &self.settings;
-        let want = boost::Want { prio: s.boost_prio, background: s.boost_bg, power: s.boost_power };
+        let sb = self.smart_boost;
+        let want = boost::Want { prio: s.boost_prio || sb, background: s.boost_bg || sb, power: s.boost_power || sb };
         let pid = if self.game.pid != 0 { Some(self.game.pid) } else { None };
         let fg = self.game_foreground();
         let names = self.boost.tick(&want, pid, fg);
@@ -1149,6 +1278,21 @@ impl App {
                 }
             }
         }
+        if self.tab == TAB_RBX {
+            let c = self.rbx_prof_card();
+            if let Some(a) = &self.avatar_full_px {
+                px.image(a, c.left + self.s(10), c.top + self.s(10), false);
+            }
+            if self.rbx.in_game {
+                let g = self.rbx_game_card();
+                if let Some(t) = &self.thumb_px {
+                    px.image(t, g.left + self.s(10), g.top + self.s(10), false);
+                } else if let Some(i) = &self.rbx.icon {
+                    let big = i.fit(self.s(120), self.s(120));
+                    px.image(&big, g.left + self.s(10) + (self.s(304) - big.w) / 2, g.top + self.s(10) + (self.s(171) - big.h) / 2, false);
+                }
+            }
+        }
         if self.tab == TAB_XHAIR && self.settings.xh.style != 0 {
             let pr = self.xprev_rect();
             let img = xhair::render(&self.settings.xh, self.scale, self.xh_img.as_ref());
@@ -1205,9 +1349,9 @@ impl App {
                 text(hdc, "›", &ar, f.title, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             let pad = self.s(17);
-            let t1 = rect(r.left + pad, r.top + self.s(6), r.right - self.s(26), r.top + self.s(27));
+            let t1 = rect(r.left + pad, r.top + self.s(4), r.right - self.s(26), r.top + self.s(24));
             text(hdc, name, &t1, f.body_b, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            let t2 = rect(r.left + pad, r.top + self.s(26), r.right - self.s(26), r.bottom - self.s(5));
+            let t2 = rect(r.left + pad, r.top + self.s(22), r.right - self.s(26), r.bottom - self.s(3));
             text(hdc, cap, &t2, f.small, fg2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
 
@@ -1243,7 +1387,8 @@ impl App {
         if hg {
             fill(hdc, &rect(gr.left + 1, gr.top + self.s(51), gr.right - 1, gr.bottom - 1), CARD_HOVER());
         }
-        self.glow(gr, 12, if i.in_game { GREEN } else { GLOW() }, if dark() { 0.30 } else { 0.16 });
+        let open = self.tab == TAB_RBX;
+        self.glow(gr, if open { 16 } else { 12 }, if i.in_game { GREEN } else { GLOW() }, if open { 0.45 } else if dark() { 0.30 } else { 0.16 });
         // аватарка: кружок-подложка (картинка рисуется потом поверх)
         let ax = gr.left + self.s(9);
         let ay = gr.top + self.s(6);
@@ -1712,6 +1857,211 @@ impl App {
         );
     }
 
+    /// Полоска нагрузки: подпись слева, полоса, значение справа.
+    unsafe fn bar(&self, hdc: HDC, y: i32, name: &str, pct: f32, value: &str) {
+        let f = &self.fonts;
+        let r = self.row(y, 22);
+        let lw = self.s(110);
+        text(hdc, name, &rect(r.left, r.top, r.left + lw, r.bottom), f.body, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let vw = self.s(230);
+        let tr = rect(r.left + lw, r.top + self.s(5), r.right - vw - self.s(10), r.bottom - self.s(5));
+        card(hdc, &tr, CARD_OFF(), LINE(), 0);
+        let p = (pct / 100.0).clamp(0.0, 1.0);
+        let col = if pct >= 85.0 { RED } else if pct >= 60.0 { AMBER } else { GREEN };
+        let fw = ((tr.right - tr.left - 2) as f32 * p) as i32;
+        if fw > 0 {
+            let fr = rect(tr.left + 1, tr.top + 1, tr.left + 1 + fw, tr.bottom - 1);
+            fill(hdc, &fr, col);
+            if dark() {
+                self.glow(&fr, 6, col, 0.25);
+            }
+        }
+        text(hdc, value, &rect(r.right - vw, r.top, r.right, r.bottom), f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    unsafe fn draw_smart(&self, hdc: HDC) {
+        let f = &self.fonts;
+        let sp = &self.spec;
+        self.label(hdc, "ТВОЙ КОМПЬЮТЕР", 96);
+        let cr = self.row(116, 112);
+        card(hdc, &cr, CARD(), INK3(), self.s(2));
+        let badge_w = self.s(190);
+        let lx = cr.left + self.s(14);
+        let rx = cr.right - badge_w - self.s(10);
+        let gpu = if sp.gpus.is_empty() {
+            "не определилась".to_string()
+        } else {
+            sp.gpus
+                .iter()
+                .map(|(n, v)| if *v >= 0.5 { format!("{n} ({v:.0} ГБ)") } else { n.clone() })
+                .collect::<Vec<_>>()
+                .join(" + ")
+        };
+        let kind = if sp.laptop {
+            if sp.on_battery { "ноутбук · от батареи" } else { "ноутбук · от сети" }
+        } else {
+            "компьютер"
+        };
+        let rows: [(&str, String); 4] = [
+            ("Процессор", format!("{} · {} потоков", sp.cpu, sp.threads)),
+            ("Память", format!("{:.0} ГБ", sp.ram_gb.round())),
+            ("Видеокарта", gpu),
+            ("Экран", format!("{} Гц · {}", sp.hz, kind)),
+        ];
+        for (i, (k, v)) in rows.iter().enumerate() {
+            let y = cr.top + self.s(10 + i as i32 * 24);
+            text(hdc, k, &rect(lx, y, lx + self.s(96), y + self.s(22)), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            text(hdc, v, &rect(lx + self.s(96), y, rx, y + self.s(22)), f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        // оценка
+        let br = rect(cr.right - badge_w, cr.top + self.s(12), cr.right - self.s(12), cr.bottom - self.s(12));
+        let bc = [RED, AMBER, GREEN][sp.tier as usize];
+        card(hdc, &br, SEL(), SEL(), self.s(2));
+        self.glow(&br, 12, bc, if dark() { 0.35 } else { 0.2 });
+        let t1 = rect(br.left, br.top + self.s(10), br.right, br.top + self.s(42));
+        text(hdc, sysinfo::TIER_NAMES[sp.tier as usize], &t1, f.big, SEL_TEXT(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        // шкала баллов 0..8
+        let n = 8;
+        let seg_w = (br.right - br.left - self.s(36)) / n;
+        for i in 0..n {
+            let x = br.left + self.s(18) + i * seg_w;
+            let sr = rect(x + 1, br.bottom - self.s(30), x + seg_w - 2, br.bottom - self.s(22));
+            fill(hdc, &sr, if (i as u32) < sp.score { bc } else { SEL_SUB() });
+        }
+        let t2 = rect(br.left, br.bottom - self.s(20), br.right, br.bottom - self.s(4));
+        text(hdc, &format!("{} из 8 баллов", sp.score), &t2, f.small, SEL_SUB(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        self.label(hdc, "ПРЯМО СЕЙЧАС · ОБНОВЛЯЕТСЯ КАЖДЫЕ 2 СЕКУНДЫ", 244);
+        let l = self.meter.smooth;
+        if l.valid {
+            self.bar(hdc, 264, "Процессор", l.cpu, &format!("{:.0}%", l.cpu));
+            self.bar(hdc, 292, "Память", l.ram, &format!("{:.0}% · свободно {:.1} ГБ", l.ram, l.ram_free_gb));
+            if self.game.pid != 0 {
+                let name = if self.game.name.is_empty() { "Игра" } else { self.game.name.as_str() };
+                self.bar(hdc, 320, name, l.game_cpu, &format!("процессор {:.0}% · {:.0} МБ", l.game_cpu, l.game_mb));
+            } else {
+                text(hdc, "Игра не запущена — зайди в игру, и здесь будет видно, сколько она берёт.", &self.row(320, 22), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+        } else {
+            text(hdc, "Измеряю…", &self.row(264, 22), f.body, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        self.checkbox(hdc, SMART_LIVE, &self.smart_live_rect(), "Следить в реальном времени и подстраивать ускорение", self.settings.smart_live);
+        let nr = self.row(378, 18);
+        text(hdc, "Если в игре процессор или память забиты — сам даст игре приоритет и притормозит фон, а потом вернёт.", &rect(nr.left + self.s(28), nr.top, nr.right, nr.bottom), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        let ar = self.smart_apply_rect();
+        self.action_btn(hdc, SMART_APPLY, &ar, "✦ Подобрать и применить всё", true);
+        let at = rect(ar.right + self.s(14), ar.top - self.s(2), self.cr(), ar.bottom + self.s(4));
+        let plan = match sp.tier {
+            0 => "Для слабого ПК: «Максимум FPS» в Roblox + всё ускорение Windows.",
+            1 => "Для среднего ПК: графика Roblox на минимум без травы и сглаживания + ускорение Windows.",
+            _ => "Для мощного ПК: картинка как в Roblox без сглаживания + ускорение Windows.",
+        };
+        text(hdc, plan, &at, f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+
+        // итог и советы
+        let mut lines: Vec<(String, u32)> = Vec::new();
+        if !self.smart_msg.is_empty() {
+            let c = if self.smart_msg.starts_with('✓') { GREEN } else if self.smart_msg.starts_with('⚡') { AMBER } else { INK2() };
+            lines.push((self.smart_msg.clone(), c));
+        }
+        for t in sysinfo::tips(sp, &l, self.game.is_roblox()) {
+            lines.push((format!("• {t}"), INK()));
+        }
+        if lines.is_empty() {
+            lines.push(("• Всё в порядке: нажми кнопку — программа сама выставит лучшие настройки под этот ПК.".into(), INK()));
+        }
+        let mut y = 468;
+        for (t, c) in lines.iter().take(4) {
+            let r = self.row(y, 36);
+            text(hdc, t, &r, f.small, *c, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+            y += 38;
+        }
+    }
+
+    /// Страница Roblox внутри окна: профиль и игра.
+    unsafe fn draw_rbx_page(&self, hdc: HDC) {
+        let f = &self.fonts;
+        let i = &self.rbx;
+        self.label(hdc, "ПРОФИЛЬ ROBLOX", 96);
+        let pc = self.rbx_prof_card();
+        card(hdc, &pc, CARD(), INK3(), self.s(2));
+        self.glow(&pc, 12, GLOW(), if dark() { 0.22 } else { 0.1 });
+        let av = rect(pc.left + self.s(10), pc.top + self.s(10), pc.left + self.s(162), pc.top + self.s(162));
+        fill(hdc, &av, CARD_HOVER());
+        let tx = av.right + self.s(18);
+        let tr = pc.right - self.s(12);
+        if i.user_id == 0 {
+            text(hdc, "Профиль ещё не найден — зайди в любую игру Roblox.", &rect(tx, pc.top, tr, pc.bottom), f.body, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            let name = if i.display.is_empty() { "Профиль Roblox".to_string() } else { i.display.clone() };
+            text(hdc, &name, &rect(tx, pc.top + self.s(8), tr, pc.top + self.s(42)), f.title, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let mut sub = if i.user_name.is_empty() { String::new() } else { format!("@{}", i.user_name) };
+            if !i.joined.is_empty() {
+                sub = format!("{sub} · на Roblox с {}", i.joined);
+            }
+            text(hdc, &sub, &rect(tx, pc.top + self.s(42), tr, pc.top + self.s(62)), f.body, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            // счётчики
+            let stats = [("друзей", i.friends), ("подписчиков", i.followers), ("подписок", i.following)];
+            let mut x = tx;
+            for (k, v) in stats {
+                let num = group(v);
+                let w = text_width(hdc, &num, f.num).max(self.s(20));
+                text(hdc, &num, &rect(x, pc.top + self.s(66), x + w + self.s(4), pc.top + self.s(96)), f.num, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                text(hdc, k, &rect(x, pc.top + self.s(94), x + self.s(130), pc.top + self.s(110)), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                x += (w + self.s(20)).max(self.s(110));
+            }
+            let about = if i.about.is_empty() { "Описания профиля нет.".to_string() } else { i.about.replace('\r', "").replace('\n', " ") };
+            text(hdc, &about, &rect(tx, pc.top + self.s(116), tr - self.s(260), pc.bottom - self.s(8)), f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+            self.action_btn(hdc, RBXOPENP, &self.rbx_openp_rect(), "Открыть профиль в браузере ↗", false);
+        }
+
+        self.label(hdc, "ИГРА, В КОТОРУЮ ТЫ ИГРАЕШЬ", 306);
+        let gc = self.rbx_game_card();
+        if !i.in_game {
+            dashed(hdc, &gc, LINE());
+            text(hdc, "Сейчас ты не в игре — зайди в любую игру Roblox, и здесь появится её страница.", &gc, f.body, INK2(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            return;
+        }
+        card(hdc, &gc, CARD(), INK3(), self.s(2));
+        let th = rect(gc.left + self.s(10), gc.top + self.s(10), gc.left + self.s(314), gc.top + self.s(181));
+        if self.thumb_px.is_none() {
+            fill(hdc, &th, CARD_HOVER());
+        }
+        let tx = th.right + self.s(18);
+        let tr = gc.right - self.s(12);
+        let gname = if i.game_name.is_empty() { "Загружаю…".to_string() } else { i.game_name.clone() };
+        text(hdc, &gname, &rect(tx, gc.top + self.s(8), tr, gc.top + self.s(42)), f.title, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let mut by = if i.creator.is_empty() { String::new() } else { format!("от {}", i.creator) };
+        if !i.genre.is_empty() && i.genre != "All" {
+            by = format!("{by} · {}", i.genre);
+        }
+        text(hdc, &by, &rect(tx, gc.top + self.s(42), tr, gc.top + self.s(60)), f.body, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let likes = if i.up_votes + i.down_votes > 0 {
+            format!("{}%", (i.up_votes * 100 / (i.up_votes + i.down_votes)))
+        } else {
+            "—".into()
+        };
+        let cells: [(&str, String); 6] = [
+            ("играют сейчас", group(i.playing)),
+            ("посещений", group(i.visits)),
+            ("лайков", likes),
+            ("в избранном", group(i.favorites)),
+            ("игроков на сервере", if i.max_players > 0 { format!("до {}", i.max_players) } else { "—".into() }),
+            ("обновлена", if i.updated.is_empty() { "—".into() } else { i.updated.clone() }),
+        ];
+        let cw = (tr - tx) / 3;
+        for (k, (name, val)) in cells.iter().enumerate() {
+            let cx = tx + (k as i32 % 3) * cw;
+            let cy = gc.top + self.s(68) + (k as i32 / 3) * self.s(54);
+            text(hdc, val, &rect(cx, cy, cx + cw - self.s(6), cy + self.s(30)), f.num, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(hdc, name, &rect(cx, cy + self.s(28), cx + cw - self.s(6), cy + self.s(44)), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        let about = if i.game_about.is_empty() { String::new() } else { i.game_about.replace('\r', "").replace('\n', " ") };
+        text(hdc, &about, &rect(gc.left + self.s(10), th.bottom + self.s(8), gc.right - self.s(270), gc.bottom - self.s(8)), f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        self.action_btn(hdc, RBXOPENG, &self.rbx_openg_rect(), "Открыть игру в браузере ↗", false);
+    }
+
     unsafe fn draw_xhair(&self, hdc: HDC) {
         let f = &self.fonts;
         let x = &self.settings.xh;
@@ -1822,7 +2172,7 @@ impl App {
         frame(hdc, &st, sc, self.s(2).max(2));
         let inner = rect(st.left + self.s(4), st.top + self.s(4), st.right - self.s(4), st.bottom - self.s(4));
         frame(hdc, &inner, sc, 1);
-        text_ex(hdc, if on { "ВКЛ" } else { "ВЫКЛ" }, &st, f.stamp, sc, DT_CENTER | DT_VCENTER | DT_SINGLELINE, self.s(2));
+        text_caps(hdc, if on { "ВКЛ" } else { "ВЫКЛ" }, &st, f.stamp, sc, self.s(2));
         if on {
             self.glow(&st, 10, RED, 0.3);
         }
@@ -1863,6 +2213,8 @@ impl App {
             TAB_GFX => self.draw_gfx(hdc),
             TAB_BOOST => self.draw_boost(hdc),
             TAB_XHAIR => self.draw_xhair(hdc),
+            TAB_SMART => self.draw_smart(hdc),
+            TAB_RBX => self.draw_rbx_page(hdc),
             _ => self.draw_where(hdc),
         }
 
@@ -1886,7 +2238,8 @@ impl App {
             (false, false) => "СТАРТ",
             (false, true) => "СТОП",
         };
-        text_ex(hdc, big, &sr, f.big, SEL_TEXT(), DT_CENTER | DT_VCENTER | DT_SINGLELINE, self.s(3));
+        let bfg = if on { rgb(250, 244, 232) } else { SEL_TEXT() };
+        text_caps(hdc, big, &sr, f.big, bfg, self.s(3));
         let hint2 = if lmb {
             if self.settings.zoom_on {
                 format!("{hk} — вкл/выкл · держи ЛКМ — клики, ПКМ — зум")
@@ -1898,7 +2251,7 @@ impl App {
         } else {
             format!("или {hk} — в любой программе, даже свёрнутой")
         };
-        let hr = rect(sr.left, sr.bottom + self.s(8), sr.right, sr.bottom + self.s(50));
+        let hr = rect(sr.left, sr.bottom + self.s(6), sr.right, sr.bottom + self.s(44));
         text(hdc, &hint2, &hr, f.small, INK2(), DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
 
         // ----- подвал -----
@@ -2096,6 +2449,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     a.apply_color();
                     a.white_fix_tick();
+                    if a.ticks % 20 == 7 {
+                        a.smart_tick();
+                    }
                     a.update_xhair();
                     if a.ticks % 10 == 5 {
                         a.xhair.keep_on_top();
@@ -2336,6 +2692,12 @@ fn main() {
             game_hwnd: null_mut(),
             game_iconic: false,
             kick_at: 0,
+            spec: sysinfo::detect(),
+            meter: sysinfo::Meter::default(),
+            smart_boost: false,
+            smart_msg: String::new(),
+            avatar_full_px: None,
+            thumb_px: None,
         });
         APP.store(Box::into_raw(boxed), Relaxed);
         let a = app().unwrap();
