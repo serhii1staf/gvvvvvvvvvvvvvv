@@ -1,6 +1,6 @@
 [package]
 name = "auto_clicker"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "Автокликер для Windows: окно в бумажном стиле, горячая клавиша, индикатор в углу экрана"
 license = "MIT"
