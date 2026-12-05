@@ -1,0 +1,80 @@
+name: Сборка и релиз
+
+on:
+  push:
+    branches: ["main", "arena/**"]
+    tags: ["v*"]
+    paths-ignore: ["index.html", "README.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust stable
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+
+      - name: Сборка
+        shell: pwsh
+        run: cargo build --release
+
+      - name: Упаковка
+        id: pkg
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          $tag = "v$ver"
+          New-Item -ItemType Directory -Force dist, dist\AutoClicker | Out-Null
+          Copy-Item target\release\AutoClicker.exe dist\AutoClicker.exe
+          Copy-Item target\release\AutoClicker.exe dist\AutoClicker\AutoClicker.exe
+          Copy-Item README.md dist\AutoClicker\README.md
+          Copy-Item src\main.rs dist\AutoClicker\auto_clicker.rs
+          Compress-Archive -Path dist\AutoClicker\* -DestinationPath "dist\AutoClicker-$tag-windows-x64.zip" -Force
+          Push-Location dist
+          Get-ChildItem -File | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Out-File -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+          Pop-Location
+          Get-Item dist\AutoClicker.exe | Select-Object Name, Length
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Проверка запуска exe
+        shell: pwsh
+        run: |
+          # Выбираем пункт 0 (Выход) — программа должна стартовать и корректно закрыться
+          "0" | .\dist\AutoClicker.exe
+          if ($LASTEXITCODE -ne 0) { throw "exe завершился с кодом $LASTEXITCODE" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AutoClicker-windows-x64
+          path: |
+            dist/AutoClicker.exe
+            dist/*.zip
+            dist/SHA256SUMS.txt
+
+      - name: Публикация релиза
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.pkg.outputs.tag }}"
+          $files = @("dist\AutoClicker.exe", "dist\AutoClicker-$tag-windows-x64.zip", "dist\SHA256SUMS.txt")
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Релиз $tag уже есть — обновляю файлы"
+            gh release upload $tag @files --clobber
+          } else {
+            Write-Host "Создаю релиз $tag"
+            gh release create $tag @files --target "${{ github.sha }}" --title "Автокликер $tag" --notes-file .github/release-notes.md --latest
+          }
