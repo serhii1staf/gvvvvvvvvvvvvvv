@@ -183,6 +183,7 @@ jobs:
             Start-Sleep -Milliseconds 500
             $c2 = GameClicks; $q2 = GamePolled
             $hid = -not [W]::IsWindowVisible($lens)
+            if (([W]::GetAsyncKeyState(1) -band 0x8000) -ne 0) { Write-Host "::error::После зума+кликов ЛКМ осталась зажатой"; exit 1 }
             if (-not ($vis -and $hid)) { Write-Host "::error::Зум-круг: виден на ПКМ=$vis, скрыт после=$hid"; exit 1 }
             if (($c2 - $c1) -lt 10) { Write-Host "::error::Во время зума до игры дошло мало кликов: $($c2 - $c1)"; exit 1 }
             if (($q2 - $q1) -lt 8) { Write-Host "::error::Во время зума опрос раз в кадр заметил мало кликов: $($q2 - $q1)"; exit 1 }

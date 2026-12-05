@@ -69,6 +69,8 @@ pub struct Shared {
     pub phys_rmb: AtomicBool,
     /// «Игровые клики»: кнопка отпущена/нажата хотя бы ~1 кадр, чтобы игра (Roblox и др.) заметила клик.
     pub game_clicks: AtomicBool,
+    /// Текущее нажатие ЛКМ перехвачено (до игры не дошло) — кликаем сами полноценными кликами.
+    pub lmb_swallowed: AtomicBool,
     /// Ждём клик по окну игры (вкладка «Где работает»).
     pub picking: AtomicBool,
     pub pick_x: AtomicI32,
@@ -93,12 +95,28 @@ pub static SHARED: Shared = Shared {
     hook_ok: AtomicBool::new(false),
     phys_rmb: AtomicBool::new(false),
     game_clicks: AtomicBool::new(true),
+    lmb_swallowed: AtomicBool::new(false),
     picking: AtomicBool::new(false),
     pick_x: AtomicI32::new(0),
     pick_y: AtomicI32::new(0),
 };
 
 static SWALLOW_UP: AtomicBool = AtomicBool::new(false);
+/// «Отпускание» ЛКМ, которое надо съесть, потому что съели и «нажатие».
+static SWALLOW_LMB_UP: AtomicBool = AtomicBool::new(false);
+
+/// Перехватывать ли настоящее нажатие ЛКМ: включено, режим «Держу ЛКМ», игровые клики, и мы в игре.
+/// Тогда игра видит ТОЛЬКО наши чистые клики «нажал-отпустил». Иначе (если настоящая кнопка
+/// остаётся зажатой) игры, которые следят за самим устройством мыши (Roblox), считают кнопку
+/// зажатой всё время и наших «отпусканий» не замечают — клики не засчитываются.
+fn should_swallow_lmb() -> bool {
+    SHARED.running.load(Relaxed)
+        && SHARED.trigger.load(Relaxed) == TRIGGER_LMB
+        && SHARED.button.load(Relaxed) == 0
+        && SHARED.game_clicks.load(Relaxed)
+        && !SHARED.capturing.load(Relaxed)
+        && crate::filter::allowed()
+}
 
 fn post(msg: u32, wp: usize) {
     let h = SHARED.hwnd.load(Relaxed);
@@ -138,14 +156,23 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
                         post(WM_APP_PICKED, 0);
                         return 1;
                     }
+                    let swallow = should_swallow_lmb();
+                    SHARED.lmb_swallowed.store(swallow, Relaxed);
                     SHARED.phys_lmb.store(true, Relaxed);
                     SHARED.lmb_presses.fetch_add(1, Relaxed);
+                    if swallow {
+                        SWALLOW_LMB_UP.store(true, Relaxed);
+                        return 1;
+                    }
                 }
                 WM_LBUTTONUP => {
                     if SWALLOW_UP.swap(false, Relaxed) {
                         return 1;
                     }
-                    SHARED.phys_lmb.store(false, Relaxed)
+                    SHARED.phys_lmb.store(false, Relaxed);
+                    if SWALLOW_LMB_UP.swap(false, Relaxed) {
+                        return 1;
+                    }
                 }
                 WM_RBUTTONDOWN => {
                     SHARED.phys_rmb.store(true, Relaxed);
@@ -320,7 +347,8 @@ fn worker() {
                 SHARED.clicks.store(0, Relaxed);
                 SHARED.started_ms.store(now_ms(), Relaxed);
                 // в режиме ЛКМ первое нажатие уже сделал сам пользователь
-                let first = if trigger == TRIGGER_LMB {
+                // (если только мы его не перехватили — тогда первый клик сразу)
+                let first = if trigger == TRIGGER_LMB && !SHARED.lmb_swallowed.load(Relaxed) {
                     Duration::from_millis(SHARED.interval_ms.load(Relaxed).max(1) as u64)
                 } else {
                     Duration::ZERO
@@ -367,7 +395,8 @@ fn worker() {
                 } else {
                     Duration::ZERO
                 };
-                let lmb_mode = trigger == TRIGGER_LMB && button == 0;
+                // настоящая ЛКМ перехвачена — кнопка для системы отпущена, делаем полные клики
+                let lmb_mode = trigger == TRIGGER_LMB && button == 0 && !SHARED.lmb_swallowed.load(Relaxed);
                 if gap.is_zero() {
                     if lmb_mode {
                         reclick(0);
