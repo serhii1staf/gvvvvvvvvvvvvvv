@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use clicker::{SHARED, WM_APP_STATE};
+use clicker::{SHARED, TRIGGER_HOLD, TRIGGER_LMB, WM_APP_STATE};
 use gfx::*;
 
 pub const MAX_INTERVAL: u32 = 600_000;
@@ -30,7 +30,7 @@ const CLASS: &str = "AutoClickerPaperWindow";
 
 // логические размеры окна (при 100% масштабе)
 const W: i32 = 380;
-const H: i32 = 616;
+const H: i32 = 652;
 const M: i32 = 22;
 const HEADER: i32 = 74;
 
@@ -122,6 +122,10 @@ fn running() -> bool {
     SHARED.running.load(Relaxed)
 }
 
+fn clicking() -> bool {
+    SHARED.clicking.load(Relaxed)
+}
+
 fn lo(v: usize) -> u32 {
     (v & 0xFFFF) as u32
 }
@@ -175,27 +179,26 @@ impl App {
         let w = (W - 2 * M - 5 * 6) / 6;
         self.r(M + i as i32 * (w + 6), 172, w, 28)
     }
-    fn key_rect(&self) -> RECT {
-        self.r(M, 238, 150, 44)
-    }
     fn trig_rect(&self, i: usize) -> RECT {
-        let x0 = M + 160;
-        let w = (W - M - x0 - 6) / 2;
-        self.r(x0 + i as i32 * (w + 6), 238, w, 44)
+        let w = (W - 2 * M - 12) / 3;
+        self.r(M + i as i32 * (w + 6), 238, w, 38)
+    }
+    fn key_rect(&self) -> RECT {
+        self.r(M, 286, 150, 44)
     }
     fn btn_rect(&self, i: usize) -> RECT {
         let w = (W - 2 * M - 12) / 3;
-        self.r(M + i as i32 * (w + 6), 334, w, 34)
+        self.r(M + i as i32 * (w + 6), 370, w, 34)
     }
     fn act_rect(&self, i: usize) -> RECT {
         let w = (W - 2 * M - 6) / 2;
-        self.r(M + i as i32 * (w + 6), 402, w, 34)
+        self.r(M + i as i32 * (w + 6), 438, w, 34)
     }
     fn ind_rect(&self) -> RECT {
-        self.r(M, 450, W - 2 * M, 22)
+        self.r(M, 486, W - 2 * M, 22)
     }
     fn start_rect(&self) -> RECT {
-        self.r(M, 486, W - 2 * M, 58)
+        self.r(M, 522, W - 2 * M, 58)
     }
 
     fn items(&self) -> Vec<(u32, RECT)> {
@@ -203,15 +206,17 @@ impl App {
         for i in 0..CHIPS.len() {
             v.push((CHIP0 + i as u32, self.chip_rect(i)));
         }
-        v.push((KEYBOX, self.key_rect()));
-        for i in 0..2 {
+        for i in 0..3 {
             v.push((TRIG0 + i as u32, self.trig_rect(i)));
         }
+        v.push((KEYBOX, self.key_rect()));
         for i in 0..3 {
             v.push((BTN0 + i as u32, self.btn_rect(i)));
         }
-        for i in 0..2 {
-            v.push((ACT0 + i as u32, self.act_rect(i)));
+        if SHARED.trigger.load(Relaxed) != TRIGGER_LMB {
+            for i in 0..2 {
+                v.push((ACT0 + i as u32, self.act_rect(i)));
+            }
         }
         v.push((IND, self.ind_rect()));
         v.push((START, self.start_rect()));
@@ -275,7 +280,7 @@ impl App {
                     self.start_capture();
                 }
             }
-            TRIG0..=31 => SHARED.trigger.store((id - TRIG0) as u8, Relaxed),
+            TRIG0..=32 => SHARED.trigger.store((id - TRIG0) as u8, Relaxed),
             BTN0..=42 => SHARED.button.store((id - BTN0) as u8, Relaxed),
             ACT0..=51 => SHARED.action.store((id - ACT0) as u8, Relaxed),
             IND => {
@@ -425,8 +430,13 @@ impl App {
             self.option(hdc, CHIP0 + i as u32, &r, &v.to_string(), cur == *v, f.body);
         }
 
-        // ----- горячая клавиша -----
-        self.label(hdc, "ГОРЯЧАЯ КЛАВИША", 218);
+        // ----- когда кликать -----
+        let trig = SHARED.trigger.load(Relaxed);
+        let lmb = trig == TRIGGER_LMB;
+        self.label(hdc, "КОГДА КЛИКАТЬ", 218);
+        for (i, t) in ["Держу ЛКМ", "Вкл / выкл", "Держу клавишу"].iter().enumerate() {
+            self.option(hdc, TRIG0 + i as u32, &self.trig_rect(i), t, trig == i as u8, f.body);
+        }
         let kr = self.key_rect();
         if self.capturing {
             card(hdc, &kr, CARD_HOVER, RED, self.s(2));
@@ -442,30 +452,37 @@ impl App {
             let cap = rect(kr.left, kr.bottom - self.s(15), kr.right, kr.bottom - self.s(2));
             text(hdc, "нажми, чтобы сменить", &cap, f.small, INK3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
-        let trig = SHARED.trigger.load(Relaxed);
-        self.option(hdc, TRIG0, &self.trig_rect(0), "Вкл / выкл", trig == 0, f.body);
-        self.option(hdc, TRIG0 + 1, &self.trig_rect(1), "Пока держу", trig == 1, f.body);
         let hint = if self.capturing {
-            "Esc — отмена. ЛКМ и ПКМ назначить нельзя".to_string()
-        } else if trig == 0 {
-            format!("{hk}: нажал — включилось, ещё раз — выключилось")
+            "Нажмите любую клавишу или боковую кнопку мыши. Esc — отмена.".to_string()
+        } else if lmb {
+            format!("Включи ({hk} или кнопкой ниже), потом держи ЛКМ — кликает. Отпустил — стоп.")
+        } else if trig == TRIGGER_HOLD {
+            format!("Кликает, пока зажата {hk}. Отпустил — стоп.")
         } else {
-            format!("Кликает, пока зажата {hk}")
+            format!("{hk}: нажал — кликает, нажал ещё раз — стоп.")
         };
-        text(hdc, &hint, &self.r(M, 288, W - 2 * M, 16), f.small, INK2, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let hr = rect(kr.right + self.s(12), kr.top - self.s(1), self.s(W - M), kr.bottom + self.s(2));
+        text(hdc, &hint, &hr, f.small, INK2, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
 
         // ----- кнопка мыши -----
-        self.label(hdc, "КНОПКА МЫШИ", 314);
+        self.label(hdc, "КНОПКА МЫШИ", 350);
         let b = SHARED.button.load(Relaxed);
         for (i, t) in ["Левая", "Правая", "Средняя"].iter().enumerate() {
             self.option(hdc, BTN0 + i as u32, &self.btn_rect(i), t, b == i as u8, f.body);
         }
 
         // ----- действие -----
-        self.label(hdc, "ЧТО ДЕЛАТЬ", 382);
-        let a = SHARED.action.load(Relaxed);
-        self.option(hdc, ACT0, &self.act_rect(0), "Кликать", a == 0, f.body);
-        self.option(hdc, ACT0 + 1, &self.act_rect(1), "Зажать и держать", a == 1, f.body);
+        self.label(hdc, "ЧТО ДЕЛАТЬ", 418);
+        let a = if lmb { 0 } else { SHARED.action.load(Relaxed) };
+        if lmb {
+            // в режиме «Держу ЛКМ» кнопку и так держит пользователь — только клики
+            let r = rect(self.s(M), self.act_rect(0).top, self.s(W - M), self.act_rect(0).bottom);
+            dashed(hdc, &r, LINE);
+            text(hdc, "Кликать, пока зажата ЛКМ", &r, f.body, INK2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            self.option(hdc, ACT0, &self.act_rect(0), "Кликать", a == 0, f.body);
+            self.option(hdc, ACT0 + 1, &self.act_rect(1), "Зажать и держать", a == 1, f.body);
+        }
 
         // ----- чекбокс индикатора -----
         let ir = self.ind_rect();
@@ -500,29 +517,39 @@ impl App {
         fill(hdc, &sr, col);
         let inner = rect(sr.left + self.s(5), sr.top + self.s(5), sr.right - self.s(5), sr.bottom - self.s(5));
         dashed(hdc, &inner, if on { rgb(236, 160, 148) } else { rgb(150, 140, 122) });
+        let big = match (lmb, on) {
+            (true, false) => "ВКЛЮЧИТЬ",
+            (true, true) => "ВЫКЛЮЧИТЬ",
+            (false, false) => "СТАРТ",
+            (false, true) => "СТОП",
+        };
         text_ex(
             hdc,
-            if on { "СТОП" } else { "СТАРТ" },
+            big,
             &sr,
             f.big,
             SEL_TEXT,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             self.s(5),
         );
-        let hint2 = if trig == 0 {
-            format!("или {hk} — в любой программе, даже свёрнутой")
-        } else {
+        let hint2 = if lmb {
+            format!("или {hk} — в любой программе, даже когда окно свёрнуто")
+        } else if trig == TRIGGER_HOLD {
             format!("или держи {hk} — в любой программе")
+        } else {
+            format!("или {hk} — в любой программе, даже свёрнутой")
         };
-        text(hdc, &hint2, &self.r(M, 550, W - 2 * M, 18), f.small, INK2, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(hdc, &hint2, &self.r(M, 586, W - 2 * M, 18), f.small, INK2, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // ----- подвал -----
-        let ly = self.s(578);
+        let ly = self.s(614);
         hline_dotted(hdc, self.s(M), cw - self.s(M), ly, INK3, self.s(4).max(3));
-        let fy = self.s(584);
+        let fy = self.s(620);
         let fh = self.s(24);
         disc(hdc, self.s(M) + self.s(6), fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2);
-        let status = if on {
+        let status = if on && lmb && !clicking() {
+            "Включено · зажми ЛКМ".to_string()
+        } else if on {
             if a == 1 {
                 let sec = (clicker::now_ms().saturating_sub(SHARED.started_ms.load(Relaxed))) as f64 / 1000.0;
                 format!("Работает · кнопка зажата {:.1} с", sec).replace('.', ",")
@@ -531,7 +558,7 @@ impl App {
                 let ms = clicker::now_ms().saturating_sub(SHARED.started_ms.load(Relaxed)).max(1);
                 let rate = n as f64 * 1000.0 / ms as f64;
                 format!(
-                    "Работает · {} {} · {}/с",
+                    "Кликает · {} {} · {}/с",
                     group(n),
                     plural(n, "клик", "клика", "кликов"),
                     format!("{:.1}", rate).replace('.', ",")
@@ -828,6 +855,7 @@ fn main() {
         a.refresh_indicator();
 
         SHARED.hwnd.store(hwnd as isize, Relaxed);
+        clicker::spawn_hook();
         let worker = clicker::spawn();
 
         SetTimer(hwnd, TIMER_UI, 100, None);

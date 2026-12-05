@@ -27,7 +27,9 @@ pub fn load() -> Settings {
                 SHARED.interval_ms.store(n, Relaxed)
             }
             ("hotkey", Some(n)) if crate::keys::allowed(n) => SHARED.hotkey.store(n, Relaxed),
-            ("trigger", Some(n)) if n <= 1 => SHARED.trigger.store(n as u8, Relaxed),
+            // "mode" (с v2.1): 0 — держу ЛКМ, 1 — клавиша вкл/выкл, 2 — держу клавишу.
+            // Старый ключ "trigger" из v2.0 намеренно игнорируем: по умолчанию теперь «держу ЛКМ».
+            ("mode", Some(n)) if n <= 2 => SHARED.trigger.store(n as u8, Relaxed),
             ("button", Some(n)) if n <= 2 => SHARED.button.store(n as u8, Relaxed),
             ("action", Some(n)) if n <= 1 => SHARED.action.store(n as u8, Relaxed),
             ("indicator", Some(n)) => s.indicator = n != 0,
@@ -43,7 +45,7 @@ pub fn save(s: &Settings) {
         let _ = std::fs::create_dir_all(dir);
     }
     let text = format!(
-        "interval={}\r\nhotkey={}\r\ntrigger={}\r\nbutton={}\r\naction={}\r\nindicator={}\r\n",
+        "interval={}\r\nhotkey={}\r\nmode={}\r\nbutton={}\r\naction={}\r\nindicator={}\r\n",
         SHARED.interval_ms.load(Relaxed),
         SHARED.hotkey.load(Relaxed),
         SHARED.trigger.load(Relaxed),

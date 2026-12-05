@@ -58,6 +58,8 @@ jobs:
             [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
             [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint d, UIntPtr e);
+            [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
           }
           "@
           [W]::SetProcessDPIAware() | Out-Null
@@ -91,15 +93,28 @@ jobs:
           try {
             # курсор — на шапку нашего же окна: свои клики окно игнорирует
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            $sw = [W]::GetSystemMetrics(0); $sh = [W]::GetSystemMetrics(1)
             Shot $r.L $r.T $ww $wh "docs/screenshot-off.png"
-            Press 0x75   # F6 — старт
+            Shot ($sw - 260) ($sh - 160) 260 160 "docs/indicator-off.png"
+
+            Press 0x75   # F6 — включить (режим «Держу ЛКМ» по умолчанию)
+            Start-Sleep -Milliseconds 800
+            Shot $r.L $r.T $ww $wh "docs/screenshot-armed.png"
+            Shot ($sw - 260) ($sh - 160) 260 160 "docs/indicator-on.png"
+
+            [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)   # «пользователь» зажал ЛКМ
             Start-Sleep -Milliseconds 1500
             Shot $r.L $r.T $ww $wh "docs/screenshot-on.png"
-            $sw = [W]::GetSystemMetrics(0); $sh = [W]::GetSystemMetrics(1)
-            Shot ($sw - 260) ($sh - 160) 260 160 "docs/indicator-on.png"
-            Press 0x75   # F6 — стоп
-            Start-Sleep -Milliseconds 600
-            Shot ($sw - 260) ($sh - 160) 260 160 "docs/indicator-off.png"
+            [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)   # отпустил
+            Start-Sleep -Milliseconds 700
+            Shot $r.L $r.T $ww $wh "docs/screenshot-released.png"
+            if (([W]::GetAsyncKeyState(1) -band 0x8000) -ne 0) {
+              Write-Host "::error::После отпускания ЛКМ кнопка осталась зажатой"; exit 1
+            }
+            Write-Host "::notice::Режим «Держу ЛКМ»: после отпускания кнопка не залипла"
+
+            Press 0x75   # F6 — выключить
+            Start-Sleep -Milliseconds 500
             "ok=1" >> $env:GITHUB_OUTPUT
           } catch {
             Write-Host "::warning::Скриншоты не получились: $($_.Exception.Message)"
@@ -109,7 +124,7 @@ jobs:
           if ($p.HasExited) { Write-Host "::error::AutoClicker.exe упал во время работы"; exit 1 }
           [W]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null   # WM_CLOSE
           if (-not $p.WaitForExit(5000)) { Write-Host "::error::AutoClicker.exe не закрылся"; $p.Kill(); exit 1 }
-          Write-Host "::notice::Запуск, старт/стоп по F6 и закрытие проверены"
+          Write-Host "::notice::Запуск, вкл/выкл по F6, удержание ЛКМ и закрытие проверены"
 
       - name: Скриншоты в ветку
         if: steps.shots.outputs.ok == '1' && startsWith(github.ref, 'refs/heads/arena/')
@@ -176,7 +191,7 @@ jobs:
             docs/*.png
 
       - name: Публикация релиза
-        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/arena/')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

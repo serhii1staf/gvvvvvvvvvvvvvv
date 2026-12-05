@@ -1,30 +1,44 @@
-//! Поток кликера: следит за горячей клавишей и шлёт клики через SendInput.
+//! Поток кликера: следит за горячей клавишей / зажатой ЛКМ и шлёт клики через SendInput.
 //! С окном общается только через атомики и PostMessage — без блокировок.
+//!
+//! Режим «Держу ЛКМ»: программа сама кликает левой кнопкой, поэтому GetAsyncKeyState
+//! не может отличить «пользователь держит» от «мы только что нажали/отпустили».
+//! Поэтому настоящее состояние кнопок берём из глобального хука мыши (WH_MOUSE_LL),
+//! пропуская события с нашей меткой MAGIC.
 
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetMessageW, PostMessageW, SetWindowsHookExW, HC_ACTION, MSG, MSLLHOOKSTRUCT,
+    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
+};
 
-/// Метка наших собственных кликов (dwExtraInfo). Окно игнорирует такие клики по себе.
+/// Метка наших собственных кликов (dwExtraInfo). Окно и хук игнорируют такие события.
 pub const MAGIC: usize = 0x4143_4C4B; // "ACLK"
 
-/// Сообщение окну: состояние «работает / выключено» поменялось.
+/// Сообщение окну: состояние поменялось (вкл/выкл, начал/перестал кликать).
 pub const WM_APP_STATE: u32 = 0x8000 + 1;
 
-pub const TRIGGER_TOGGLE: u8 = 0; // нажал — вкл, нажал ещё — выкл
-pub const TRIGGER_HOLD: u8 = 1; // работает, пока клавиша зажата
+pub const TRIGGER_LMB: u8 = 0; // включено + зажата ЛКМ -> кликает
+pub const TRIGGER_TOGGLE: u8 = 1; // клавиша: нажал — кликает, ещё раз — стоп
+pub const TRIGGER_HOLD: u8 = 2; // кликает, пока зажата клавиша
 
 pub const ACTION_CLICK: u8 = 0;
 pub const ACTION_HOLD: u8 = 1;
 
 pub struct Shared {
+    /// Главный переключатель (СТАРТ/СТОП, горячая клавиша).
     pub running: AtomicBool,
+    /// Прямо сейчас шлём клики.
+    pub clicking: AtomicBool,
     pub interval_ms: AtomicU32,
     pub hotkey: AtomicU32,
     pub trigger: AtomicU8,
@@ -35,13 +49,19 @@ pub struct Shared {
     pub started_ms: AtomicU64,
     pub hwnd: AtomicIsize,
     pub quit: AtomicBool,
+    /// Настоящая (физическая) ЛКМ зажата — по данным хука.
+    pub phys_lmb: AtomicBool,
+    /// Счётчик настоящих нажатий ЛКМ.
+    pub lmb_presses: AtomicU64,
+    pub hook_ok: AtomicBool,
 }
 
 pub static SHARED: Shared = Shared {
     running: AtomicBool::new(false),
+    clicking: AtomicBool::new(false),
     interval_ms: AtomicU32::new(50),
     hotkey: AtomicU32::new(0x75), // F6
-    trigger: AtomicU8::new(TRIGGER_TOGGLE),
+    trigger: AtomicU8::new(TRIGGER_LMB),
     button: AtomicU8::new(0),
     action: AtomicU8::new(ACTION_CLICK),
     capturing: AtomicBool::new(false),
@@ -49,6 +69,9 @@ pub static SHARED: Shared = Shared {
     started_ms: AtomicU64::new(0),
     hwnd: AtomicIsize::new(0),
     quit: AtomicBool::new(false),
+    phys_lmb: AtomicBool::new(false),
+    lmb_presses: AtomicU64::new(0),
+    hook_ok: AtomicBool::new(false),
 };
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -60,6 +83,46 @@ pub fn now_ms() -> u64 {
 pub fn key_down(vk: u32) -> bool {
     unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
+
+// ---------------- хук мыши ----------------
+
+unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
+    if code == HC_ACTION as i32 && lp != 0 {
+        let ms = &*(lp as *const MSLLHOOKSTRUCT);
+        if ms.dwExtraInfo != MAGIC {
+            match wp as u32 {
+                WM_LBUTTONDOWN => {
+                    SHARED.phys_lmb.store(true, Relaxed);
+                    SHARED.lmb_presses.fetch_add(1, Relaxed);
+                }
+                WM_LBUTTONUP => SHARED.phys_lmb.store(false, Relaxed),
+                _ => {}
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
+
+/// Отдельный поток с хуком и своим циклом сообщений (хуку нужен быстрый отклик).
+pub fn spawn_hook() {
+    let _ = std::thread::Builder::new().name("mouse-hook".into()).spawn(|| unsafe {
+        let h = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), GetModuleHandleW(null_mut()), 0);
+        SHARED.hook_ok.store(!h.is_null(), Relaxed);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+    });
+}
+
+/// Настоящая ЛКМ зажата? Если хук не встал — запасной вариант через GetAsyncKeyState.
+fn lmb_physically_down() -> bool {
+    if SHARED.hook_ok.load(Relaxed) {
+        SHARED.phys_lmb.load(Relaxed)
+    } else {
+        key_down(0x01)
+    }
+}
+
+// ---------------- ввод ----------------
 
 fn flags_for(button: u8) -> (u32, u32) {
     match button {
@@ -85,9 +148,17 @@ fn send(inputs: &[INPUT]) {
     }
 }
 
+/// Обычный клик: нажать + отпустить.
 fn click(button: u8) {
     let (d, u) = flags_for(button);
     send(&[mouse(d), mouse(u)]);
+}
+
+/// Клик, пока пользователь сам держит эту же кнопку: отпустить + снова нажать.
+/// Так каждый цикл даёт полноценный клик, а кнопка остаётся «зажатой», как у пользователя.
+fn reclick(button: u8) {
+    let (d, u) = flags_for(button);
+    send(&[mouse(u), mouse(d)]);
 }
 
 fn press(button: u8, down: bool) {
@@ -120,15 +191,19 @@ pub fn spawn() -> std::thread::JoinHandle<()> {
 
 fn worker() {
     let mut was_running = false;
+    let mut was_clicking = false;
+    let mut clicking_mode = TRIGGER_TOGGLE; // в каком режиме шла текущая серия
     let mut key_was = true; // не реагируем на клавишу, зажатую в момент запуска
     let mut wait_release = true; // после назначения клавиши ждём, пока её отпустят
     let mut held: Option<u8> = None; // какая кнопка мыши сейчас зажата нами
+    let mut arm_presses = 0u64; // счётчик нажатий ЛКМ в момент включения
     let mut next = Instant::now();
 
     loop {
         if SHARED.quit.load(Relaxed) {
             break;
         }
+        let trigger = SHARED.trigger.load(Relaxed);
 
         // ---------- горячая клавиша ----------
         if SHARED.capturing.load(Relaxed) {
@@ -140,38 +215,59 @@ fn worker() {
                 if !down {
                     wait_release = false;
                 }
-            } else {
-                match SHARED.trigger.load(Relaxed) {
-                    TRIGGER_HOLD => {
-                        if down != SHARED.running.load(Relaxed) {
-                            SHARED.running.store(down, Relaxed);
-                        }
-                    }
-                    _ => {
-                        if down && !key_was {
-                            SHARED.running.fetch_xor(true, Relaxed);
-                        }
-                    }
+            } else if trigger == TRIGGER_HOLD {
+                if down != SHARED.running.load(Relaxed) {
+                    SHARED.running.store(down, Relaxed);
                 }
+            } else if down && !key_was {
+                SHARED.running.fetch_xor(true, Relaxed);
             }
             key_was = down;
         }
 
-        // ---------- смена состояния ----------
+        // ---------- вкл / выкл ----------
         let running = SHARED.running.load(Relaxed);
         if running != was_running {
             was_running = running;
-            if running {
-                SHARED.clicks.store(0, Relaxed);
-                SHARED.started_ms.store(now_ms(), Relaxed);
-                next = Instant::now();
-            }
+            // в режиме ЛКМ кликаем только после НОВОГО нажатия (не от клика по кнопке «Включить»)
+            arm_presses = SHARED.lmb_presses.load(Relaxed);
             notify();
         }
 
-        // ---------- удержание кнопки мыши ----------
+        // ---------- кликаем ли прямо сейчас ----------
         let button = SHARED.button.load(Relaxed);
-        let want_hold = running && SHARED.action.load(Relaxed) == ACTION_HOLD;
+        let clicking = running
+            && match trigger {
+                TRIGGER_LMB => {
+                    lmb_physically_down()
+                        && (SHARED.lmb_presses.load(Relaxed) != arm_presses || !SHARED.hook_ok.load(Relaxed))
+                }
+                _ => true,
+            };
+        if clicking != was_clicking {
+            was_clicking = clicking;
+            if clicking {
+                clicking_mode = trigger;
+                SHARED.clicks.store(0, Relaxed);
+                SHARED.started_ms.store(now_ms(), Relaxed);
+                // в режиме ЛКМ первое нажатие уже сделал сам пользователь
+                let first = if trigger == TRIGGER_LMB {
+                    Duration::from_millis(SHARED.interval_ms.load(Relaxed).max(1) as u64)
+                } else {
+                    Duration::ZERO
+                };
+                next = Instant::now() + first;
+            } else if clicking_mode == TRIGGER_LMB && button == 0 {
+                // Страховка: если пользователь отпустил ЛКМ ровно между нашими «отпустить/нажать»,
+                // кнопка могла остаться нажатой. Лишнее «отпустить» безвредно.
+                press(0, false);
+            }
+            SHARED.clicking.store(clicking, Relaxed);
+            notify();
+        }
+
+        // ---------- удержание кнопки мыши (не для режима ЛКМ) ----------
+        let want_hold = clicking && trigger != TRIGGER_LMB && SHARED.action.load(Relaxed) == ACTION_HOLD;
         match (held, want_hold) {
             (Some(b), false) => {
                 press(b, false);
@@ -190,10 +286,14 @@ fn worker() {
         }
 
         // ---------- клики ----------
-        if running && !want_hold {
+        if clicking && !want_hold {
             let now = Instant::now();
             if now >= next {
-                click(button);
+                if trigger == TRIGGER_LMB && button == 0 {
+                    reclick(0);
+                } else {
+                    click(button);
+                }
                 SHARED.clicks.fetch_add(1, Relaxed);
                 let interval = Duration::from_millis(SHARED.interval_ms.load(Relaxed).max(1) as u64);
                 next += interval;
@@ -201,16 +301,16 @@ fn worker() {
                     next = now; // отстали — долг не копим
                 }
             }
-            // ждём следующий клик: спим кусками (проверяя клавишу), последние мс — крутимся
+            // ждём следующий клик: спим кусками (проверяя клавишу/кнопку), последние мс — крутимся
             let left = next.saturating_duration_since(Instant::now());
             if left > Duration::from_millis(3) {
-                let chunk = (left - Duration::from_millis(1)).min(Duration::from_millis(5));
+                let chunk = (left - Duration::from_millis(1)).min(Duration::from_millis(4));
                 std::thread::sleep(chunk);
             } else if !left.is_zero() {
                 std::thread::yield_now();
             }
         } else {
-            std::thread::sleep(Duration::from_millis(4));
+            std::thread::sleep(Duration::from_millis(3));
         }
     }
 
