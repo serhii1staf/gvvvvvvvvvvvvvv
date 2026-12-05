@@ -4,11 +4,15 @@ on:
   push:
     branches: ["main", "arena/**"]
     tags: ["v*"]
-    paths-ignore: ["index.html", "README.md"]
+    paths-ignore: ["index.html", "README.md", "docs/**"]
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   windows:
@@ -25,62 +29,158 @@ jobs:
 
       - name: Сборка
         shell: pwsh
-        run: cargo build --release
+        run: |
+          cargo build --release 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) {
+            # ошибки компиляции — в аннотации, чтобы их было видно в API
+            Select-String -Path build.log -Pattern '^(error|warning: unused)' -Context 0,6 |
+              Select-Object -First 12 | ForEach-Object {
+                $t = ($_.Line + " | " + ($_.Context.PostContext -join " | ")) -replace '[\r\n]', ' '
+                Write-Host "::error::$t"
+              }
+            exit 1
+          }
+
+      - name: Проверка запуска и скриншоты
+        id: shots
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @"
+          using System; using System.Runtime.InteropServices;
+          public static class W {
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+            [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte sc, uint f, UIntPtr e);
+            [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+          }
+          "@
+          [W]::SetProcessDPIAware() | Out-Null
+          New-Item -ItemType Directory -Force docs | Out-Null
+
+          function Shot($x, $y, $w, $h, $file) {
+            $bmp = New-Object System.Drawing.Bitmap $w, $h
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size)
+            $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
+            $g.Dispose(); $bmp.Dispose()
+          }
+          function Press($vk) {
+            [W]::keybd_event($vk, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60
+            [W]::keybd_event($vk, 0, 2, [UIntPtr]::Zero)
+          }
+
+          $p = Start-Process target\release\AutoClicker.exe -PassThru
+          Start-Sleep -Seconds 4
+          $p.Refresh()
+          if ($p.HasExited) { Write-Host "::error::AutoClicker.exe закрылся сразу после запуска (код $($p.ExitCode))"; exit 1 }
+          if ($p.MainWindowHandle -eq [IntPtr]::Zero) { Write-Host "::error::У AutoClicker.exe нет окна"; exit 1 }
+          $h = $p.MainWindowHandle
+          [W]::SetForegroundWindow($h) | Out-Null
+          Start-Sleep -Milliseconds 500
+          $r = New-Object W+RECT
+          [W]::GetWindowRect($h, [ref]$r) | Out-Null
+          $ww = $r.R - $r.L; $wh = $r.B - $r.T
+          Write-Host "::notice::Окно запущено: ${ww}x${wh}"
+
+          try {
+            # курсор — на шапку нашего же окна: свои клики окно игнорирует
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Shot $r.L $r.T $ww $wh "docs/screenshot-off.png"
+            Press 0x75   # F6 — старт
+            Start-Sleep -Milliseconds 1500
+            Shot $r.L $r.T $ww $wh "docs/screenshot-on.png"
+            $sw = [W]::GetSystemMetrics(0); $sh = [W]::GetSystemMetrics(1)
+            Shot ($sw - 260) ($sh - 160) 260 160 "docs/indicator-on.png"
+            Press 0x75   # F6 — стоп
+            Start-Sleep -Milliseconds 600
+            Shot ($sw - 260) ($sh - 160) 260 160 "docs/indicator-off.png"
+            "ok=1" >> $env:GITHUB_OUTPUT
+          } catch {
+            Write-Host "::warning::Скриншоты не получились: $($_.Exception.Message)"
+          }
+
+          $p.Refresh()
+          if ($p.HasExited) { Write-Host "::error::AutoClicker.exe упал во время работы"; exit 1 }
+          $p.CloseMainWindow() | Out-Null
+          if (-not $p.WaitForExit(5000)) { Write-Host "::error::AutoClicker.exe не закрылся"; $p.Kill(); exit 1 }
+          Write-Host "::notice::Запуск, старт/стоп по F6 и закрытие проверены"
+
+      - name: Скриншоты в ветку
+        if: steps.shots.outputs.ok == '1' && startsWith(github.ref, 'refs/heads/arena/')
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/*.png
+          git commit -m "Скриншоты окна (CI)"
+          git push origin "HEAD:${{ github.ref_name }}"
+          if ($LASTEXITCODE -eq 0) { Write-Host "::notice::Скриншоты закоммичены" }
+
+      - name: Установщик (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress | Out-Null
+          }
+          if (-not (Test-Path $iscc)) { Write-Host "::error::Inno Setup не найден"; exit 1 }
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          & $iscc "/DAppVersion=$ver" installer\AutoClicker.iss
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::ISCC завершился с ошибкой $LASTEXITCODE"; exit 1 }
+
+      - name: Проверка установщика
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\AutoClicker-Setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/TASKS=desktopicon' -PassThru -Wait
+          if ($p.ExitCode -ne 0) { Write-Host "::error::Установщик вернул код $($p.ExitCode)"; exit 1 }
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\AutoClicker\AutoClicker.exe'
+          $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Автокликер.lnk'
+          if (-not (Test-Path $exe)) { Write-Host "::error::После установки нет $exe"; exit 1 }
+          if (-not (Test-Path $lnk)) { Write-Host "::error::Нет ярлыка на рабочем столе"; exit 1 }
+          Write-Host "::notice::Установщик: exe и ярлык на рабочем столе на месте"
+          $un = Join-Path $env:LOCALAPPDATA 'Programs\AutoClicker\unins000.exe'
+          Start-Process $un -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait
+          Start-Sleep -Seconds 2
+          if (Test-Path $lnk) { Write-Host "::warning::Ярлык остался после удаления" } else { Write-Host "::notice::Удаление работает" }
 
       - name: Упаковка
         id: pkg
         shell: pwsh
         run: |
-          try {
-            $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
-            $tag = "v$ver"
-            New-Item -ItemType Directory -Force dist, dist\AutoClicker | Out-Null
-            Copy-Item target\release\AutoClicker.exe dist\AutoClicker.exe
-            Copy-Item target\release\AutoClicker.exe dist\AutoClicker\AutoClicker.exe
-            Copy-Item README.md dist\AutoClicker\README.md
-            Copy-Item src\main.rs dist\AutoClicker\auto_clicker.rs
-            Compress-Archive -Path dist\AutoClicker\* -DestinationPath "dist\AutoClicker-$tag-windows-x64.zip" -Force
-            $files = @(Get-ChildItem dist -File)
-            $lines = foreach ($f in $files) {
-              "{0}  {1}" -f (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower(), $f.Name
-            }
-            [IO.File]::WriteAllLines("$PWD\dist\SHA256SUMS.txt", [string[]]$lines)
-            $lines
-            $size = (Get-Item dist\AutoClicker.exe).Length
-            Write-Host "::notice::AutoClicker.exe $tag - $size байт"
-            "tag=$tag" >> $env:GITHUB_OUTPUT
-          } catch {
-            Write-Host "::error::Упаковка: $($_.Exception.Message)"
-            Get-ChildItem target\release -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "::warning::$($_.Name)" }
-            exit 1
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          $tag = "v$ver"
+          Copy-Item target\release\AutoClicker.exe dist\AutoClicker-portable.exe
+          $lines = foreach ($f in @(Get-ChildItem dist -File)) {
+            "{0}  {1}" -f (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower(), $f.Name
           }
-
-      - name: Проверка запуска exe
-        shell: pwsh
-        run: |
-          # Выбираем пункт 0 (Выход) — программа должна стартовать и корректно закрыться
-          [Console]::OutputEncoding = [Text.Encoding]::UTF8
-          $out = "0" | .\dist\AutoClicker.exe 2>&1 | Out-String
-          Write-Host $out
-          if ($LASTEXITCODE -ne 0) { Write-Host "::error::exe завершился с кодом $LASTEXITCODE"; exit 1 }
-          if ($out -notmatch "Пока") { Write-Host "::error::Неожиданный вывод exe"; exit 1 }
-          Write-Host "::notice::Запуск exe проверен"
+          [IO.File]::WriteAllLines("$PWD\dist\SHA256SUMS.txt", [string[]]$lines)
+          $lines
+          $s1 = (Get-Item dist\AutoClicker-Setup.exe).Length
+          $s2 = (Get-Item dist\AutoClicker-portable.exe).Length
+          Write-Host "::notice::$tag — установщик $s1 байт, portable $s2 байт"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
 
       - uses: actions/upload-artifact@v5
         with:
           name: AutoClicker-windows-x64
           path: |
-            dist/AutoClicker.exe
-            dist/*.zip
+            dist/*.exe
             dist/SHA256SUMS.txt
+            docs/*.png
 
       - name: Публикация релиза
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ steps.pkg.outputs.tag }}"
-          $files = @("dist\AutoClicker.exe", "dist\AutoClicker-$tag-windows-x64.zip", "dist\SHA256SUMS.txt")
+          $files = @("dist\AutoClicker-Setup.exe", "dist\AutoClicker-portable.exe", "dist\SHA256SUMS.txt")
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             Write-Host "Релиз $tag уже есть — обновляю файлы"
@@ -89,3 +189,5 @@ jobs:
             Write-Host "Создаю релиз $tag"
             gh release create $tag @files --target "${{ github.sha }}" --title "Автокликер $tag" --notes-file .github/release-notes.md --latest
           }
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Write-Host "::notice::Релиз $tag опубликован"

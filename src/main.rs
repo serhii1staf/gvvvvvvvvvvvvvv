@@ -1,425 +1,853 @@
-#![allow(dead_code)]
-// ==============================================================
-//  АВТОКЛИКЕР · Rust + Win32
-//  Без Electron. Без браузера. Без единого внешнего крейта.
-//  Сборка:  rustc --edition 2021 -O auto_clicker.rs
-// ==============================================================
+#![windows_subsystem = "windows"]
+//! Автокликер для Windows — окно в «бумажном» стиле.
+//! Rust + чистый Win32/GDI: без браузера, без рантаймов, один маленький exe.
 
-use std::io::{self, Write};
-use std::time::{Duration, Instant};
+mod clicker;
+mod gfx;
+mod indicator;
+mod keys;
+mod settings;
 
-// ---------- Win32: объявляем сами, чтобы не тянуть крейты ----------
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct MOUSEINPUT {
-    dx: i32,
-    dy: i32,
-    mouse_data: u32,
-    flags: u32,
-    time: u32,
-    extra_info: usize,
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use clicker::{SHARED, WM_APP_STATE};
+use gfx::*;
+
+pub const MAX_INTERVAL: u32 = 600_000;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const CLASS: &str = "AutoClickerPaperWindow";
+
+// логические размеры окна (при 100% масштабе)
+const W: i32 = 380;
+const H: i32 = 616;
+const M: i32 = 22;
+const HEADER: i32 = 74;
+
+const ID_EDIT: usize = 100;
+const TIMER_UI: usize = 1;
+const TIMER_CAPTURE: usize = 2;
+
+// кликабельные элементы
+const CHIP0: u32 = 10;
+const KEYBOX: u32 = 20;
+const TRIG0: u32 = 30;
+const BTN0: u32 = 40;
+const ACT0: u32 = 50;
+const IND: u32 = 60;
+const START: u32 = 70;
+
+const CHIPS: [u32; 6] = [1, 10, 50, 100, 500, 1000];
+
+struct Fonts {
+    title: HFONT,
+    sub: HFONT,
+    label: HFONT,
+    body: HFONT,
+    body_b: HFONT,
+    small: HFONT,
+    key: HFONT,
+    num: HFONT,
+    big: HFONT,
+    stamp: HFONT,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct KEYBDINPUT {
-    vk: u16,
-    scan: u16,
-    flags: u32,
-    time: u32,
-    extra_info: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct HARDWAREINPUT {
-    msg: u32,
-    param_l: u16,
-    param_h: u16,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-union RawInput {
-    mouse: MOUSEINPUT,
-    key: KEYBDINPUT,
-    hw: HARDWAREINPUT,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct INPUT {
-    kind: u32,
-    data: RawInput,
-}
-
-// user32 и winmm грузим в рантайме: сборка не зависит от набора файлов импорта
-// в тулчейне. Внешняя библиотека одна - kernel32, она есть в любой Windows.
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LoadLibraryA(name: *const u8) -> usize;
-    fn GetProcAddress(module: usize, name: *const u8) -> usize;
-}
-
-type SendInputFn = extern "system" fn(u32, *mut INPUT, i32) -> u32;
-type GetKeyFn = extern "system" fn(i32) -> i16;
-
-struct User32 {
-    send_input: SendInputFn,
-    get_key: GetKeyFn,
-}
-
-static USER32: std::sync::OnceLock<User32> = std::sync::OnceLock::new();
-
-fn user32() -> &'static User32 {
-    USER32.get_or_init(|| unsafe {
-        let module = LoadLibraryA(b"user32.dll\0".as_ptr());
-        let send = GetProcAddress(module, b"SendInput\0".as_ptr());
-        let key = GetProcAddress(module, b"GetAsyncKeyState\0".as_ptr());
-        if module == 0 || send == 0 || key == 0 {
-            eprintln!("  ! Не удалось получить user32.dll");
-            std::process::exit(1);
+impl Fonts {
+    unsafe fn new(sc: f32) -> Fonts {
+        let p = |v: f32| (v * sc).round() as i32;
+        Fonts {
+            title: font(p(27.0), FW_BOLD as i32, false, "Georgia"),
+            sub: font(p(13.0), FW_NORMAL as i32, true, "Georgia"),
+            label: font(p(11.0), FW_BOLD as i32, false, "Segoe UI"),
+            body: font(p(14.0), FW_NORMAL as i32, false, "Segoe UI"),
+            body_b: font(p(14.0), FW_SEMIBOLD as i32, false, "Segoe UI"),
+            small: font(p(12.0), FW_NORMAL as i32, false, "Segoe UI"),
+            key: font(p(21.0), FW_BOLD as i32, false, "Consolas"),
+            num: font(p(27.0), FW_BOLD as i32, false, "Consolas"),
+            big: font(p(23.0), FW_BLACK as i32, false, "Segoe UI"),
+            stamp: font(p(12.0), FW_BOLD as i32, false, "Consolas"),
         }
-        User32 {
-            send_input: std::mem::transmute(send),
-            get_key: std::mem::transmute(key),
-        }
-    })
-}
-
-const INPUT_MOUSE: u32 = 0;
-const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
-const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
-const VK_ESCAPE: i32 = 0x1B;
-
-// (название, virtual-key код)
-const KEYS: [(&str, i32); 12] = [
-    ("F6", 0x75),
-    ("F5", 0x74),
-    ("F7", 0x76),
-    ("F8", 0x77),
-    ("F9", 0x78),
-    ("F10", 0x79),
-    ("Левый Ctrl", 0xA2),
-    ("Правый Ctrl", 0xA3),
-    ("Левый Alt", 0xA4),
-    ("Правый Alt", 0xA5),
-    ("Пробел", 0x20),
-    ("Кнопка мыши 5", 0x06),
-];
-
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Clicks, // нажать + отпустить каждые N мс
-    Hold,   // держать ЛКМ нажатой, пока активно
-}
-
-impl Mode {
-    fn title(&self) -> &'static str {
-        match self {
-            Mode::Clicks => "клики (нажатие + отпускание)",
-            Mode::Hold => "удержание ЛКМ",
+    }
+    unsafe fn delete(&self) {
+        for f in [
+            self.title, self.sub, self.label, self.body, self.body_b, self.small, self.key, self.num, self.big,
+            self.stamp,
+        ] {
+            DeleteObject(f);
         }
     }
 }
 
-struct Config {
-    interval: u64,
-    key: usize,
-    mode: Mode,
+struct App {
+    hwnd: HWND,
+    edit: HWND,
+    scale: f32,
+    fonts: Fonts,
+    edit_brush: HBRUSH,
+    texture: Vec<u32>,
+    tex_size: (i32, i32),
+    hover: u32,
+    tracking: bool,
+    capturing: bool,
+    cap_prev: [bool; 256],
+    settings: settings::Settings,
+    indicator: indicator::Indicator,
+    ticks: u32,
+    hand: HCURSOR,
+    arrow: HCURSOR,
 }
 
-type PeriodFn = extern "system" fn(u32) -> u32;
+static APP: AtomicPtr<App> = AtomicPtr::new(null_mut());
 
-// Точность таймера Windows: 15.6 мс -> 1 мс. Грузим winmm в рантайме,
-// чтобы не зависеть от наличия файла импорта в тулчейне.
-fn enable_fast_timer() -> bool {
-    unsafe {
-        let module = LoadLibraryA(b"winmm.dll\0".as_ptr());
-        if module == 0 {
-            return false;
-        }
-        let addr = GetProcAddress(module, b"timeBeginPeriod\0".as_ptr());
-        if addr == 0 {
-            return false;
-        }
-        let begin: PeriodFn = std::mem::transmute(addr);
-        begin(1) == 0
-    }
-}
-
-fn key_down(vk: i32) -> bool {
-    ((user32().get_key)(vk) as u16 & 0x8000) != 0
-}
-
-fn mouse_input(flags: u32) -> INPUT {
-    INPUT {
-        kind: INPUT_MOUSE,
-        data: RawInput {
-            mouse: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouse_data: 0,
-                flags,
-                time: 0,
-                extra_info: 0,
-            },
-        },
-    }
-}
-
-fn push(inputs: &mut [INPUT]) {
-    (user32().send_input)(
-        inputs.len() as u32,
-        inputs.as_mut_ptr(),
-        std::mem::size_of::<INPUT>() as i32,
-    );
-}
-
-fn click_once() {
-    let mut buf = [mouse_input(MOUSEEVENTF_LEFTDOWN), mouse_input(MOUSEEVENTF_LEFTUP)];
-    push(&mut buf);
-}
-
-fn left_down() {
-    let mut buf = [mouse_input(MOUSEEVENTF_LEFTDOWN)];
-    push(&mut buf);
-}
-
-fn left_up() {
-    let mut buf = [mouse_input(MOUSEEVENTF_LEFTUP)];
-    push(&mut buf);
-}
-
-// Точное ожидание до АБСОЛЮТНОГО момента target.
-// fast = true  -> спим короткими кусками и доспиниваем spin-loop'ом.
-// Возвращает false, если пора останавливаться (ESC / отпустили клавишу / конец проверки).
-fn wait_until(target: Instant, vk: i32, fast: bool, watch_key: bool, stop_at: Option<Instant>) -> bool {
-    let mut last_poll = Instant::now();
-    loop {
-        if last_poll.elapsed() >= Duration::from_millis(2) {
-            if key_down(VK_ESCAPE) || (watch_key && !key_down(vk)) {
-                return false;
-            }
-            if let Some(t) = stop_at {
-                if Instant::now() >= t {
-                    return false;
-                }
-            }
-            last_poll = Instant::now();
-        }
-
-        let now = Instant::now();
-        if now >= target {
-            return true;
-        }
-
-        let left = target - now;
-        if fast {
-            if left > Duration::from_millis(3) {
-                std::thread::sleep(left - Duration::from_millis(1));
-            } else {
-                std::hint::spin_loop();
-            }
-        } else if left > Duration::from_millis(60) {
-            std::thread::sleep(left - Duration::from_millis(25));
-        } else {
-            std::hint::spin_loop();
-        }
-    }
-}
-
-fn draw_clicks(count: u64, interval: u64, elapsed: Duration) {
-    let secs = elapsed.as_secs_f64();
-    let rate = if secs > 0.0 { count as f64 / secs } else { 0.0 };
-    print!(
-        "\r    Клики: {:<9} Интервал: {:<5} мс   {:>8.1} кликов/с   ESC - стоп    ",
-        count, interval, rate
-    );
-    let _ = io::stdout().flush();
-}
-
-fn draw_hold(elapsed: Duration) {
-    print!(
-        "\r    ЛКМ зажата: {:>6.1} с                            ESC - стоп    ",
-        elapsed.as_secs_f64()
-    );
-    let _ = io::stdout().flush();
-}
-
-fn run(cfg: &Config, fast: bool, limit: Option<Duration>) {
-    let (label, vk) = KEYS[cfg.key];
-    let interval = Duration::from_millis(cfg.interval.max(1));
-
-    println!();
-    match limit {
-        Some(d) => println!("  ПРОВЕРКА: работаю {} секунд. ESC - стоп.", d.as_secs()),
-        None if cfg.mode == Mode::Hold => {
-            println!("  Удерживайте '{}' - ЛКМ будет зажата. ESC - стоп.", label)
-        }
-        None => println!(
-            "  Удерживайте '{}' - клик каждые {} мс. ESC - стоп.",
-            label, cfg.interval
-        ),
-    }
-    println!();
-
-    let t0 = Instant::now();
-    let stop_at = limit.map(|d| t0 + d);
-    let mut count: u64 = 0;
-    let mut last_draw = Instant::now();
-
-    if cfg.mode == Mode::Hold {
-        left_down();
-        loop {
-            if key_down(VK_ESCAPE) {
-                break;
-            }
-            if stop_at.is_none() && !key_down(vk) {
-                break;
-            }
-            if let Some(t) = stop_at {
-                if Instant::now() >= t {
-                    break;
-                }
-            }
-            if last_draw.elapsed() >= Duration::from_millis(100) {
-                draw_hold(t0.elapsed());
-                last_draw = Instant::now();
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        left_up();
-        println!();
-        println!("  ЛКМ отпущена.");
-        return;
-    }
-
-    let watch_key = limit.is_none();
-    let mut next = Instant::now();
-
-    loop {
-        if watch_key && !key_down(vk) {
-            break;
-        }
-        if let Some(t) = stop_at {
-            if Instant::now() >= t {
-                break;
-            }
-        }
-
-        click_once();
-        count += 1;
-
-        if last_draw.elapsed() >= Duration::from_millis(120) {
-            draw_clicks(count, cfg.interval, t0.elapsed());
-            last_draw = Instant::now();
-        }
-
-        // планируем следующий клик от АБСОЛЮТНОГО момента, а не "спим + интервал"
-        next += interval;
-        let now = Instant::now();
-        if next < now {
-            next = now; // если отстаём - не копим долг
-        }
-        if !wait_until(next, vk, fast, watch_key, stop_at) {
-            break;
-        }
-    }
-
-    println!();
-    if key_down(VK_ESCAPE) {
-        println!("  Остановлено по ESC.");
-    } else if limit.is_some() {
-        println!("  Проверка завершена. Кликов: {}.", count);
+fn app() -> Option<&'static mut App> {
+    let p = APP.load(Relaxed);
+    if p.is_null() {
+        None
     } else {
-        println!("  Клавиша '{}' отпущена. Кликов: {}.", KEYS[cfg.key].0, count);
+        Some(unsafe { &mut *p })
     }
 }
 
-fn ask(prompt: &str) -> String {
-    print!("{}", prompt);
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    if io::stdin().read_line(&mut line).is_err() {
-        return String::new();
-    }
-    line.trim().to_string()
+fn running() -> bool {
+    SHARED.running.load(Relaxed)
 }
 
-fn menu(cfg: &Config) {
-    println!("--------------------------------------------------------");
-    println!("  ТЕКУЩИЕ НАСТРОЙКИ");
-    println!("    Интервал : {} мс", cfg.interval);
-    println!("    Клавиша  : {} (удерживать)", KEYS[cfg.key].0);
-    println!("    Режим    : {}", cfg.mode.title());
-    println!("--------------------------------------------------------");
-    println!("  [1] Интервал         1 - 5000 мс");
-    println!("  [2] Горячая клавиша");
-    println!("  [3] Режим            клики / удержание ЛКМ");
-    println!("  [4] Проверка         5 секунд, без клавиши");
-    println!("  [5] ЗАПУСК");
-    println!("  [0] Выход");
-    println!("--------------------------------------------------------");
+fn lo(v: usize) -> u32 {
+    (v & 0xFFFF) as u32
+}
+fn hi(v: usize) -> u32 {
+    ((v >> 16) & 0xFFFF) as u32
+}
+fn x_of(l: isize) -> i32 {
+    (l & 0xFFFF) as i16 as i32
+}
+fn y_of(l: isize) -> i32 {
+    ((l >> 16) & 0xFFFF) as i16 as i32
+}
+
+fn group(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('\u{a0}');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn plural(n: u64, one: &str, few: &str, many: &str) -> String {
+    let (m10, m100) = (n % 10, n % 100);
+    let w = if m10 == 1 && m100 != 11 {
+        one
+    } else if (2..=4).contains(&m10) && !(12..=14).contains(&m100) {
+        few
+    } else {
+        many
+    };
+    w.to_string()
+}
+
+impl App {
+    fn s(&self, v: i32) -> i32 {
+        (v as f32 * self.scale).round() as i32
+    }
+    fn r(&self, l: i32, t: i32, w: i32, h: i32) -> RECT {
+        rect(self.s(l), self.s(t), self.s(l + w), self.s(t + h))
+    }
+
+    // ---------- раскладка ----------
+    fn field_rect(&self) -> RECT {
+        self.r(M, 112, W - 2 * M, 50)
+    }
+    fn chip_rect(&self, i: usize) -> RECT {
+        let w = (W - 2 * M - 5 * 6) / 6;
+        self.r(M + i as i32 * (w + 6), 172, w, 28)
+    }
+    fn key_rect(&self) -> RECT {
+        self.r(M, 238, 150, 44)
+    }
+    fn trig_rect(&self, i: usize) -> RECT {
+        let x0 = M + 160;
+        let w = (W - M - x0 - 6) / 2;
+        self.r(x0 + i as i32 * (w + 6), 238, w, 44)
+    }
+    fn btn_rect(&self, i: usize) -> RECT {
+        let w = (W - 2 * M - 12) / 3;
+        self.r(M + i as i32 * (w + 6), 334, w, 34)
+    }
+    fn act_rect(&self, i: usize) -> RECT {
+        let w = (W - 2 * M - 6) / 2;
+        self.r(M + i as i32 * (w + 6), 402, w, 34)
+    }
+    fn ind_rect(&self) -> RECT {
+        self.r(M, 450, W - 2 * M, 22)
+    }
+    fn start_rect(&self) -> RECT {
+        self.r(M, 486, W - 2 * M, 58)
+    }
+
+    fn items(&self) -> Vec<(u32, RECT)> {
+        let mut v = Vec::with_capacity(20);
+        for i in 0..CHIPS.len() {
+            v.push((CHIP0 + i as u32, self.chip_rect(i)));
+        }
+        v.push((KEYBOX, self.key_rect()));
+        for i in 0..2 {
+            v.push((TRIG0 + i as u32, self.trig_rect(i)));
+        }
+        for i in 0..3 {
+            v.push((BTN0 + i as u32, self.btn_rect(i)));
+        }
+        for i in 0..2 {
+            v.push((ACT0 + i as u32, self.act_rect(i)));
+        }
+        v.push((IND, self.ind_rect()));
+        v.push((START, self.start_rect()));
+        v
+    }
+
+    fn hit(&self, x: i32, y: i32) -> u32 {
+        self.items().into_iter().find(|(_, r)| contains(r, x, y)).map(|(id, _)| id).unwrap_or(0)
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            InvalidateRect(self.hwnd, null_mut(), 0);
+        }
+    }
+
+    unsafe fn place_edit(&self) {
+        let f = self.field_rect();
+        let h = self.s(32);
+        let y = f.top + (f.bottom - f.top - h) / 2 + self.s(1);
+        SetWindowPos(
+            self.edit,
+            null_mut(),
+            f.left + self.s(14),
+            y,
+            f.right - f.left - self.s(80),
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        SendMessageW(self.edit, WM_SETFONT, self.fonts.num as usize, 1);
+        SendMessageW(self.edit, EM_SETMARGINS, EC_LEFTMARGIN as usize, 0);
+    }
+
+    unsafe fn set_edit_value(&self, v: u32) {
+        let w = wide(&v.to_string());
+        SetWindowTextW(self.edit, w.as_ptr());
+    }
+
+    fn save(&self) {
+        settings::save(&self.settings);
+    }
+
+    unsafe fn refresh_indicator(&mut self) {
+        let vis = self.settings.indicator;
+        let sc = self.scale;
+        self.indicator.update(running(), vis, sc);
+    }
+
+    // ---------- действия ----------
+    unsafe fn on_click(&mut self, id: u32) {
+        match id {
+            CHIP0..=15 => {
+                let v = CHIPS[(id - CHIP0) as usize];
+                SHARED.interval_ms.store(v, Relaxed);
+                self.set_edit_value(v);
+            }
+            KEYBOX => {
+                if self.capturing {
+                    self.stop_capture();
+                } else {
+                    self.start_capture();
+                }
+            }
+            TRIG0..=31 => SHARED.trigger.store((id - TRIG0) as u8, Relaxed),
+            BTN0..=42 => SHARED.button.store((id - BTN0) as u8, Relaxed),
+            ACT0..=51 => SHARED.action.store((id - ACT0) as u8, Relaxed),
+            IND => {
+                self.settings.indicator = !self.settings.indicator;
+                self.refresh_indicator();
+            }
+            START => {
+                SHARED.running.fetch_xor(true, Relaxed);
+            }
+            _ => return,
+        }
+        self.save();
+        self.invalidate();
+    }
+
+    unsafe fn start_capture(&mut self) {
+        self.capturing = true;
+        SHARED.capturing.store(true, Relaxed);
+        for vk in 0..256u32 {
+            self.cap_prev[vk as usize] = clicker::key_down(vk);
+        }
+        SetTimer(self.hwnd, TIMER_CAPTURE, 15, None);
+        self.invalidate();
+    }
+
+    unsafe fn stop_capture(&mut self) {
+        self.capturing = false;
+        SHARED.capturing.store(false, Relaxed);
+        KillTimer(self.hwnd, TIMER_CAPTURE);
+        self.invalidate();
+    }
+
+    unsafe fn capture_tick(&mut self) {
+        for vk in 1..255u32 {
+            let down = clicker::key_down(vk);
+            let was = self.cap_prev[vk as usize];
+            self.cap_prev[vk as usize] = down;
+            if down && !was {
+                if vk == 0x1B {
+                    self.stop_capture(); // Esc — отмена
+                    return;
+                }
+                if keys::allowed(vk) && vk != 0x02 {
+                    SHARED.hotkey.store(vk, Relaxed);
+                    self.save();
+                    self.stop_capture();
+                    return;
+                }
+            }
+        }
+    }
+
+    // ---------- DPI / ресурсы ----------
+    unsafe fn rebuild(&mut self) {
+        self.fonts.delete();
+        self.fonts = Fonts::new(self.scale);
+        self.texture.clear();
+        self.place_edit();
+        self.refresh_indicator();
+        self.invalidate();
+    }
+
+    // ---------- рисование ----------
+    unsafe fn paint(&mut self, hdc: HDC) {
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(self.hwnd, &mut cr);
+        let (cw, ch) = (cr.right.max(1), cr.bottom.max(1));
+
+        let mem = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, cw, ch);
+        let old = SelectObject(mem, bmp);
+
+        if self.texture.is_empty() || self.tex_size != (cw, ch) {
+            self.texture = paper_texture(cw, ch, self.s(HEADER), self.scale);
+            self.tex_size = (cw, ch);
+        }
+        blit_pixels(mem, 0, 0, cw, ch, &self.texture);
+        self.draw(mem, cw);
+
+        BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+    }
+
+    unsafe fn label(&self, hdc: HDC, txt: &str, y: i32) {
+        let r = self.r(M, y, W - 2 * M, 16);
+        text_ex(hdc, txt, &r, self.fonts.label, INK2, DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
+        // точечная линия до правого края
+        let tw = text_width(hdc, txt, self.fonts.label) + txt.chars().count() as i32 * self.s(2).max(1);
+        hline_dotted(hdc, r.left + tw + self.s(8), r.right, (r.top + r.bottom) / 2 + self.s(1), LINE, self.s(3));
+    }
+
+    unsafe fn option(&self, hdc: HDC, id: u32, r: &RECT, txt: &str, selected: bool, f: HFONT) {
+        let hov = self.hover == id;
+        let (bg, fg, sh) = if selected {
+            (SEL, SEL_TEXT, self.s(2))
+        } else if hov {
+            (CARD_HOVER, INK, self.s(2))
+        } else {
+            (CARD, INK, self.s(2))
+        };
+        card(hdc, r, bg, if selected { SEL } else { INK3 }, sh);
+        text(hdc, txt, r, f, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    unsafe fn draw(&self, hdc: HDC, cw: i32) {
+        let f = &self.fonts;
+        let on = running();
+        let hk = keys::name(SHARED.hotkey.load(Relaxed));
+
+        // ----- шапка (картон) -----
+        text(hdc, "Автокликер", &self.r(M, 12, 240, 36), f.title, KRAFT_INK, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        text(
+            hdc,
+            "кликает за тебя · бумажная версия",
+            &self.r(M + 1, 45, 260, 18),
+            f.sub,
+            rgb(96, 70, 38),
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
+        // штамп состояния
+        let st = self.r(W - M - 78, 20, 78, 30);
+        let sc = if on { RED } else { GREEN };
+        frame(hdc, &st, sc, self.s(2).max(2));
+        let inner = rect(st.left + self.s(4), st.top + self.s(4), st.right - self.s(4), st.bottom - self.s(4));
+        frame(hdc, &inner, sc, 1);
+        text_ex(
+            hdc,
+            if on { "ВКЛ" } else { "ВЫКЛ" },
+            &st,
+            f.stamp,
+            sc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            self.s(2),
+        );
+
+        // ----- интервал -----
+        self.label(hdc, "ИНТЕРВАЛ МЕЖДУ КЛИКАМИ", 92);
+        let fr = self.field_rect();
+        card(hdc, &fr, CARD, INK, self.s(3));
+        let unit = rect(fr.right - self.s(64), fr.top, fr.right - self.s(14), fr.bottom);
+        text(hdc, "мс", &unit, f.body_b, INK2, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        let cur = SHARED.interval_ms.load(Relaxed);
+        for (i, v) in CHIPS.iter().enumerate() {
+            let r = self.chip_rect(i);
+            self.option(hdc, CHIP0 + i as u32, &r, &v.to_string(), cur == *v, f.body);
+        }
+
+        // ----- горячая клавиша -----
+        self.label(hdc, "ГОРЯЧАЯ КЛАВИША", 218);
+        let kr = self.key_rect();
+        if self.capturing {
+            card(hdc, &kr, CARD_HOVER, RED, self.s(2));
+            let inner = rect(kr.left + self.s(4), kr.top + self.s(4), kr.right - self.s(4), kr.bottom - self.s(4));
+            dashed(hdc, &inner, RED);
+            text(hdc, "Нажмите клавишу…", &kr, f.body_b, RED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            let bg = if self.hover == KEYBOX { CARD_HOVER } else { CARD };
+            card(hdc, &kr, bg, INK, self.s(3));
+            let kf = if hk.chars().count() > 7 { f.body_b } else { f.key };
+            let tr = rect(kr.left, kr.top, kr.right, kr.bottom - self.s(8));
+            text(hdc, &hk, &tr, kf, INK, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let cap = rect(kr.left, kr.bottom - self.s(15), kr.right, kr.bottom - self.s(2));
+            text(hdc, "нажми, чтобы сменить", &cap, f.small, INK3, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        let trig = SHARED.trigger.load(Relaxed);
+        self.option(hdc, TRIG0, &self.trig_rect(0), "Вкл / выкл", trig == 0, f.body);
+        self.option(hdc, TRIG0 + 1, &self.trig_rect(1), "Пока держу", trig == 1, f.body);
+        let hint = if self.capturing {
+            "Esc — отмена. ЛКМ и ПКМ назначить нельзя".to_string()
+        } else if trig == 0 {
+            format!("{hk}: нажал — включилось, ещё раз — выключилось")
+        } else {
+            format!("Кликает, пока зажата {hk}")
+        };
+        text(hdc, &hint, &self.r(M, 288, W - 2 * M, 16), f.small, INK2, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // ----- кнопка мыши -----
+        self.label(hdc, "КНОПКА МЫШИ", 314);
+        let b = SHARED.button.load(Relaxed);
+        for (i, t) in ["Левая", "Правая", "Средняя"].iter().enumerate() {
+            self.option(hdc, BTN0 + i as u32, &self.btn_rect(i), t, b == i as u8, f.body);
+        }
+
+        // ----- действие -----
+        self.label(hdc, "ЧТО ДЕЛАТЬ", 382);
+        let a = SHARED.action.load(Relaxed);
+        self.option(hdc, ACT0, &self.act_rect(0), "Кликать", a == 0, f.body);
+        self.option(hdc, ACT0 + 1, &self.act_rect(1), "Зажать и держать", a == 1, f.body);
+
+        // ----- чекбокс индикатора -----
+        let ir = self.ind_rect();
+        let bs = self.s(18);
+        let by = ir.top + (ir.bottom - ir.top - bs) / 2;
+        let bx = rect(ir.left, by, ir.left + bs, by + bs);
+        card(hdc, &bx, if self.hover == IND { CARD_HOVER } else { CARD }, INK, 0);
+        if self.settings.indicator {
+            check_mark(hdc, &bx, INK, self.s(2).max(2));
+        }
+        let tr = rect(ir.left + bs + self.s(10), ir.top, ir.right, ir.bottom);
+        text(hdc, "Кружок в правом нижнем углу экрана", &tr, f.body, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        // маленький пример цветов
+        let tw = text_width(hdc, "Кружок в правом нижнем углу экрана", f.body);
+        let cy = (ir.top + ir.bottom) / 2;
+        let x0 = tr.left + tw + self.s(12);
+        if x0 + self.s(30) < ir.right {
+            disc(hdc, x0 + self.s(5), cy, self.s(5), RED, rgb(120, 30, 20));
+            disc(hdc, x0 + self.s(20), cy, self.s(5), GREEN, rgb(25, 80, 40));
+        }
+
+        // ----- большая кнопка -----
+        let sr = self.start_rect();
+        let hov = self.hover == START;
+        let col = match (on, hov) {
+            (true, false) => RED,
+            (true, true) => RED_HOVER,
+            (false, false) => SEL,
+            (false, true) => rgb(28, 25, 21),
+        };
+        fill(hdc, &rect(sr.left + self.s(3), sr.top + self.s(3), sr.right + self.s(3), sr.bottom + self.s(3)), SHADOW);
+        fill(hdc, &sr, col);
+        let inner = rect(sr.left + self.s(5), sr.top + self.s(5), sr.right - self.s(5), sr.bottom - self.s(5));
+        dashed(hdc, &inner, if on { rgb(236, 160, 148) } else { rgb(150, 140, 122) });
+        text_ex(
+            hdc,
+            if on { "СТОП" } else { "СТАРТ" },
+            &sr,
+            f.big,
+            SEL_TEXT,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            self.s(5),
+        );
+        let hint2 = if trig == 0 {
+            format!("или {hk} — в любой программе, даже свёрнутой")
+        } else {
+            format!("или держи {hk} — в любой программе")
+        };
+        text(hdc, &hint2, &self.r(M, 550, W - 2 * M, 18), f.small, INK2, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // ----- подвал -----
+        let ly = self.s(578);
+        hline_dotted(hdc, self.s(M), cw - self.s(M), ly, INK3, self.s(4).max(3));
+        let fy = self.s(584);
+        let fh = self.s(24);
+        disc(hdc, self.s(M) + self.s(6), fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2);
+        let status = if on {
+            if a == 1 {
+                let sec = (clicker::now_ms().saturating_sub(SHARED.started_ms.load(Relaxed))) as f64 / 1000.0;
+                format!("Работает · кнопка зажата {:.1} с", sec).replace('.', ",")
+            } else {
+                let n = SHARED.clicks.load(Relaxed);
+                let ms = clicker::now_ms().saturating_sub(SHARED.started_ms.load(Relaxed)).max(1);
+                let rate = n as f64 * 1000.0 / ms as f64;
+                format!(
+                    "Работает · {} {} · {}/с",
+                    group(n),
+                    plural(n, "клик", "клика", "кликов"),
+                    format!("{:.1}", rate).replace('.', ",")
+                )
+            }
+        } else {
+            "Выключено".to_string()
+        };
+        let sr2 = rect(self.s(M) + self.s(20), fy, cw - self.s(M) - self.s(50), fy + fh);
+        text(hdc, &status, &sr2, f.body_b, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let vr = rect(cw - self.s(M) - self.s(60), fy, cw - self.s(M), fy + fh);
+        text(hdc, &format!("v{VERSION}"), &vr, f.small, INK3, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
+// ---------------- оконная процедура ----------------
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let Some(a) = app() else {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            a.paint(hdc);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_MOUSEMOVE => {
+            if !a.tracking {
+                let mut t = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut t);
+                a.tracking = true;
+            }
+            let h = a.hit(x_of(lp), y_of(lp));
+            if h != a.hover {
+                a.hover = h;
+                a.invalidate();
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            a.tracking = false;
+            if a.hover != 0 {
+                a.hover = 0;
+                a.invalidate();
+            }
+            0
+        }
+        WM_SETCURSOR => {
+            if lo(lp as usize) == HTCLIENT && a.hover != 0 && (wp as HWND) == hwnd {
+                SetCursor(a.hand);
+                return 1;
+            }
+            SetCursor(a.arrow);
+            if (wp as HWND) == hwnd && lo(lp as usize) == HTCLIENT {
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            // свои же клики (кликер попал в окно) игнорируем
+            if GetMessageExtraInfo() as usize == clicker::MAGIC {
+                return 0;
+            }
+            SetFocus(hwnd);
+            let id = a.hit(x_of(lp), y_of(lp));
+            if a.capturing && id != KEYBOX {
+                a.stop_capture();
+            }
+            if id != 0 {
+                a.on_click(id);
+            }
+            0
+        }
+        WM_COMMAND => {
+            if lo(wp) as usize == ID_EDIT {
+                let code = hi(wp);
+                if code == EN_CHANGE {
+                    let mut buf = [0u16; 16];
+                    let n = GetWindowTextW(a.edit, buf.as_mut_ptr(), buf.len() as i32);
+                    let s = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                    if let Ok(v) = s.trim().parse::<u32>() {
+                        if v >= 1 {
+                            SHARED.interval_ms.store(v.min(MAX_INTERVAL), Relaxed);
+                            a.save();
+                            a.invalidate();
+                        }
+                    }
+                } else if code == EN_KILLFOCUS {
+                    a.set_edit_value(SHARED.interval_ms.load(Relaxed));
+                }
+            }
+            0
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = wp as HDC;
+            SetBkColor(hdc, CARD);
+            SetTextColor(hdc, INK);
+            a.edit_brush as LRESULT
+        }
+        WM_TIMER => {
+            match wp {
+                TIMER_CAPTURE => a.capture_tick(),
+                TIMER_UI => {
+                    a.ticks = a.ticks.wrapping_add(1);
+                    if running() {
+                        a.invalidate();
+                    }
+                    if a.ticks % 10 == 0 {
+                        a.refresh_indicator();
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_APP_STATE => {
+            a.refresh_indicator();
+            a.invalidate();
+            0
+        }
+        WM_DPICHANGED => {
+            let dpi = hi(wp);
+            a.scale = dpi as f32 / 96.0;
+            let r = &*(lp as *const RECT);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            a.rebuild();
+            0
+        }
+        WM_DESTROY => {
+            SHARED.running.store(false, Relaxed);
+            SHARED.quit.store(true, Relaxed);
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn fail(msg: &str) -> ! {
+    let t = wide(msg);
+    let c = wide("Автокликер — ошибка");
+    unsafe {
+        MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+    std::process::exit(1);
 }
 
 fn main() {
-    let fast = enable_fast_timer();
-    let mut cfg = Config {
-        interval: 50,
-        key: 0,
-        mode: Mode::Clicks,
-    };
-
-    println!("========================================================");
-    println!("   АВТОКЛИКЕР  ·  Rust + Win32  ·  без зависимостей");
-    println!("========================================================");
-    if fast {
-        println!("   Таймер: timeBeginPeriod(1) - точность 1 мс");
-    } else {
-        println!("   Таймер: системный - точность ниже, интервалы до ~60 мс крутятся");
-    }
-    println!();
-
-    loop {
-        menu(&cfg);
-        match ask("  > ").as_str() {
-            "1" => {
-                println!("  Интервал в миллисекундах (1-5000):");
-                match ask("  > ").parse::<u64>() {
-                    Ok(v) if (1..=5000).contains(&v) => cfg.interval = v,
-                    Ok(_) => println!("  ! Нужно число от 1 до 5000"),
-                    Err(_) => println!("  ! Это не число"),
-                }
-            }
-            "2" => {
-                println!("  Выбери горячую клавишу:");
-                for (i, k) in KEYS.iter().enumerate() {
-                    print!("    [{:>2}] {:<16}", i + 1, k.0);
-                    if (i + 1) % 3 == 0 {
-                        println!();
-                    }
-                }
-                println!();
-                match ask("  > ").parse::<usize>() {
-                    Ok(n) if n >= 1 && n <= KEYS.len() => cfg.key = n - 1,
-                    _ => println!("  ! Неверный номер"),
-                }
-            }
-            "3" => {
-                cfg.mode = match cfg.mode {
-                    Mode::Clicks => Mode::Hold,
-                    Mode::Hold => Mode::Clicks,
-                };
-            }
-            "4" => run(&cfg, fast, Some(Duration::from_secs(5))),
-            "5" => run(&cfg, fast, None),
-            "0" => break,
-            _ => println!("  ! Нет такого пункта"),
+    std::panic::set_hook(Box::new(|info| {
+        let t = wide(&format!("Непредвиденная ошибка:\n{info}"));
+        let c = wide("Автокликер");
+        unsafe {
+            MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR);
         }
-        println!();
-    }
+    }));
 
-    println!("Выход. Пока!");
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hinst: HINSTANCE = GetModuleHandleW(null_mut());
+        let cls = wide(CLASS);
+
+        // один экземпляр: второй запуск просто показывает уже открытое окно
+        let mname = wide("Local\\AutoClicker.Paper.SingleInstance");
+        let _mutex = CreateMutexW(null_mut(), 0, mname.as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let other = FindWindowW(cls.as_ptr(), null_mut());
+            if !other.is_null() {
+                ShowWindow(other, SW_RESTORE);
+                SetForegroundWindow(other);
+            }
+            return;
+        }
+
+        clicker::now_ms();
+        clicker::enable_fast_timer();
+        let settings = settings::load();
+
+        let icon_big = LoadImageW(hinst, 1 as _, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE) as HICON;
+        let icon_small = LoadImageW(hinst, 1 as _, IMAGE_ICON, 16, 16, 0) as HICON;
+        let arrow = LoadCursorW(null_mut(), IDC_ARROW);
+        let hand = LoadCursorW(null_mut(), IDC_HAND);
+
+        let mut wc: WNDCLASSEXW = std::mem::zeroed();
+        wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = hinst;
+        wc.hIcon = if icon_big.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { icon_big };
+        wc.hIconSm = icon_small;
+        wc.hCursor = arrow;
+        wc.lpszClassName = cls.as_ptr();
+        if RegisterClassExW(&wc) == 0 {
+            fail("Не удалось зарегистрировать окно");
+        }
+
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let title = wide("Автокликер");
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            title.as_ptr(),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            200,
+            200,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null_mut(),
+        );
+        if hwnd.is_null() {
+            fail("Не удалось создать окно");
+        }
+
+        // размер под DPI монитора, по центру рабочей области
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let scale = dpi as f32 / 96.0;
+        let mut wr = rect(0, 0, (W as f32 * scale).round() as i32, (H as f32 * scale).round() as i32);
+        AdjustWindowRectExForDpi(&mut wr, style, 0, 0, dpi);
+        let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(mon, &mut mi);
+        let wa = mi.rcWork;
+        let x = wa.left + ((wa.right - wa.left) - ww) / 2;
+        let y = wa.top + ((wa.bottom - wa.top) - wh).max(0) / 2;
+        SetWindowPos(hwnd, null_mut(), x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+
+        // Windows 11: заголовок окна в цвет картона
+        let cap = rgb(KRAFT.0, KRAFT.1, KRAFT.2);
+        let txt = KRAFT_INK;
+        DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR as u32, &cap as *const u32 as _, 4);
+        DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR as u32, &txt as *const u32 as _, 4);
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR as u32, &cap as *const u32 as _, 4);
+
+        let edit_cls = wide("EDIT");
+        let edit = CreateWindowExW(
+            0,
+            edit_cls.as_ptr(),
+            null_mut(),
+            WS_CHILD | WS_VISIBLE | ES_NUMBER as u32 | ES_AUTOHSCROLL as u32,
+            0,
+            0,
+            10,
+            10,
+            hwnd,
+            ID_EDIT as _,
+            hinst,
+            null_mut(),
+        );
+        SendMessageW(edit, EM_LIMITTEXT, 6, 0);
+
+        let app = Box::new(App {
+            hwnd,
+            edit,
+            scale,
+            fonts: Fonts::new(scale),
+            edit_brush: CreateSolidBrush(CARD),
+            texture: Vec::new(),
+            tex_size: (0, 0),
+            hover: 0,
+            tracking: false,
+            capturing: false,
+            cap_prev: [false; 256],
+            settings,
+            indicator: indicator::Indicator::new(hinst),
+            ticks: 0,
+            hand,
+            arrow,
+        });
+        APP.store(Box::into_raw(app), Relaxed);
+        let a = app().unwrap();
+        a.place_edit();
+        a.set_edit_value(SHARED.interval_ms.load(Relaxed));
+        a.refresh_indicator();
+
+        SHARED.hwnd.store(hwnd as isize, Relaxed);
+        let worker = clicker::spawn();
+
+        SetTimer(hwnd, TIMER_UI, 100, None);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            // Enter / Esc в поле интервала — просто снять фокус (без системного «дзынь»)
+            if msg.message == WM_KEYDOWN
+                && msg.hwnd == edit
+                && (msg.wParam == VK_RETURN as usize || msg.wParam == VK_ESCAPE as usize)
+            {
+                SetFocus(hwnd);
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        SHARED.quit.store(true, Relaxed);
+        let _ = worker.join(); // поток сам отпустит зажатую кнопку мыши
+    }
 }
