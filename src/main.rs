@@ -1,10 +1,11 @@
 #![windows_subsystem = "windows"]
 //! Автокликер для Windows — окно в «бумажном» стиле.
 //! Rust + чистый Win32/GDI: без браузера, без рантаймов, один маленький exe.
-//! Вкладки: «Кликер», «Зум (ПКМ)», «Где работает».
+//! Вкладки: «Кликер», «Зум», «Где», «Графика».
 
 mod clicker;
 mod filter;
+mod game;
 mod gfx;
 mod indicator;
 mod keys;
@@ -33,7 +34,7 @@ const CLASS: &str = "AutoClickerPaperWindow";
 
 // логические размеры окна (при 100% масштабе)
 const W: i32 = 380;
-const H: i32 = 644;
+const H: i32 = 676;
 const M: i32 = 22;
 const HEADER: i32 = 74;
 const TAB_Y: i32 = 86;
@@ -61,10 +62,20 @@ const ZCROSS: u32 = 110;
 const WHERE0: u32 = 120; // 120..=121
 const PICK: u32 = 130;
 const HIDCUR: u32 = 140;
+const GAMECLK: u32 = 145;
+const GCOL0: u32 = 150; // 150..=157
+const RQ0: u32 = 160; // 160..=163
+const RT0: u32 = 170; // 170..=173
+const RM0: u32 = 180; // 180..=183
+const RGRASS: u32 = 190;
+const RSKY: u32 = 191;
+const RLOD: u32 = 192;
+const RRESET: u32 = 193;
 
 const TAB_CLICKER: u8 = 0;
 const TAB_ZOOM: u8 = 1;
 const TAB_WHERE: u8 = 2;
+const TAB_GFX: u8 = 3;
 
 const CHIPS: [u32; 6] = [1, 10, 50, 100, 500, 1000];
 
@@ -124,6 +135,8 @@ struct App {
     settings: settings::Settings,
     indicator: indicator::Indicator,
     zoom: zoom::Zoom,
+    game: game::Running,
+    rbx_status: String,
     ticks: u32,
     hand: HCURSOR,
     arrow: HCURSOR,
@@ -208,7 +221,7 @@ impl App {
 
     // ---------- раскладка ----------
     fn tab_rect(&self, i: usize) -> RECT {
-        let w = (W - 2 * M - 8) / 3;
+        let w = (W - 2 * M - 12) / 4;
         self.r(M + i as i32 * (w + 4), TAB_Y, w, TAB_H)
     }
     // вкладка «Кликер»
@@ -229,6 +242,29 @@ impl App {
     }
     fn act_rect(&self, i: usize) -> RECT {
         self.cols(2, i, 466, 34)
+    }
+    fn gameclk_rect(&self) -> RECT {
+        self.r(M, 510, W - 2 * M, 24)
+    }
+    // вкладка «Графика»
+    fn gcol_rect(&self, i: usize) -> RECT {
+        self.cols(4, i % 4, if i < 4 { 218 } else { 252 }, 28)
+    }
+    fn rrow_rect(&self, row: i32, i: usize) -> RECT {
+        let x0 = M + 72;
+        let w = (W - M - x0 - 18) / 4;
+        self.r(x0 + i as i32 * (w + 6), 330 + row * 32, w, 26)
+    }
+    fn rchk_rect(&self, i: usize) -> RECT {
+        let half = (W - 2 * M) / 2;
+        match i {
+            0 => self.r(M, 428, half, 22),
+            1 => self.r(M + half + 6, 428, half - 6, 22),
+            _ => self.r(M, 456, W - 2 * M - 100, 22),
+        }
+    }
+    fn rreset_rect(&self) -> RECT {
+        self.r(W - M - 92, 454, 92, 26)
     }
     // вкладка «Зум»
     fn zon_rect(&self) -> RECT {
@@ -264,12 +300,12 @@ impl App {
     }
     // общее
     fn start_rect(&self) -> RECT {
-        self.r(M, 516, W - 2 * M, 58)
+        self.r(M, 548, W - 2 * M, 58)
     }
 
     fn items(&self) -> Vec<(u32, RECT)> {
         let mut v = Vec::with_capacity(24);
-        for i in 0..3 {
+        for i in 0..4 {
             v.push((TAB0 + i as u32, self.tab_rect(i)));
         }
         match self.tab {
@@ -289,6 +325,21 @@ impl App {
                         v.push((ACT0 + i as u32, self.act_rect(i)));
                     }
                 }
+                v.push((GAMECLK, self.gameclk_rect()));
+            }
+            TAB_GFX => {
+                for i in 0..game::COLOR_NAMES.len() {
+                    v.push((GCOL0 + i as u32, self.gcol_rect(i)));
+                }
+                for i in 0..4 {
+                    v.push((RQ0 + i as u32, self.rrow_rect(0, i)));
+                    v.push((RT0 + i as u32, self.rrow_rect(1, i)));
+                    v.push((RM0 + i as u32, self.rrow_rect(2, i)));
+                }
+                v.push((RGRASS, self.rchk_rect(0)));
+                v.push((RSKY, self.rchk_rect(1)));
+                v.push((RLOD, self.rchk_rect(2)));
+                v.push((RRESET, self.rreset_rect()));
             }
             TAB_ZOOM => {
                 v.push((ZON, self.zon_rect()));
@@ -399,7 +450,7 @@ impl App {
     // ---------- действия ----------
     unsafe fn on_click(&mut self, id: u32) {
         match id {
-            TAB0..=3 => {
+            TAB0..=4 => {
                 self.tab = (id - TAB0) as u8;
                 if self.capturing {
                     self.stop_capture();
@@ -439,6 +490,20 @@ impl App {
                 self.invalidate();
                 return;
             }
+            GAMECLK => {
+                SHARED.game_clicks.fetch_xor(true, Relaxed);
+            }
+            GCOL0..=157 => {
+                self.settings.color = (id - GCOL0) as u8;
+                self.apply_color();
+            }
+            RQ0..=163 => self.set_rbx(|r| r.quality = (id - RQ0) as u8),
+            RT0..=173 => self.set_rbx(|r| r.textures = (id - RT0) as u8),
+            RM0..=183 => self.set_rbx(|r| r.msaa = (id - RM0) as u8),
+            RGRASS => self.set_rbx(|r| r.no_grass = !r.no_grass),
+            RSKY => self.set_rbx(|r| r.gray_sky = !r.gray_sky),
+            RLOD => self.set_rbx(|r| r.low_detail = !r.low_detail),
+            RRESET => self.set_rbx(|r| *r = game::Rbx::default()),
             HIDCUR => {
                 let v = !filter::HIDDEN_CURSOR_ONLY.load(Relaxed);
                 filter::HIDDEN_CURSOR_ONLY.store(v, Relaxed);
@@ -451,6 +516,57 @@ impl App {
         self.save();
         self.apply_zoom(true);
         self.invalidate();
+    }
+
+    // ---------- графика ----------
+    /// Цветовой фильтр: включён, если выбран и сейчас активна «своя» программа
+    /// (или окно автокликера — чтобы сразу видеть результат).
+    unsafe fn apply_color(&mut self) {
+        let m = match filter::check() {
+            filter::Why::Other(_) => None,
+            _ => game::color_matrix(self.settings.color),
+        };
+        self.zoom.set_color(m);
+    }
+
+    unsafe fn set_rbx(&mut self, f: impl FnOnce(&mut game::Rbx)) {
+        f(&mut self.settings.rbx);
+        self.write_rbx(true);
+    }
+
+    /// Записать флаги Roblox. `user` — пользователь только что что-то поменял (показать результат).
+    unsafe fn write_rbx(&mut self, user: bool) {
+        let exe = self.game.roblox_exe.clone();
+        if !game::roblox_installed(exe.as_deref()) {
+            self.rbx_status = "Roblox не найден на этом ПК — настройки применятся, когда он появится.".into();
+            return;
+        }
+        let (ok, err) = game::apply(&self.settings.rbx, exe.as_deref());
+        if err > 0 {
+            self.rbx_status = format!("Не удалось записать {err} файл(а) — запусти автокликер от администратора.");
+        } else if user {
+            let def = self.settings.rbx == game::Rbx::default();
+            self.rbx_status = if def {
+                format!("Всё как в самом Roblox ({ok} папк.). Перезапусти Roblox.")
+            } else if self.game.is_roblox() {
+                "Сохранено. Перезапусти Roblox, чтобы применилось.".into()
+            } else {
+                "Сохранено — применится при следующем запуске Roblox.".into()
+            };
+        }
+    }
+
+    unsafe fn detect_game(&mut self) {
+        let fg = filter::foreground_ident();
+        let g = game::detect(&fg);
+        if g != self.game {
+            let became_roblox = g.is_roblox() && !self.game.is_roblox();
+            self.game = g;
+            if became_roblox && self.settings.rbx != game::Rbx::default() {
+                self.write_rbx(false);
+            }
+            self.invalidate();
+        }
     }
 
     unsafe fn on_picked(&mut self) {
@@ -575,7 +691,7 @@ impl App {
 
     unsafe fn draw_tabs(&self, hdc: HDC) {
         let f = &self.fonts;
-        let names = ["Кликер", "Зум (ПКМ)", "Где работает"];
+        let names = ["Кликер", "Зум", "Где", "Графика"];
         let base = self.s(TAB_Y + TAB_H);
         // линия под вкладками
         fill(hdc, &rect(self.s(M) - self.s(6), base - 1, self.s(W - M) + self.s(6), base), INK3);
@@ -665,6 +781,13 @@ impl App {
             self.option(hdc, ACT0, &self.act_rect(0), "Кликать", a == 0, f.body);
             self.option(hdc, ACT0 + 1, &self.act_rect(1), "Зажать и держать", a == 1, f.body);
         }
+        self.checkbox(
+            hdc,
+            GAMECLK,
+            &self.gameclk_rect(),
+            "Игровые клики — чтобы засчитывали Roblox и др.",
+            SHARED.game_clicks.load(Relaxed),
+        );
     }
 
     unsafe fn draw_zoom(&self, hdc: HDC) {
@@ -777,6 +900,63 @@ impl App {
         );
     }
 
+    unsafe fn draw_gfx(&self, hdc: HDC) {
+        let f = &self.fonts;
+        self.label(hdc, "ИГРА", 132);
+        let gr = self.r(M, 150, W - 2 * M, 38);
+        card(hdc, &gr, CARD, INK, self.s(2));
+        let found = !self.game.name.is_empty();
+        let cy = (gr.top + gr.bottom) / 2;
+        disc(hdc, gr.left + self.s(16), cy, self.s(6), if found { GREEN } else { LINE }, if found { rgb(25, 80, 40) } else { INK3 });
+        let tr = rect(gr.left + self.s(30), gr.top, gr.right - self.s(10), gr.bottom);
+        let (t, col) = if found {
+            (format!("Запущена: {}", self.game.name), INK)
+        } else {
+            ("Игра не запущена".to_string(), INK2)
+        };
+        text(hdc, &t, &tr, f.body_b, col, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        self.label(hdc, "ЦВЕТА ЭКРАНА · ЛЮБАЯ ИГРА", 200);
+        for (i, n) in game::COLOR_NAMES.iter().enumerate() {
+            self.option(hdc, GCOL0 + i as u32, &self.gcol_rect(i), n, self.settings.color as usize == i, f.small);
+        }
+        let note = if self.zoom.color_failed {
+            "Windows не дала включить фильтр на этом ПК."
+        } else {
+            "Фильтр Windows поверх картинки — игру не трогает."
+        };
+        text(hdc, note, &self.r(M, 284, W - 2 * M, 18), f.small, if self.zoom.color_failed { RED } else { INK2 }, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+        self.label(hdc, "ROBLOX · БЕЗ БАНА", 310);
+        let r = &self.settings.rbx;
+        let rows: [(&str, u32, u8, [&str; 4]); 3] = [
+            ("Графика", RQ0, r.quality, ["Авто", "Мин", "Сред", "Макс"]),
+            ("Текстуры", RT0, r.textures, ["Авто", "Низк", "Сред", "Выс"]),
+            ("Сглаж.", RM0, r.msaa, ["Авто", "Выкл", "2×", "4×"]),
+        ];
+        for (row, (name, id0, cur, opts)) in rows.iter().enumerate() {
+            let c0 = self.rrow_rect(row as i32, 0);
+            let lr = rect(self.s(M), c0.top, c0.left - self.s(4), c0.bottom);
+            text(hdc, name, &lr, f.body, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            for (i, o) in opts.iter().enumerate() {
+                self.option(hdc, id0 + i as u32, &self.rrow_rect(row as i32, i), o, *cur as usize == i, f.small);
+            }
+        }
+        self.checkbox(hdc, RGRASS, &self.rchk_rect(0), "Без травы", r.no_grass);
+        self.checkbox(hdc, RSKY, &self.rchk_rect(1), "Серое небо", r.gray_sky);
+        self.checkbox(hdc, RLOD, &self.rchk_rect(2), "Простые модели (FPS)", r.low_detail);
+        let rr = self.rreset_rect();
+        self.option(hdc, RRESET, &rr, "Сбросить", false, f.small);
+        let st = if self.rbx_status.is_empty() {
+            "Только настройки из официального списка Roblox (allowlist) — их разрешено менять. Применяются после перезапуска Roblox."
+                .to_string()
+        } else {
+            self.rbx_status.clone()
+        };
+        let sr = self.r(M, 486, W - 2 * M, 56);
+        text(hdc, &st, &sr, f.small, INK2, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+
     unsafe fn draw(&self, hdc: HDC, cw: i32) {
         let f = &self.fonts;
         let on = running();
@@ -786,14 +966,27 @@ impl App {
 
         // ----- шапка (картон) -----
         text(hdc, "Автокликер", &self.r(M, 12, 240, 36), f.title, KRAFT_INK, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        text(
-            hdc,
-            "кликает за тебя · бумажная версия",
-            &self.r(M + 1, 45, 260, 18),
-            f.sub,
-            rgb(96, 70, 38),
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
+        if self.game.name.is_empty() {
+            text(
+                hdc,
+                "кликает за тебя · бумажная версия",
+                &self.r(M + 1, 45, 260, 18),
+                f.sub,
+                rgb(96, 70, 38),
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+            );
+        } else {
+            // индикатор запущенной игры
+            disc(hdc, self.s(M + 6), self.s(54), self.s(5), GREEN, rgb(25, 80, 40));
+            text(
+                hdc,
+                &format!("запущена игра: {}", self.game.name),
+                &self.r(M + 16, 45, 250, 18),
+                f.sub,
+                KRAFT_INK,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+        }
         let st = self.r(W - M - 78, 20, 78, 30);
         let sc = if on { RED } else { GREEN };
         frame(hdc, &st, sc, self.s(2).max(2));
@@ -805,6 +998,7 @@ impl App {
         match self.tab {
             TAB_CLICKER => self.draw_clicker(hdc, &hk),
             TAB_ZOOM => self.draw_zoom(hdc),
+            TAB_GFX => self.draw_gfx(hdc),
             _ => self.draw_where(hdc),
         }
 
@@ -839,12 +1033,12 @@ impl App {
         } else {
             format!("или {hk} — в любой программе, даже свёрнутой")
         };
-        text(hdc, &hint2, &self.r(M, 580, W - 2 * M, 18), f.small, INK2, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(hdc, &hint2, &self.r(M, 612, W - 2 * M, 18), f.small, INK2, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // ----- подвал -----
-        let ly = self.s(606);
+        let ly = self.s(638);
         hline_dotted(hdc, self.s(M), cw - self.s(M), ly, INK3, self.s(4).max(3));
-        let fy = self.s(612);
+        let fy = self.s(644);
         let fh = self.s(24);
         disc(hdc, self.s(M) + self.s(6), fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2);
         let only = filter::ONLY_TARGET.load(Relaxed) && !filter::target().is_empty();
@@ -996,6 +1190,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if running() || a.ticks % 10 == 0 {
                         a.refresh_indicator();
                     }
+                    a.apply_color();
+                    if a.ticks % 20 == 1 {
+                        a.detect_game();
+                    }
+                    // Roblox при обновлении ставится в новую папку — дописываем флаги и туда
+                    if a.ticks % 100 == 50 && a.settings.rbx != game::Rbx::default() {
+                        a.write_rbx(false);
+                    }
                 }
                 _ => {}
             }
@@ -1033,6 +1235,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             a.zoom.hide();
+            a.zoom.set_color(None);
             SHARED.running.store(false, Relaxed);
             SHARED.quit.store(true, Relaxed);
             PostQuitMessage(0);
@@ -1175,6 +1378,8 @@ fn main() {
             settings,
             indicator: indicator::Indicator::new(hinst),
             zoom: zoom::Zoom::new(hinst),
+            game: game::Running::default(),
+            rbx_status: String::new(),
             ticks: 0,
             hand,
             arrow,

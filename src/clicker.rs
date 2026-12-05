@@ -24,6 +24,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
+/// Пауза «кнопка отпущена» в игровом режиме: от 1 кадра (60 FPS = 16,7 мс) с запасом.
+const GAME_GAP_MIN_MS: u64 = 20;
+const GAME_GAP_MAX_MS: u64 = 40;
+
 /// Метка наших собственных кликов (dwExtraInfo). Окно и хук игнорируют такие события.
 pub const MAGIC: usize = 0x4143_4C4B; // "ACLK"
 
@@ -63,6 +67,8 @@ pub struct Shared {
     pub hook_ok: AtomicBool,
     /// Настоящая (физическая) ПКМ зажата.
     pub phys_rmb: AtomicBool,
+    /// «Игровые клики»: кнопка отпущена/нажата хотя бы ~1 кадр, чтобы игра (Roblox и др.) заметила клик.
+    pub game_clicks: AtomicBool,
     /// Ждём клик по окну игры (вкладка «Где работает»).
     pub picking: AtomicBool,
     pub pick_x: AtomicI32,
@@ -86,6 +92,7 @@ pub static SHARED: Shared = Shared {
     lmb_presses: AtomicU64::new(0),
     hook_ok: AtomicBool::new(false),
     phys_rmb: AtomicBool::new(false),
+    game_clicks: AtomicBool::new(true),
     picking: AtomicBool::new(false),
     pick_x: AtomicI32::new(0),
     pick_y: AtomicI32::new(0),
@@ -342,16 +349,40 @@ fn worker() {
         if clicking && !want_hold {
             let now = Instant::now();
             if now >= next {
-                if trigger == TRIGGER_LMB && button == 0 {
-                    reclick(0);
+                let interval_ms = SHARED.interval_ms.load(Relaxed).max(1) as u64;
+                // Игры (Roblox, Unity, Unreal…) смотрят на кнопку раз в кадр (~16 мс при 60 FPS).
+                // Если «отпустить» и «нажать» прилетают в один момент, игра клика не видит —
+                // поэтому в игровом режиме между ними пауза минимум в кадр с запасом.
+                let gap = if SHARED.game_clicks.load(Relaxed) {
+                    Duration::from_millis((interval_ms / 2).clamp(GAME_GAP_MIN_MS, GAME_GAP_MAX_MS))
                 } else {
-                    click(button);
+                    Duration::ZERO
+                };
+                let lmb_mode = trigger == TRIGGER_LMB && button == 0;
+                if gap.is_zero() {
+                    if lmb_mode {
+                        reclick(0);
+                    } else {
+                        click(button);
+                    }
+                } else if lmb_mode {
+                    press(0, false); // отпустить (пользователь держит ЛКМ сам)
+                    std::thread::sleep(gap);
+                    // если пользователь за это время отпустил ЛКМ — обратно не зажимаем
+                    if lmb_physically_down() && SHARED.running.load(Relaxed) {
+                        press(0, true);
+                    }
+                } else {
+                    press(button, true);
+                    std::thread::sleep(gap);
+                    press(button, false);
                 }
                 SHARED.clicks.fetch_add(1, Relaxed);
-                let interval = Duration::from_millis(SHARED.interval_ms.load(Relaxed).max(1) as u64);
-                next += interval;
-                if next < now {
-                    next = now; // отстали — долг не копим
+                let after = Instant::now();
+                next += Duration::from_millis(interval_ms);
+                // кнопка должна побыть и в другом состоянии не меньше паузы; долг не копим
+                if next < after + gap {
+                    next = after + gap;
                 }
             }
             // ждём следующий клик: спим кусками (проверяя клавишу/кнопку), последние мс — крутимся

@@ -83,6 +83,13 @@ jobs:
             [W]::keybd_event($vk, 0, 2, [UIntPtr]::Zero)
           }
 
+          # «Roblox» для теста: папка версии с RobloxPlayerBeta.exe и чужим флагом в ClientAppSettings.json
+          $rbv = Join-Path $env:LOCALAPPDATA 'Roblox\Versions\version-ci-test'
+          New-Item -ItemType Directory -Force (Join-Path $rbv 'ClientSettings') | Out-Null
+          Copy-Item C:\Windows\System32\PING.EXE (Join-Path $rbv 'RobloxPlayerBeta.exe')
+          $rbjson = Join-Path $rbv 'ClientSettings\ClientAppSettings.json'
+          [IO.File]::WriteAllText($rbjson, '{ "FFlagUserOwnFlag": "True" }')
+
           $p = Start-Process target\release\AutoClicker.exe -PassThru
           Start-Sleep -Seconds 4
           $p.Refresh()
@@ -116,7 +123,7 @@ jobs:
             $pt = AppPt $lx $ly
             ClickAt $pt.X $pt.Y
           }
-          function Tab($i) { ClickApp (22 + 54 + $i * 113) 101 }
+          function Tab($i) { ClickApp (22 + 40 + $i * 85) 101 }
           function AppShot($file) { Shot $r.L $r.T $ww $wh $file }
 
           try {
@@ -131,7 +138,8 @@ jobs:
             $game = Start-Process pwsh -ArgumentList '-NoProfile', '-File', '.github\ci\game.ps1', $gx, 20, $gw, $gh, $cnt -PassThru
             Start-Sleep -Seconds 4
             $gcx = [int]($sw / 2); $gcy = [int]($sh / 2)   # центр экрана — там же и круг зума
-            function GameClicks { [int](Get-Content $cnt -Raw) }
+            function GameClicks { [int]((Get-Content $cnt -Raw).Split(';')[0]) }
+            function GamePolled { [int]((Get-Content $cnt -Raw).Split(';')[1]) }
 
             [W]::SetForegroundWindow($h) | Out-Null
             Start-Sleep -Milliseconds 400
@@ -146,19 +154,20 @@ jobs:
 
             # ---- 1. держу ЛКМ в игре -> клики доходят до игры ----
             [W]::SetCursorPos($gcx, $gcy) | Out-Null; Start-Sleep -Milliseconds 150
-            $c0 = GameClicks
+            $c0 = GameClicks; $q0 = GamePolled
             [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
             Start-Sleep -Milliseconds 1500
             AppShot "docs/screenshot-on.png"
             [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)   # отпустил
             Start-Sleep -Milliseconds 700
             AppShot "docs/screenshot-released.png"
-            $c1 = GameClicks
+            $c1 = GameClicks; $q1 = GamePolled
             if (([W]::GetAsyncKeyState(1) -band 0x8000) -ne 0) {
               Write-Host "::error::После отпускания ЛКМ кнопка осталась зажатой"; exit 1
             }
             if (($c1 - $c0) -lt 10) { Write-Host "::error::До игры дошло мало кликов: $($c1 - $c0)"; exit 1 }
-            Write-Host "::notice::Держу ЛКМ: до игры дошло $($c1 - $c0) кликов за 1,5 с, кнопка не залипла"
+            if (($q1 - $q0) -lt 8) { Write-Host "::error::Опрос раз в кадр (как в Roblox) заметил мало кликов: $($q1 - $q0) (сообщений: $($c1 - $c0))"; exit 1 }
+            Write-Host "::notice::Держу ЛКМ: за 1,5 с сообщений $($c1 - $c0), а опрос раз в кадр (как в Roblox) заметил $($q1 - $q0) кликов; кнопка не залипла"
 
             # ---- 2. ПКМ (круг-зум) + ЛКМ -> клики проходят СКВОЗЬ круг ----
             [W]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)   # ПКМ вниз
@@ -172,11 +181,12 @@ jobs:
             Start-Sleep -Milliseconds 300
             [W]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)   # ПКМ вверх
             Start-Sleep -Milliseconds 500
-            $c2 = GameClicks
+            $c2 = GameClicks; $q2 = GamePolled
             $hid = -not [W]::IsWindowVisible($lens)
             if (-not ($vis -and $hid)) { Write-Host "::error::Зум-круг: виден на ПКМ=$vis, скрыт после=$hid"; exit 1 }
             if (($c2 - $c1) -lt 10) { Write-Host "::error::Во время зума до игры дошло мало кликов: $($c2 - $c1)"; exit 1 }
-            Write-Host "::notice::Зум-круг: появился и исчез; во время зума до игры дошло $($c2 - $c1) кликов"
+            if (($q2 - $q1) -lt 8) { Write-Host "::error::Во время зума опрос раз в кадр заметил мало кликов: $($q2 - $q1)"; exit 1 }
+            Write-Host "::notice::Зум-круг: появился и исчез; во время зума сообщений $($c2 - $c1), опрос раз в кадр $($q2 - $q1)"
 
             Press 0x75   # F6 — выключить
             Start-Sleep -Milliseconds 500
@@ -259,6 +269,32 @@ jobs:
             Tab 0
             Start-Sleep -Milliseconds 300
             Stop-Process -Id $game.Id -Force -ErrorAction SilentlyContinue
+
+            # ---- 6. вкладка «Графика»: индикатор игры, цвета, флаги Roblox ----
+            $rbp = Start-Process (Join-Path $rbv 'RobloxPlayerBeta.exe') -ArgumentList '-n', '120', '127.0.0.1' -WindowStyle Hidden -PassThru
+            Start-Sleep -Seconds 3                         # автокликер ищет игру раз в 2 с
+            Tab 3
+            ClickApp 146 232                               # цвета «Сочные»
+            ClickApp 191 343                               # Графика: «Мин»
+            ClickApp 40 439                                # «Без травы»
+            Start-Sleep -Milliseconds 400
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Start-Sleep -Milliseconds 200
+            AppShot "docs/screenshot-graphics.png"
+            $j = Get-Content $rbjson -Raw
+            Write-Host "::notice::ClientAppSettings.json: $($j -replace '\s+', ' ')"
+            if ($j -notmatch '"DFIntDebugFRMQualityLevelOverride":\s*"1"' -or $j -notmatch 'FIntFRMMaxGrassDistance' -or $j -notmatch 'FFlagUserOwnFlag') {
+              Write-Host "::error::Флаги Roblox записаны неправильно"; exit 1
+            }
+            ClickApp 312 467                               # «Сбросить»
+            Start-Sleep -Milliseconds 400
+            $j = Get-Content $rbjson -Raw
+            if ($j -match 'DFIntDebugFRMQualityLevelOverride' -or $j -notmatch 'FFlagUserOwnFlag') {
+              Write-Host "::error::«Сбросить» не убрал наши флаги или удалил чужой"; exit 1
+            }
+            Write-Host "::notice::Roblox: флаги из allowlist записываются и сбрасываются, чужие флаги не трогаются"
+            ClickApp 61 232                                # цвета «Обычные»
+            Stop-Process -Id $rbp.Id -Force -ErrorAction SilentlyContinue
             "ok=1" >> $env:GITHUB_OUTPUT
           } catch {
             Write-Host "::warning::Скриншоты не получились: $($_.Exception.Message)"

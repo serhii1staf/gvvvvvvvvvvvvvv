@@ -13,6 +13,9 @@ pub struct Settings {
     pub zoom_level: usize,
     pub zoom_size: usize,
     pub crosshair: bool,
+    /// цветовой фильтр (индекс game::COLOR_NAMES, 0 — выкл)
+    pub color: u8,
+    pub rbx: crate::game::Rbx,
 }
 
 fn path() -> Option<PathBuf> {
@@ -21,7 +24,7 @@ fn path() -> Option<PathBuf> {
 }
 
 pub fn load() -> Settings {
-    let mut s = Settings { indicator: true, zoom_on: true, zoom_mode: 0, zoom_level: 1, zoom_size: 1, crosshair: true };
+    let mut s = Settings { indicator: true, zoom_on: true, zoom_mode: 0, zoom_level: 1, zoom_size: 1, crosshair: true, color: 0, rbx: Default::default() };
     let Some(p) = path() else { return s };
     let Ok(text) = std::fs::read_to_string(p) else { return s };
     for line in text.lines() {
@@ -49,6 +52,14 @@ pub fn load() -> Settings {
             ("zoom_level", Some(n)) if (n as usize) < crate::zoom::LEVELS.len() => s.zoom_level = n as usize,
             ("zoom_size", Some(n)) if (n as usize) < crate::zoom::SIZES.len() => s.zoom_size = n as usize,
             ("crosshair", Some(n)) => s.crosshair = n != 0,
+            ("game_clicks", Some(n)) => SHARED.game_clicks.store(n != 0, Relaxed),
+            ("color", Some(n)) if (n as usize) < crate::game::COLOR_NAMES.len() => s.color = n as u8,
+            ("rb_quality", Some(n)) if n <= 3 => s.rbx.quality = n as u8,
+            ("rb_textures", Some(n)) if n <= 3 => s.rbx.textures = n as u8,
+            ("rb_msaa", Some(n)) if n <= 3 => s.rbx.msaa = n as u8,
+            ("rb_grass", Some(n)) => s.rbx.no_grass = n != 0,
+            ("rb_sky", Some(n)) => s.rbx.gray_sky = n != 0,
+            ("rb_detail", Some(n)) => s.rbx.low_detail = n != 0,
             ("only_target", Some(n)) => filter::ONLY_TARGET.store(n != 0, Relaxed),
             ("hidden_cursor", Some(n)) => filter::HIDDEN_CURSOR_ONLY.store(n != 0, Relaxed),
             _ => {}
@@ -65,7 +76,9 @@ pub fn save(s: &Settings) {
     let text = format!(
         "interval={}\r\nhotkey={}\r\nmode={}\r\nbutton={}\r\naction={}\r\nindicator={}\r\n\
          zoom={}\r\nzoom_mode={}\r\nzoom_level={}\r\nzoom_size={}\r\ncrosshair={}\r\n\
-         only_target={}\r\nhidden_cursor={}\r\ntarget={}\r\n",
+         only_target={}\r\nhidden_cursor={}\r\ngame_clicks={}\r\ncolor={}\r\n\
+         rb_quality={}\r\nrb_textures={}\r\nrb_msaa={}\r\nrb_grass={}\r\nrb_sky={}\r\nrb_detail={}\r\n\
+         target={}\r\n",
         SHARED.interval_ms.load(Relaxed),
         SHARED.hotkey.load(Relaxed),
         SHARED.trigger.load(Relaxed),
@@ -79,6 +92,14 @@ pub fn save(s: &Settings) {
         s.crosshair as u8,
         filter::ONLY_TARGET.load(Relaxed) as u8,
         filter::HIDDEN_CURSOR_ONLY.load(Relaxed) as u8,
+        SHARED.game_clicks.load(Relaxed) as u8,
+        s.color,
+        s.rbx.quality,
+        s.rbx.textures,
+        s.rbx.msaa,
+        s.rbx.no_grass as u8,
+        s.rbx.gray_sky as u8,
+        s.rbx.low_detail as u8,
         filter::target(),
     );
     let _ = std::fs::write(p, text);

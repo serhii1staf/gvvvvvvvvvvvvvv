@@ -83,6 +83,17 @@ fn ident(hwnd: HWND) -> (u32, String) {
     }
 }
 
+/// exe активного окна (для поиска запущенной игры).
+pub fn foreground_ident() -> String {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return String::new();
+        }
+        ident(fg).1
+    }
+}
+
 /// Программа под точкой экрана (для «кликни по окну игры»). None — если это наше окно.
 pub fn ident_at(x: i32, y: i32) -> Option<String> {
     unsafe {
