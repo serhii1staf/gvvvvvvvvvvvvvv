@@ -95,10 +95,36 @@ jobs:
           # лог Roblox (как его пишет сам Roblox): официальный аккаунт Roblox (id 1) зашёл в Crossroads (place 1818)
           $rblogs = Join-Path $env:LOCALAPPDATA 'Roblox\logs'
           New-Item -ItemType Directory -Force $rblogs | Out-Null
-          [IO.File]::WriteAllLines((Join-Path $rblogs '0.650.0.6500000_20261205T100000Z_Player_CI000_last.log'), [string[]]@(
-            "2026-12-05T10:00:00.000Z,0.000000,1a2b,6 [FLog::Output] ! Joining game '11111111-2222-3333-4444-555555555555' place 1818 at 10.0.0.1",
-            "2026-12-05T10:00:05.000Z,0.000000,1a2b,6 [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:1818, universeid:0, userid:1"
+          # настоящий сервер Crossroads (если есть) — чтобы проверить поиск своего сервера, пинг и аватарки
+          $job = '11111111-2222-3333-4444-555555555555'
+          try {
+            $sv = Invoke-RestMethod 'https://games.roblox.com/v1/games/1818/servers/Public?limit=25' -TimeoutSec 15
+            if ($sv.data.Count -gt 0) {
+              $top = ($sv.data | Sort-Object playing -Descending)[0]
+              $job = $top.id
+            }
+          } catch {}
+          Write-Host "::notice::Сервер для теста: $job"
+          $t0 = [DateTime]::UtcNow.AddMinutes(-7)
+          function Ts($s) { $t0.AddSeconds($s).ToString("yyyy-MM-ddTHH:mm:ss.fffZ") }
+          # старый лог (прошлый запуск) — его программа должна пропустить
+          [IO.File]::WriteAllLines((Join-Path $rblogs '0.650.0.6500000_20200101T000000Z_Player_OLD00_last.log'), [string[]]@(
+            "2020-01-01T00:00:00.000Z,0.000000,1a2b,6 [FLog::Output] ! Joining game 'old' place 606849621 at 10.0.0.1",
+            "2020-01-01T00:10:00.000Z,0.000000,1a2b,6 [FLog::Network] Time to disconnect replication data: 1"
           ))
+          (Get-Item (Join-Path $rblogs '0.650.0.6500000_20200101T000000Z_Player_OLD00_last.log')).LastWriteTime = (Get-Date).AddDays(-3)
+          [IO.File]::WriteAllLines((Join-Path $rblogs '0.650.0.6500000_20261205T100000Z_Player_CI000_last.log'), [string[]]@(
+            "$(Ts 0),0.000000,1a2b,6 [FLog::Output] ! Joining game '$job' place 1818 at 10.0.0.1",
+            "$(Ts 1),0.000000,1a2b,6 [FLog::Network] UDMUX Address = 128.116.44.100, Port = 55001 | RCC Server Address = 10.1.1.1, Port = 1234",
+            "$(Ts 5),0.000000,1a2b,6 [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:1818, universeid:0, userid:1"
+          ))
+          # настройки самого Roblox (Esc → Настройки) — для проверки «Снять лимит FPS»
+          $gbs = Join-Path $env:LOCALAPPDATA 'Roblox\GlobalBasicSettings_13.xml'
+          [IO.File]::WriteAllText($gbs, '<roblox version="4"><Item class="UserGameSettings" referent="RBX0"><Properties><int name="FramerateCap">-1</int><token name="SavedQualityLevel">0</token></Properties></Item></roblox>')
+
+          # ИИ-помощник: настоящий запрос к бесплатному серверу без ключа
+          Start-Process target\release\AutoClicker.exe -ArgumentList '--ai-test', 'ai-test.txt' -Wait
+          if (Test-Path ai-test.txt) { Write-Host "::notice::ИИ без ключа: $(Get-Content ai-test.txt -Raw)" } else { Write-Host "::warning::ИИ-тест ничего не записал" }
 
           $p = Start-Process target\release\AutoClicker.exe -PassThru
           Start-Sleep -Seconds 4
@@ -149,7 +175,7 @@ jobs:
             ClickAt $pt.X $pt.Y
           }
           # вкладки — карточки в левой колонке (как tab_rect в main.rs)
-          function Tab($i) { ClickApp 122 (119 + $i * 47) }
+          function Tab($i) { ClickApp 122 (117 + $i * 41) }
           # снимок окна через DWM — даже если его частично закрывает «игра»
           function AppShot($file) {
             $bmp = New-Object System.Drawing.Bitmap $ww, $wh
@@ -396,6 +422,11 @@ jobs:
             $j = Get-Content $rbjson -Raw
             Write-Host "::notice::Умный подбор: $($j -replace '\s+', ' ')"
             if ($j -notmatch 'FFlagUserOwnFlag') { Write-Host "::error::Умный подбор удалил чужой флаг"; exit 1 }
+            Tab 7                                          # «ИИ-помощник»
+            ClickApp 346 497                               # «Проанализируй мой ПК»
+            for ($k = 0; $k -lt 30; $k++) { Start-Sleep -Seconds 1 }
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-ai.png"
             Tab 5
             ClickApp 329 135                               # прицел «Выкл»
             Start-Sleep -Milliseconds 300
@@ -414,6 +445,19 @@ jobs:
             AppShot "docs/screenshot-restart.png"
             Write-Host "::notice::«Перезапустить Roblox»: старый процесс закрыт, запуск снова выполнен"
             Get-Process -Name RobloxPlayerBeta -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 3
+            $x = Get-Content $gbs -Raw
+            Write-Host "::notice::Лимит FPS после перезапуска: $([regex]::Match($x, 'FramerateCap\">[^<]*').Value)"
+            if ($x -notmatch 'FramerateCap">(1[4-9][0-9]|[2-3][0-9][0-9])<') { Write-Host "::error::Лимит FPS в настройках Roblox не снят"; exit 1 }
+            ClickApp 848 139                               # «Вернуть всё как было»
+            Start-Sleep -Seconds 1
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-undo.png"
+            $x = Get-Content $gbs -Raw
+            if ($x -notmatch 'FramerateCap">-1<') { Write-Host "::error::«Вернуть всё» не вернул лимит FPS: $x"; exit 1 }
+            $j = Get-Content $rbjson -Raw
+            if ($j -match 'DFIntDebugFRMQualityLevelOverride' -or $j -notmatch 'FFlagUserOwnFlag') { Write-Host "::error::«Вернуть всё» не убрал флаги"; exit 1 }
+            Write-Host "::notice::«Вернуть всё как было»: лимит FPS и флаги Roblox возвращены, чужой флаг цел"
             Tab 3
             ClickApp 535 426                               # «Сбросить»
             Tab 0

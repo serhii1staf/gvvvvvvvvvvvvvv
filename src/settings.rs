@@ -39,6 +39,17 @@ pub struct Settings {
     pub xh_img: String,
     /// умный подбор: следить за нагрузкой в реальном времени
     pub smart_live: bool,
+    /// снять лимит 60 FPS в настройках самого Roblox
+    pub fps_cap: bool,
+    /// игровой режим Windows и как было до нас ("-" — не задано)
+    pub game_mode: bool,
+    pub gm_prev: String,
+    /// ключ ИИ (Groq / Gemini / OpenRouter / Cerebras) — хранится только у тебя на ПК
+    pub ai_key: String,
+    /// ИИ сам включает безопасные функции программы
+    pub ai_auto: bool,
+    /// своя картинка прицела — курсором в Roblox
+    pub rbx_cursor: bool,
 }
 
 fn path() -> Option<PathBuf> {
@@ -61,6 +72,12 @@ pub fn load() -> Settings {
         xh: crate::xhair::Look { style: 0, color: 0, size: 1, img_ver: 0 },
         xh_img: String::new(),
         smart_live: true,
+        fps_cap: false,
+        game_mode: false,
+        gm_prev: String::new(),
+        ai_key: String::new(),
+        ai_auto: true,
+        rbx_cursor: false,
     };
     let Some(p) = path() else { return s };
     let Ok(text) = std::fs::read_to_string(p) else { return s };
@@ -78,6 +95,14 @@ pub fn load() -> Settings {
         }
         if k == "dvr_prev" {
             s.dvr_prev = v.to_string();
+            continue;
+        }
+        if k == "gm_prev" {
+            s.gm_prev = v.to_string();
+            continue;
+        }
+        if k == "ai_key" {
+            s.ai_key = v.to_string();
             continue;
         }
         let n = v.parse::<u32>().ok();
@@ -118,6 +143,10 @@ pub fn load() -> Settings {
             ("fix_white", Some(n)) => s.fix_white = n != 0,
             ("dark", Some(n)) => s.dark = n != 0,
             ("smart_live", Some(n)) => s.smart_live = n != 0,
+            ("fps_cap", Some(n)) => s.fps_cap = n != 0,
+            ("game_mode", Some(n)) => s.game_mode = n != 0,
+            ("ai_auto", Some(n)) => s.ai_auto = n != 0,
+            ("rbx_cursor", Some(n)) => s.rbx_cursor = n != 0,
             ("turbo", Some(n)) => SHARED.turbo.store(n != 0, Relaxed),
             ("xh_style", Some(n)) if n <= 4 => s.xh.style = n as u8,
             ("xh_color", Some(n)) if n <= 5 => s.xh.color = n as u8,
@@ -186,6 +215,15 @@ pub fn save(s: &Settings) {
         s.xh_img,
         s.smart_live as u8,
         filter::target(),
+    );
+    let text = format!(
+        "{text}fps_cap={}\r\ngame_mode={}\r\ngm_prev={}\r\nai_key={}\r\nai_auto={}\r\nrbx_cursor={}\r\n",
+        s.fps_cap as u8,
+        s.game_mode as u8,
+        s.gm_prev,
+        s.ai_key.trim(),
+        s.ai_auto as u8,
+        s.rbx_cursor as u8,
     );
     let _ = std::fs::write(p, text);
 }

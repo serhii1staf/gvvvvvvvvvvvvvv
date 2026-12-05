@@ -66,6 +66,43 @@ const HEAVY: &[&str] = &[
 /// Схема питания «Высокая производительность» (есть во всех Windows).
 const GUID_HIGH_PERF: GUID = GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);
 
+/// Файл-страховка: какая схема питания была до нас. Если программа закроется аварийно
+/// (или выключат свет), при следующем запуске вернём схему по нему.
+fn power_file() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("AutoClicker").join("power_prev.txt"))
+}
+
+fn guid_hex(g: &GUID) -> String {
+    let mut s = format!("{:08x}{:04x}{:04x}", g.data1, g.data2, g.data3);
+    for b in g.data4 {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn guid_parse(s: &str) -> Option<GUID> {
+    u128::from_str_radix(s.trim(), 16).ok().map(GUID::from_u128)
+}
+
+/// При запуске: если в прошлый раз схема питания осталась нашей — вернуть прежнюю.
+pub fn recover_power() {
+    let Some(f) = power_file() else { return };
+    let Ok(t) = std::fs::read_to_string(&f) else { return };
+    if let Some(prev) = guid_parse(&t) {
+        unsafe {
+            let mut cur: *mut GUID = std::ptr::null_mut();
+            if PowerGetActiveScheme(std::ptr::null_mut(), &mut cur) == 0 && !cur.is_null() {
+                let c = *cur;
+                LocalFree(cur as _);
+                if same(&c, &GUID_HIGH_PERF) && !same(&prev, &GUID_HIGH_PERF) {
+                    PowerSetActiveScheme(std::ptr::null_mut(), &prev);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(f);
+}
+
 fn same(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
@@ -193,6 +230,10 @@ impl Boost {
                         self.power_prev = Some(prev);
                     } else if PowerSetActiveScheme(std::ptr::null_mut(), &GUID_HIGH_PERF) == 0 {
                         self.power_prev = Some(prev);
+                        if let Some(f) = power_file() {
+                            let _ = std::fs::create_dir_all(f.parent().unwrap_or(std::path::Path::new(".")));
+                            let _ = std::fs::write(f, guid_hex(&prev));
+                        }
                     } else {
                         self.power_failed = true;
                     }
@@ -228,6 +269,9 @@ impl Boost {
     }
     fn restore_power(&mut self) {
         if let Some(prev) = self.power_prev.take() {
+            if let Some(f) = power_file() {
+                let _ = std::fs::remove_file(f);
+            }
             if !same(&prev, &GUID_HIGH_PERF) {
                 unsafe {
                     PowerSetActiveScheme(std::ptr::null_mut(), &prev);
@@ -468,6 +512,28 @@ const DVR_KEY2: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR";
 
 /// Выключить фоновую запись Xbox Game Bar. Возвращает прежние значения ("a,b", 9 — не было),
 /// чтобы потом вернуть как было.
+const GM_KEY: &str = "Software\\Microsoft\\GameBar";
+
+/// Игровой режим Windows (Параметры → Игры → Игровой режим). Возвращает, как было: "0"/"1"/"-" (не задано).
+pub fn game_mode_on() -> String {
+    let prev = reg_get_dword(GM_KEY, "AutoGameModeEnabled").map_or("-".to_string(), |v| v.to_string());
+    reg_set_dword(GM_KEY, "AutoGameModeEnabled", 1);
+    prev
+}
+
+pub fn game_mode_restore(prev: &str) {
+    match prev {
+        "-" => reg_delete(GM_KEY, "AutoGameModeEnabled"),
+        "0" => {
+            reg_set_dword(GM_KEY, "AutoGameModeEnabled", 0);
+        }
+        "1" => {
+            reg_set_dword(GM_KEY, "AutoGameModeEnabled", 1);
+        }
+        _ => {}
+    }
+}
+
 pub fn dvr_off() -> String {
     let a = reg_get_dword(DVR_KEY1, "GameDVR_Enabled").unwrap_or(9);
     let b = reg_get_dword(DVR_KEY2, "AppCaptureEnabled").unwrap_or(9);
