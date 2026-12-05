@@ -1,4 +1,544 @@
-# ============================================================
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Автокликер на Rust — один .rs-файл, без Electron и браузера</title>
+<meta name="description" content="Макрос для Windows на чистом Rust и Win32: интервал от 1 мс, удержание клавиши, SendInput. Скрипт для PowerShell собирает exe и кладёт ярлык на рабочий стол.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Oswald:wght@300;500;700&family=PT+Mono&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --panel:#17191C; --panel2:#1F2329; --plate:#121417; --screen:#0B0D10;
+  --line:#2E343C; --amber:#FFB000; --amber-d:#8A5E00; --red:#FF4436;
+  --cool:#99A3B2; --cool-d:#5D6674; --white:#E7EAF0;
+  --paper:#F2EDE3; --ink:#161613; --ink2:#6E675B; --pline:#D6CDBD;
+  --oxide:#A8341A; --ochre:#8A7318;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0;background:var(--panel);color:var(--white);
+  font-family:'PT Mono',ui-monospace,monospace;font-size:15px;line-height:1.62;
+  -webkit-font-smoothing:antialiased;overflow-x:hidden;
+}
+h1,h2,h3,.osw{font-family:'Oswald',Impact,sans-serif;font-weight:700;letter-spacing:.01em}
+a{color:inherit}
+.wrap{max-width:1200px;margin:0 auto;padding:0 24px}
+section[id]{scroll-margin-top:66px}
+.mono-label{font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--cool-d)}
+
+/* ---------- header ---------- */
+header{
+  position:sticky;top:0;z-index:50;background:rgba(23,25,28,.94);
+  backdrop-filter:blur(8px);border-bottom:1px solid var(--line);
+}
+.hbar{display:flex;align-items:center;gap:28px;height:54px}
+.brand{display:flex;align-items:center;gap:10px;font-family:'Oswald';font-size:16px;
+  letter-spacing:.16em;text-transform:uppercase;white-space:nowrap}
+.led{width:9px;height:9px;border-radius:50%;background:var(--amber);box-shadow:0 0 10px var(--amber);
+  animation:blink 1.6s steps(1,end) infinite}
+@keyframes blink{0%,60%{opacity:1}61%,100%{opacity:.25}}
+nav{display:flex;gap:22px;margin-left:auto;flex-wrap:wrap}
+nav a{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--cool);
+  text-decoration:none;padding:4px 0;border-bottom:1px solid transparent;transition:.15s}
+nav a:hover{color:var(--amber);border-color:var(--amber)}
+.hmeta{font-size:11px;letter-spacing:.14em;color:var(--cool-d);white-space:nowrap}
+@media(max-width:860px){nav{display:none}.hmeta{display:none}}
+
+/* ---------- hero ---------- */
+.hero{padding:66px 0 46px;border-bottom:1px solid var(--line);
+  background:linear-gradient(180deg,#1A1D21 0%,var(--panel) 70%)}
+.hero-grid{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:52px;align-items:start}
+.eyebrow{font-size:11px;letter-spacing:.2em;color:var(--amber);text-transform:uppercase;margin-bottom:22px;
+  display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.eyebrow i{font-style:normal;color:var(--cool-d)}
+h1{font-size:clamp(2.5rem,6.4vw,5.4rem);line-height:.94;margin:0 0 26px;text-transform:uppercase;
+  font-weight:700;letter-spacing:-.005em}
+h1 em{font-style:normal;color:var(--amber);text-shadow:0 0 34px rgba(255,176,0,.32)}
+.lede{color:#B9C1CD;max-width:56ch;margin:0 0 30px;font-size:15px}
+.cta{display:flex;gap:14px;flex-wrap:wrap}
+.btn{display:inline-flex;align-items:center;gap:10px;font-family:'Oswald';font-size:14px;font-weight:500;
+  letter-spacing:.14em;text-transform:uppercase;padding:14px 24px;border:1px solid var(--amber);
+  background:var(--amber);color:#14161A;cursor:pointer;border-radius:2px;text-decoration:none;
+  transition:background .15s,transform .1s}
+.btn:hover{background:#FFC645}
+.btn:active{transform:translateY(1px)}
+.btn.ghost{background:transparent;color:var(--amber)}
+.btn.ghost:hover{background:rgba(255,176,0,.12)}
+.btn.dark{background:var(--ink);border-color:var(--ink);color:var(--paper)}
+.btn.dark:hover{background:#2C2C27}
+.btn.ok{background:#1E7A3E;border-color:#1E7A3E;color:#fff}
+.btn.sm{padding:9px 16px;font-size:12px;letter-spacing:.12em}
+
+.plate{border:1px solid var(--line);background:linear-gradient(180deg,#1C2026,#15181C);position:relative}
+.plate:before,.plate:after{content:'';position:absolute;width:7px;height:7px;border-radius:50%;
+  background:radial-gradient(circle at 35% 30%,#4A515A,#1A1D21);top:9px}
+.plate:before{left:9px}.plate:after{right:9px}
+.plate-h{padding:12px 16px 10px;border-bottom:1px solid var(--line);font-size:10px;
+  letter-spacing:.2em;text-transform:uppercase;color:var(--cool-d);text-align:center}
+.srow{display:flex;justify-content:space-between;gap:14px;padding:11px 16px;
+  border-bottom:1px solid rgba(46,52,60,.7);font-size:12.5px;color:var(--cool)}
+.srow:last-child{border-bottom:0}
+.srow b{font-weight:400;color:var(--amber);text-align:right}
+.srow span:first-child{letter-spacing:.06em;text-transform:uppercase;font-size:11px;color:var(--cool-d)}
+@media(max-width:900px){.hero-grid{grid-template-columns:1fr;gap:36px}}
+
+/* ---------- instrument panel ---------- */
+.panel-sec{background:linear-gradient(180deg,#1B1F24,#14171A);border-bottom:1px solid var(--line);
+  position:relative;overflow:hidden}
+.panel-sec:before{content:'';position:absolute;inset:0;pointer-events:none;
+  background:repeating-linear-gradient(90deg,rgba(255,255,255,.015) 0 1px,transparent 1px 3px)}
+.panel-inner{position:relative;padding:34px 0 40px}
+.sec-h{display:flex;align-items:baseline;gap:16px;border-bottom:1px solid var(--line);
+  padding-bottom:12px;margin-bottom:24px;flex-wrap:wrap}
+.sec-h .n{font-family:'Oswald';font-size:13px;letter-spacing:.2em;color:var(--amber)}
+.sec-h h2{font-size:clamp(1.3rem,2.4vw,1.9rem);margin:0;text-transform:uppercase;font-weight:500;letter-spacing:.05em}
+.sec-h .hint{margin-left:auto;font-size:11px;letter-spacing:.14em;color:var(--cool-d);text-transform:uppercase}
+
+.panel-top{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;
+  border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:16px;flex-wrap:wrap}
+.readout{display:flex;align-items:baseline;gap:12px}
+.readout .rv{font-family:'Oswald';font-weight:700;font-size:clamp(48px,8vw,86px);line-height:.85;
+  color:var(--amber);text-shadow:0 0 30px rgba(255,176,0,.4);font-variant-numeric:tabular-nums}
+.readout .ru{font-family:'Oswald';font-size:22px;color:var(--amber-d);letter-spacing:.1em}
+.readout .rl{font-size:10px;letter-spacing:.2em;color:var(--cool-d);text-transform:uppercase;
+  writing-mode:horizontal-tb;align-self:flex-start;padding-top:6px}
+.stats{display:flex;flex-wrap:wrap}
+.stat{border-left:1px solid var(--line);padding:4px 18px;min-width:118px}
+.stat .k{font-size:10px;letter-spacing:.16em;color:var(--cool-d);text-transform:uppercase}
+.stat .v{font-family:'Oswald';font-size:22px;color:var(--white);font-variant-numeric:tabular-nums;line-height:1.25}
+.stat .v.am{color:var(--amber)}
+.stat .v.rd{color:var(--red)}
+
+.screen{position:relative;background:var(--screen);border:1px solid #000;border-radius:3px;
+  box-shadow:inset 0 0 70px rgba(0,0,0,.95),0 1px 0 rgba(255,255,255,.05);overflow:hidden}
+#scope{display:block;width:100%;height:clamp(210px,30vw,330px)}
+.ov{position:absolute;font-size:10px;letter-spacing:.16em;text-transform:uppercase;
+  color:rgba(255,176,0,.62);pointer-events:none;font-family:'PT Mono'}
+.ov.tl{top:10px;left:14px}.ov.tr{top:10px;right:14px}
+.ov.bl{bottom:10px;left:14px}.ov.br{bottom:10px;right:14px}
+.ov.br.on{color:var(--red);text-shadow:0 0 12px rgba(255,68,54,.7)}
+.screen:after{content:'';position:absolute;inset:0;pointer-events:none;
+  background:repeating-linear-gradient(180deg,rgba(0,0,0,.22) 0 1px,transparent 1px 3px)}
+
+.controls{display:grid;grid-template-columns:1.5fr 1fr 1fr;gap:0;margin-top:18px;
+  border:1px solid var(--line);background:linear-gradient(180deg,#1D2127,#16191E)}
+.ctl{padding:18px 20px;border-right:1px solid var(--line)}
+.ctl:last-child{border-right:0}
+.ctl-h{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:14px}
+.ctl-h .t{font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--cool-d)}
+.ctl-h .x{font-size:11px;color:var(--amber)}
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:26px;background:transparent;cursor:pointer}
+input[type=range]::-webkit-slider-runnable-track{height:6px;background:#0C0E11;border:1px solid #343A43;border-radius:2px}
+input[type=range]::-moz-range-track{height:6px;background:#0C0E11;border:1px solid #343A43;border-radius:2px}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:26px;margin-top:-11px;
+  background:linear-gradient(180deg,#FFD37A,#E39400);border:1px solid #8A5E00;border-radius:2px;
+  box-shadow:0 0 12px rgba(255,176,0,.55)}
+input[type=range]::-moz-range-thumb{width:16px;height:26px;background:linear-gradient(180deg,#FFD37A,#E39400);
+  border:1px solid #8A5E00;border-radius:2px}
+.ticks{position:relative;height:16px;margin-top:2px}
+.ticks span{position:absolute;transform:translateX(-50%);font-size:9.5px;color:var(--cool-d);letter-spacing:.06em}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.chip{font-family:'PT Mono';font-size:11.5px;padding:5px 10px;border:1px solid var(--line);
+  background:#12151A;color:var(--cool);cursor:pointer;border-radius:2px;transition:.12s;letter-spacing:.04em}
+.chip:hover{border-color:var(--amber);color:var(--amber)}
+.chip.on{background:var(--amber);border-color:var(--amber);color:#14161A;font-weight:700}
+.seg{display:flex;border:1px solid var(--line);border-radius:2px;overflow:hidden;margin-bottom:14px}
+.seg button{flex:1;background:#12151A;color:var(--cool);border:0;padding:10px 6px;cursor:pointer;
+  font-family:'Oswald';font-size:12.5px;letter-spacing:.1em;text-transform:uppercase;transition:.12s}
+.seg button+button{border-left:1px solid var(--line)}
+.seg button.on{background:var(--amber);color:#14161A}
+select{width:100%;background:#12151A;color:var(--white);border:1px solid var(--line);border-radius:2px;
+  padding:10px 10px;font-family:'PT Mono';font-size:13px;cursor:pointer}
+select:focus{outline:1px solid var(--amber)}
+.hold{width:100%;background:linear-gradient(180deg,#2B3138,#1A1E23);border:1px solid #3C434C;
+  border-radius:5px;color:var(--white);font-family:'Oswald';font-weight:500;font-size:17px;
+  letter-spacing:.1em;text-transform:uppercase;padding:24px 14px;cursor:pointer;user-select:none;
+  touch-action:none;box-shadow:0 5px 0 #0B0D10,inset 0 1px 0 rgba(255,255,255,.09);
+  transition:transform .07s,box-shadow .07s,background .12s,border-color .12s,color .12s}
+.hold:hover{border-color:#59616C}
+.hold.on{transform:translateY(5px);box-shadow:0 0 0 #0B0D10,inset 0 2px 6px rgba(0,0,0,.6);
+  background:linear-gradient(180deg,#3E2E10,#251A07);border-color:var(--amber);color:var(--amber)}
+.hold small{display:block;font-family:'PT Mono';font-size:10px;letter-spacing:.16em;
+  color:var(--cool-d);margin-top:9px;text-transform:uppercase}
+.hold.on small{color:rgba(255,176,0,.7)}
+.ctl-note{font-size:11px;color:var(--cool-d);margin-top:12px;line-height:1.55}
+@media(max-width:900px){.controls{grid-template-columns:1fr}
+ .ctl{border-right:0;border-bottom:1px solid var(--line)}.ctl:last-child{border-bottom:0}}
+
+/* ---------- spec strip ---------- */
+.strip{display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--line)}
+.strip div{padding:26px 24px;border-right:1px solid var(--line)}
+.strip div:last-child{border-right:0}
+.strip .big{font-family:'Oswald';font-weight:700;font-size:clamp(30px,4vw,46px);color:var(--amber);line-height:1}
+.strip .cap{font-size:11px;letter-spacing:.14em;color:var(--cool-d);text-transform:uppercase;margin-top:8px}
+@media(max-width:760px){.strip{grid-template-columns:1fr 1fr}
+ .strip div:nth-child(2){border-right:0}
+ .strip div:nth-child(1),.strip div:nth-child(2){border-bottom:1px solid var(--line)}}
+
+/* ---------- paper ---------- */
+.paper{background:var(--paper);color:var(--ink);
+  background-image:radial-gradient(rgba(0,0,0,.05) 1px,transparent 1px);background-size:22px 22px}
+.paper .sec-h{border-color:var(--pline)}
+.paper .sec-h .n{color:var(--oxide)}
+.paper .sec-h .hint{color:var(--ink2)}
+.paper h2{color:var(--ink)}
+.psec{padding:64px 0}
+.note{border-left:3px solid var(--oxide);padding:12px 0 12px 16px;color:#3A362E;font-size:13.5px;
+  max-width:78ch;margin:0 0 30px;background:rgba(168,52,26,.045)}
+.note b{color:var(--oxide);font-weight:700}
+
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:0;border-top:1px solid var(--pline);margin-top:8px}
+.step{padding:26px 26px 30px;border-right:1px solid var(--pline)}
+.step:last-child{border-right:0}
+.step .num{font-family:'Oswald';font-weight:700;font-size:52px;line-height:.9;color:var(--oxide);opacity:.85}
+.step h3{font-size:17px;margin:14px 0 10px;text-transform:uppercase;letter-spacing:.06em;font-weight:500}
+.step p{margin:0;font-size:13.5px;color:#403B33;line-height:1.65}
+.step kbd{font-family:'JetBrains Mono';font-size:12px;background:#E4DCCD;border:1px solid var(--pline);
+  border-bottom-width:2px;border-radius:3px;padding:1px 6px}
+@media(max-width:840px){.steps{grid-template-columns:1fr}
+ .step{border-right:0;border-bottom:1px solid var(--pline)}.step:last-child{border-bottom:0}}
+
+.term{border:1px solid #2E343C;border-radius:4px;overflow:hidden;box-shadow:0 14px 34px rgba(0,0,0,.22)}
+.term-bar{display:flex;align-items:center;gap:14px;padding:9px 12px;background:#191D22;
+  border-bottom:1px solid #2E343C;flex-wrap:wrap}
+.term-bar .tt{font-size:10.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--cool)}
+.term-bar .sp{margin-left:auto;display:flex;gap:8px}
+.term pre{margin:0;padding:18px;background:#0E1013;color:#D7DCE4;overflow:auto;max-height:46vh;
+  font-family:'JetBrains Mono',monospace;font-size:12.5px;line-height:1.62;tab-size:2}
+.ps-com{color:#6C7686}.ps-str{color:#C9A227}.ps-var{color:#FFB000}
+
+details{border-top:1px solid var(--pline);padding:16px 0}
+details:last-of-type{border-bottom:1px solid var(--pline)}
+summary{cursor:pointer;list-style:none;font-family:'Oswald';font-size:16.5px;font-weight:500;
+  text-transform:uppercase;letter-spacing:.05em;display:flex;justify-content:space-between;gap:18px;align-items:center}
+summary::-webkit-details-marker{display:none}
+summary::after{content:'+';color:var(--oxide);font-size:24px;line-height:1;transition:.15s}
+details[open] summary::after{content:'–'}
+details p{margin:13px 0 4px;font-size:13.5px;color:#3A362E;max-width:78ch}
+details p code{background:#E6DFD1;padding:1px 5px;border-radius:2px;font-family:'JetBrains Mono';font-size:12.5px}
+
+.code-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+.code-head .meta{font-size:11px;letter-spacing:.14em;color:var(--ink2);text-transform:uppercase;margin-right:auto}
+.code{border:1px solid var(--pline);background:#FBF8F2;max-height:68vh;overflow:auto;
+  font-family:'JetBrains Mono',monospace;font-size:12.5px;line-height:1.66}
+.cl{display:flex;min-width:max-content}
+.cl .n{flex:0 0 54px;text-align:right;padding:0 12px 0 0;color:#B5AC9C;background:#F3EFE6;
+  border-right:1px solid var(--pline);position:sticky;left:0;user-select:none}
+.cl .c{padding:0 18px;white-space:pre;flex:1 0 auto;color:#161613}
+.c-com{color:#9A9286;font-style:italic}
+.c-str{color:var(--ochre)}
+.c-kw{color:var(--oxide);font-weight:700}
+.c-typ,.c-num,.c-attr{color:var(--oxide)}
+.c-mac{color:#7A5A12;font-weight:700}
+
+.faq{display:grid;grid-template-columns:1fr 1fr;gap:0 44px}
+@media(max-width:840px){.faq{grid-template-columns:1fr}}
+footer{background:#121417;border-top:1px solid var(--line);padding:34px 0 44px;color:var(--cool-d);font-size:12px}
+.fbar{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap;align-items:center}
+.fbar b{color:var(--cool);font-weight:400;letter-spacing:.14em;text-transform:uppercase;font-size:11px}
+::selection{background:var(--amber);color:#14161A}
+.paper ::selection{background:var(--oxide);color:var(--paper)}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap hbar">
+    <div class="brand"><span class="led"></span>Автокликер</div>
+    <nav>
+      <a href="#panel">Пульт</a>
+      <a href="#build">Сборка</a>
+      <a href="#code">Код</a>
+      <a href="#faq">Вопросы</a>
+    </nav>
+    <div class="hmeta">RUST · WIN32 · 0 КРЕЙТОВ</div>
+  </div>
+</header>
+
+<!-- ================= HERO ================= -->
+<section class="hero">
+  <div class="wrap hero-grid">
+    <div>
+      <div class="eyebrow">Rust <i>·</i> Win32 SendInput <i>·</i> один .rs-файл <i>·</i> ноль крейтов</div>
+      <h1>Клик каждые <em>1&nbsp;мс</em>,<br>пока ты держишь<br>клавишу</h1>
+      <p class="lede">Маленькое консольное приложение на чистом Rust: без Electron, без браузера, без тяжёлых
+        библиотек. Открываешь PowerShell, вставляешь один скрипт — он сам ставит Rust (если его нет),
+        компилирует exe и кладёт ярлык на рабочий стол. Дальше просто держишь <b>F6</b>.</p>
+      <div class="cta">
+        <a class="btn" href="#build">Собрать за 30 секунд</a>
+        <button class="btn ghost" id="dl-rs" type="button">Скачать auto_clicker.rs</button>
+      </div>
+    </div>
+
+    <div class="plate">
+      <div class="plate-h">Технический лист</div>
+      <div class="srow"><span>Интервал</span><b>1 … 5000 мс</b></div>
+      <div class="srow"><span>Точность</span><b>±1 мс · timeBeginPeriod(1)</b></div>
+      <div class="srow"><span>Метод ввода</span><b>SendInput (INPUT_MOUSE)</b></div>
+      <div class="srow"><span>Зависимости</span><b>0 внешних крейтов</b></div>
+      <div class="srow"><span>Размер exe</span><b>≈ 300 КБ</b></div>
+      <div class="srow"><span>Исходник</span><b><span id="ln-plate">—</span> строк, 1 файл</b></div>
+      <div class="srow"><span>Остановка</span><b>ESC · отпускание клавиши</b></div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= ПУЛЬТ ================= -->
+<section class="panel-sec" id="panel">
+  <div class="wrap panel-inner">
+    <div class="sec-h">
+      <span class="n">01</span>
+      <h2>Пульт — как это работает</h2>
+      <span class="hint">живая симуляция · веб-прототип</span>
+    </div>
+
+    <div class="panel-top">
+      <div class="readout">
+        <span class="rl">интервал</span>
+        <span class="rv" id="rv-int">50</span>
+        <span class="ru">мс</span>
+      </div>
+      <div class="stats">
+        <div class="stat"><div class="k">Кликов</div><div class="v am" id="st-count">0</div></div>
+        <div class="stat"><div class="k">Скорость</div><div class="v" id="st-rate">20.0/с</div></div>
+        <div class="stat"><div class="k">Удержание</div><div class="v" id="st-hold">0.0 с</div></div>
+        <div class="stat"><div class="k">Кадр</div><div class="v" id="st-frame">— мс</div></div>
+      </div>
+    </div>
+
+    <div class="screen">
+      <canvas id="scope"></canvas>
+      <div class="ov tl">CH1 · ЛКМ</div>
+      <div class="ov tr" id="ov-scale">2.5 мс/дел</div>
+      <div class="ov bl" id="ov-mode">режим: клики</div>
+      <div class="ov br" id="ov-state">ожидание</div>
+    </div>
+
+    <div class="controls">
+      <div class="ctl">
+        <div class="ctl-h"><span class="t">Интервал между кликами</span><span class="x" id="ctl-x">50 мс</span></div>
+        <input type="range" id="rng" min="0" max="1000" value="600" aria-label="Интервал в миллисекундах">
+        <div class="ticks" id="ticks"></div>
+        <div class="chips" id="chips"></div>
+        <div class="ctl-note">Ползунок логарифмический: слева 1 мс, справа 5000 мс — как на генераторе импульсов.</div>
+      </div>
+
+      <div class="ctl">
+        <div class="ctl-h"><span class="t">Режим и клавиша</span></div>
+        <div class="seg" id="seg">
+          <button data-mode="clicks" class="on" type="button">Клики</button>
+          <button data-mode="hold" type="button">Удержание</button>
+        </div>
+        <select id="keysel" aria-label="Горячая клавиша"></select>
+        <div class="ctl-note">Выбери клавишу и <b>зажми её прямо в браузере</b> — пульт отреагирует.
+          В настоящем макросе это та же клавиша.</div>
+      </div>
+
+      <div class="ctl">
+        <div class="ctl-h"><span class="t">Активация</span></div>
+        <button class="hold" id="hold" type="button">
+          Держи меня
+          <small id="hold-sub">или клавишу F6</small>
+        </button>
+        <div class="ctl-note">В приложении клики идут в системный ввод через <b>SendInput</b>,
+          а не через эмуляцию DOM — поэтому задержка не зависит от браузера и почти не зависит от системы.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= STRIP ================= -->
+<div class="strip">
+  <div><div class="big">1 мс</div><div class="cap">минимальный интервал</div></div>
+  <div><div class="big">0</div><div class="cap">внешних зависимостей</div></div>
+  <div><div class="big">1 файл</div><div class="cap">исходник на <span id="ln-strip">—</span> строк</div></div>
+  <div><div class="big">1 команда</div><div class="cap">exe + ярлык на рабочем столе</div></div>
+</div>
+
+<!-- ================= СБОРКА ================= -->
+<section class="paper" id="build">
+  <div class="wrap psec">
+    <div class="sec-h">
+      <span class="n">02</span>
+      <h2>Сборка и установка</h2>
+      <span class="hint">Windows 10 / 11 · PowerShell</span>
+    </div>
+
+    <p class="note"><b>Честно:</b> готовый .exe через браузер не передать — это просто нечем отдать.
+      Поэтому здесь скрипт, который собирает его прямо у тебя на машине. Нужен только Windows и PowerShell;
+      Visual Studio не нужна (скрипт сам выбирает GNU-тулчейн Rust со своим линковщиком).</p>
+
+    <div class="steps">
+      <div class="step">
+        <div class="num">01</div>
+        <h3>Открой PowerShell</h3>
+        <p>Нажми <kbd>Win</kbd>+<kbd>X</kbd> и выбери «Терминал» или «Windows PowerShell».
+           Обычный, <b>от администратора не нужно</b>.</p>
+      </div>
+      <div class="step">
+        <div class="num">02</div>
+        <h3>Вставь скрипт</h3>
+        <p>Жми «Скопировать скрипт» ниже, вставь в окно и нажми <kbd>Enter</kbd>. Если Rust ещё не стоит —
+           скрипт поставит его сам (первый раз качается ≈ 200 МБ).</p>
+      </div>
+      <div class="step">
+        <div class="num">03</div>
+        <h3>Пользуйся</h3>
+        <p>Он скомпилирует <kbd>auto_clicker.exe</kbd>, создаст ярлык <b>«Автокликер»</b> на рабочем столе
+           и откроет окно. Настрой интервал, нажми <kbd>5</kbd>, затем держи <kbd>F6</kbd>.</p>
+      </div>
+    </div>
+
+    <div style="margin-top:34px">
+      <div class="term">
+        <div class="term-bar">
+          <span class="tt">PowerShell · один блок, целиком</span>
+          <span class="sp"><button class="btn sm" id="copy-ps" type="button">Скопировать скрипт</button></span>
+        </div>
+        <pre id="ps-view"></pre>
+      </div>
+    </div>
+
+    <div style="margin-top:34px">
+      <details>
+        <summary>Собрать вручную, без скрипта</summary>
+        <p>Скачай <code>auto_clicker.rs</code> кнопкой на странице, положи в любую папку и выполни одну команду:</p>
+        <p><code>rustc --edition 2021 -O auto_clicker.rs -o auto_clicker.exe</code></p>
+        <p>Если Rust уже установлен — это всё. Ярлык создашь сам: правый кнопкой по <code>auto_clicker.exe</code> →
+           «Отправить» → «Рабочий стол (создать ярлык)».</p>
+      </details>
+      <details>
+        <summary>Собрать через Cargo</summary>
+        <p><code>cargo new autoclicker</code>, затем замени содержимое <code>src/main.rs</code> на код со страницы
+           и сделай <code>cargo build --release</code>. Готовый файл —
+           <code>target\release\autoclicker.exe</code>.</p>
+        <p>Если в <code>Cargo.toml</code> стоит <code>edition = "2024"</code>, оставь как есть — код совместим с обеими
+           версиями стандарта.</p>
+      </details>
+      <details>
+        <summary>Что делать, если компилятор ругается на link.exe</summary>
+        <p>Это значит, что установлен MSVC-тулчейн, а Visual Studio Build Tools — нет. Скрипт сам это обнаружит
+           и переключится. Вручную:</p>
+        <p><code>rustup set default-host x86_64-pc-windows-gnu</code><br>
+           <code>rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal</code><br>
+           <code>rustup default stable-x86_64-pc-windows-gnu</code></p>
+      </details>
+      <details>
+        <summary>Запускать от администратора или нет?</summary>
+        <p>Сам макрос — не нужно. Но Windows не даёт обычному процессу слать ввод в окна,
+           запущенные от администратора (механизм UIPI). Если кликаешь в такое окно —
+           запусти и макрос от администратора: правый кнопкой по ярлыку → «Запуск от имени администратора».</p>
+      </details>
+    </div>
+  </div>
+</section>
+
+<!-- ================= КОД ================= -->
+<section class="paper" id="code" style="padding-top:0">
+  <div class="wrap psec" style="padding-top:0">
+    <div class="sec-h">
+      <span class="n">03</span>
+      <h2>Исходник целиком</h2>
+      <span class="hint">auto_clicker.rs</span>
+    </div>
+
+    <div class="code-head">
+      <span class="meta"><span id="ln-code">—</span> строк · без внешних крейтов · <code style="font-family:inherit">rustc --edition 2021 -O</code></span>
+      <button class="btn dark sm" id="copy-rs" type="button">Скопировать код</button>
+      <button class="btn dark sm" id="dl-rs2" type="button">Скачать .rs</button>
+    </div>
+
+    <div class="code" id="code-view"></div>
+  </div>
+</section>
+
+<!-- ================= ВОПРОСЫ ================= -->
+<section class="paper" id="faq" style="padding-top:0">
+  <div class="wrap psec" style="padding-top:0">
+    <div class="sec-h">
+      <span class="n">04</span>
+      <h2>Вопросы</h2>
+      <span class="hint">коротко и по делу</span>
+    </div>
+
+    <div class="faq">
+      <div>
+        <details open>
+          <summary>Правда ли не лагает на 1–10 мс?</summary>
+          <p>Да. Программа не спит «примерно» — она считает <b>абсолютный</b> момент следующего клика и ждёт его:
+             если осталось больше 3 мс — спит, если меньше — крутится в spin-loop до точной миллисекунды.
+             Плюс вызывается <code>timeBeginPeriod(1)</code>, из-за которого таймер Windows переходит
+             с шага 15.6 мс на шаг 1 мс. Округление вверх просто исчезает.</p>
+        </details>
+        <details>
+          <summary>Съест ли это процессор?</summary>
+          <p>На интервале 1 мс — да, один поток будет крутиться почти всё время: интервал короче,
+             чем имеет смысл спать. На 10 мс и длиннее — практически нет: программа спит почти весь
+             интервал и просыпается лишь на последние 1–3 мс, чтобы досчитать до точного момента,
+             параллельно проверяя клавишу каждые 2 мс.</p>
+          <p>Если <code>timeBeginPeriod(1)</code> недоступен (редкий случай), таймер Windows остаётся
+             грубым, шаг 15.6 мс — и тогда всё, что короче ~60 мс, крутится на 100%. Если процессор
+             мешает — поставь 20–50 мс: для большинства задач разница не видна.</p>
+        </details>
+        <details>
+          <summary>Можно ли удерживать ЛКМ, а не кликать?</summary>
+          <p>Да, это пункт <code>[3] Режим</code> в меню — «удержание ЛКМ». Кнопка мыши зажимается один раз
+             и отпускается при остановке. Режим «клики» — это нажатие+отпускание каждые N мс.</p>
+        </details>
+        <details>
+          <summary>Почему в браузере-прототипе нельзя 1 мс?</summary>
+          <p>Потому что это страница, а не макрос: здесь ограничение — частота кадров браузера (≈16 мс)
+             и сам DOM. Настоящий макрос работает вообще минуя браузер: он шлёт ввод прямо в систему через Win32.
+             Прототип выше — чтобы глазом увидеть, как ведёт себя интервал.</p>
+        </details>
+      </div>
+      <div>
+        <details>
+          <summary>Нужны ли права администратора?</summary>
+          <p>Чтобы запустить — нет. Чтобы кликать по окнам, запущенным от администратора, — да:
+             Windows не пропускает ввод от обычного процесса в elevated-окно.</p>
+        </details>
+        <details>
+          <summary>Антивирус ругается. Что делать?</summary>
+          <p>Типичная логика: неподписанный exe, собранный вручную, плюс SendInput. Исходник открыт
+             и лежит выше — собери сам и убедись. Добавь папку <code>%USERPROFILE%\AutoClicker</code>
+             в исключения своего антивируса. Ничего скрытого в коде нет: ни сети, ни записи файлов,
+             ни автозагрузки.</p>
+        </details>
+        <details>
+          <summary>Заработает ли в игре?</summary>
+          <p>В локальных и оффлайн-задачах — да. В онлайн с античитом (Vanguard, EAC, BattlEye) — не рассчитывай:
+             программный ввод они отслеживают намеренно. И это правильно: обходить их я не буду.</p>
+        </details>
+        <details>
+          <summary>Как добавить в автозагрузку?</summary>
+          <p>Нажми <kbd style="font-family:'JetBrains Mono';font-size:12px;background:#E4DCCD;border:1px solid var(--pline);border-bottom-width:2px;border-radius:3px;padding:1px 6px">Win</kbd>+<kbd style="font-family:'JetBrains Mono';font-size:12px;background:#E4DCCD;border:1px solid var(--pline);border-bottom-width:2px;border-radius:3px;padding:1px 6px">R</kbd>,
+             введи <code>shell:startup</code> и перетащи туда ярлык «Автокликер».</p>
+        </details>
+        <details>
+          <summary>Где лежат файлы?</summary>
+          <p>Исходник и exe — в <code>%USERPROFILE%\AutoClicker</code>, ярлык — на рабочем столе.
+             Удалить = удалить эти две папки/файл. Ничего больше приложение не трогает.</p>
+        </details>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap fbar">
+    <b>Автокликер · Rust + Win32</b>
+    <span>Отправной точка — <code style="font-family:inherit">SendInput</code> и
+      <code style="font-family:inherit">GetAsyncKeyState</code>. Никакого Electron, никакого браузера.</span>
+    <b>ESC — стоп</b>
+  </div>
+</footer>
+
+<!-- ============ исходники (текст, не исполняются) ============ -->
+<script type="text/plain" id="ps-template"># ============================================================
 #  АВТОКЛИКЕР · сборка на Rust + ярлык на рабочий стол
 #  Вставь ВЕСЬ блок в PowerShell и нажми Enter. Больше ничего.
 # ============================================================
@@ -87,3 +627,769 @@ Write-Host "       ярлык : $lnkPath"
 Write-Host ''
 Write-Host 'Открываю. Поставь интервал, нажми [5], потом держи F6. ESC - стоп.' -ForegroundColor Green
 Start-Process $exe
+</script>
+
+<script type="text/plain" id="rust-src">#![allow(dead_code)]
+// ==============================================================
+//  АВТОКЛИКЕР · Rust + Win32
+//  Без Electron. Без браузера. Без единого внешнего крейта.
+//  Сборка:  rustc --edition 2021 -O auto_clicker.rs
+// ==============================================================
+
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
+
+// ---------- Win32: объявляем сами, чтобы не тянуть крейты ----------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MOUSEINPUT {
+    dx: i32,
+    dy: i32,
+    mouse_data: u32,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KEYBDINPUT {
+    vk: u16,
+    scan: u16,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HARDWAREINPUT {
+    msg: u32,
+    param_l: u16,
+    param_h: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union RawInput {
+    mouse: MOUSEINPUT,
+    key: KEYBDINPUT,
+    hw: HARDWAREINPUT,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct INPUT {
+    kind: u32,
+    data: RawInput,
+}
+
+// user32 и winmm грузим в рантайме: сборка не зависит от набора файлов импорта
+// в тулчейне. Внешняя библиотека одна - kernel32, она есть в любой Windows.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryA(name: *const u8) -> usize;
+    fn GetProcAddress(module: usize, name: *const u8) -> usize;
+}
+
+type SendInputFn = extern "system" fn(u32, *mut INPUT, i32) -> u32;
+type GetKeyFn = extern "system" fn(i32) -> i16;
+
+struct User32 {
+    send_input: SendInputFn,
+    get_key: GetKeyFn,
+}
+
+static USER32: std::sync::OnceLock<User32> = std::sync::OnceLock::new();
+
+fn user32() -> &'static User32 {
+    USER32.get_or_init(|| unsafe {
+        let module = LoadLibraryA(b"user32.dll\0".as_ptr());
+        let send = GetProcAddress(module, b"SendInput\0".as_ptr());
+        let key = GetProcAddress(module, b"GetAsyncKeyState\0".as_ptr());
+        if module == 0 || send == 0 || key == 0 {
+            eprintln!("  ! Не удалось получить user32.dll");
+            std::process::exit(1);
+        }
+        User32 {
+            send_input: std::mem::transmute(send),
+            get_key: std::mem::transmute(key),
+        }
+    })
+}
+
+const INPUT_MOUSE: u32 = 0;
+const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+const VK_ESCAPE: i32 = 0x1B;
+
+// (название, virtual-key код)
+const KEYS: [(&str, i32); 12] = [
+    ("F6", 0x75),
+    ("F5", 0x74),
+    ("F7", 0x76),
+    ("F8", 0x77),
+    ("F9", 0x78),
+    ("F10", 0x79),
+    ("Левый Ctrl", 0xA2),
+    ("Правый Ctrl", 0xA3),
+    ("Левый Alt", 0xA4),
+    ("Правый Alt", 0xA5),
+    ("Пробел", 0x20),
+    ("Кнопка мыши 5", 0x06),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Clicks, // нажать + отпустить каждые N мс
+    Hold,   // держать ЛКМ нажатой, пока активно
+}
+
+impl Mode {
+    fn title(&self) -> &'static str {
+        match self {
+            Mode::Clicks => "клики (нажатие + отпускание)",
+            Mode::Hold => "удержание ЛКМ",
+        }
+    }
+}
+
+struct Config {
+    interval: u64,
+    key: usize,
+    mode: Mode,
+}
+
+type PeriodFn = extern "system" fn(u32) -> u32;
+
+// Точность таймера Windows: 15.6 мс -> 1 мс. Грузим winmm в рантайме,
+// чтобы не зависеть от наличия файла импорта в тулчейне.
+fn enable_fast_timer() -> bool {
+    unsafe {
+        let module = LoadLibraryA(b"winmm.dll\0".as_ptr());
+        if module == 0 {
+            return false;
+        }
+        let addr = GetProcAddress(module, b"timeBeginPeriod\0".as_ptr());
+        if addr == 0 {
+            return false;
+        }
+        let begin: PeriodFn = std::mem::transmute(addr);
+        begin(1) == 0
+    }
+}
+
+fn key_down(vk: i32) -> bool {
+    ((user32().get_key)(vk) as u16 & 0x8000) != 0
+}
+
+fn mouse_input(flags: u32) -> INPUT {
+    INPUT {
+        kind: INPUT_MOUSE,
+        data: RawInput {
+            mouse: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouse_data: 0,
+                flags,
+                time: 0,
+                extra_info: 0,
+            },
+        },
+    }
+}
+
+fn push(inputs: &mut [INPUT]) {
+    (user32().send_input)(
+        inputs.len() as u32,
+        inputs.as_mut_ptr(),
+        std::mem::size_of::<INPUT>() as i32,
+    );
+}
+
+fn click_once() {
+    let mut buf = [mouse_input(MOUSEEVENTF_LEFTDOWN), mouse_input(MOUSEEVENTF_LEFTUP)];
+    push(&mut buf);
+}
+
+fn left_down() {
+    let mut buf = [mouse_input(MOUSEEVENTF_LEFTDOWN)];
+    push(&mut buf);
+}
+
+fn left_up() {
+    let mut buf = [mouse_input(MOUSEEVENTF_LEFTUP)];
+    push(&mut buf);
+}
+
+// Точное ожидание до АБСОЛЮТНОГО момента target.
+// fast = true  -> спим короткими кусками и доспиниваем spin-loop'ом.
+// Возвращает false, если пора останавливаться (ESC / отпустили клавишу / конец проверки).
+fn wait_until(target: Instant, vk: i32, fast: bool, watch_key: bool, stop_at: Option<Instant>) -> bool {
+    let mut last_poll = Instant::now();
+    loop {
+        if last_poll.elapsed() >= Duration::from_millis(2) {
+            if key_down(VK_ESCAPE) || (watch_key && !key_down(vk)) {
+                return false;
+            }
+            if let Some(t) = stop_at {
+                if Instant::now() >= t {
+                    return false;
+                }
+            }
+            last_poll = Instant::now();
+        }
+
+        let now = Instant::now();
+        if now >= target {
+            return true;
+        }
+
+        let left = target - now;
+        if fast {
+            if left > Duration::from_millis(3) {
+                std::thread::sleep(left - Duration::from_millis(1));
+            } else {
+                std::hint::spin_loop();
+            }
+        } else if left > Duration::from_millis(60) {
+            std::thread::sleep(left - Duration::from_millis(25));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn draw_clicks(count: u64, interval: u64, elapsed: Duration) {
+    let secs = elapsed.as_secs_f64();
+    let rate = if secs > 0.0 { count as f64 / secs } else { 0.0 };
+    print!(
+        "\r    Клики: {:<9} Интервал: {:<5} мс   {:>8.1} кликов/с   ESC - стоп    ",
+        count, interval, rate
+    );
+    let _ = io::stdout().flush();
+}
+
+fn draw_hold(elapsed: Duration) {
+    print!(
+        "\r    ЛКМ зажата: {:>6.1} с                            ESC - стоп    ",
+        elapsed.as_secs_f64()
+    );
+    let _ = io::stdout().flush();
+}
+
+fn run(cfg: &Config, fast: bool, limit: Option<Duration>) {
+    let (label, vk) = KEYS[cfg.key];
+    let interval = Duration::from_millis(cfg.interval.max(1));
+
+    println!();
+    match limit {
+        Some(d) => println!("  ПРОВЕРКА: работаю {} секунд. ESC - стоп.", d.as_secs()),
+        None if cfg.mode == Mode::Hold => {
+            println!("  Удерживайте '{}' - ЛКМ будет зажата. ESC - стоп.", label)
+        }
+        None => println!(
+            "  Удерживайте '{}' - клик каждые {} мс. ESC - стоп.",
+            label, cfg.interval
+        ),
+    }
+    println!();
+
+    let t0 = Instant::now();
+    let stop_at = limit.map(|d| t0 + d);
+    let mut count: u64 = 0;
+    let mut last_draw = Instant::now();
+
+    if cfg.mode == Mode::Hold {
+        left_down();
+        loop {
+            if key_down(VK_ESCAPE) {
+                break;
+            }
+            if stop_at.is_none() && !key_down(vk) {
+                break;
+            }
+            if let Some(t) = stop_at {
+                if Instant::now() >= t {
+                    break;
+                }
+            }
+            if last_draw.elapsed() >= Duration::from_millis(100) {
+                draw_hold(t0.elapsed());
+                last_draw = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        left_up();
+        println!();
+        println!("  ЛКМ отпущена.");
+        return;
+    }
+
+    let watch_key = limit.is_none();
+    let mut next = Instant::now();
+
+    loop {
+        if watch_key && !key_down(vk) {
+            break;
+        }
+        if let Some(t) = stop_at {
+            if Instant::now() >= t {
+                break;
+            }
+        }
+
+        click_once();
+        count += 1;
+
+        if last_draw.elapsed() >= Duration::from_millis(120) {
+            draw_clicks(count, cfg.interval, t0.elapsed());
+            last_draw = Instant::now();
+        }
+
+        // планируем следующий клик от АБСОЛЮТНОГО момента, а не "спим + интервал"
+        next += interval;
+        let now = Instant::now();
+        if next < now {
+            next = now; // если отстаём - не копим долг
+        }
+        if !wait_until(next, vk, fast, watch_key, stop_at) {
+            break;
+        }
+    }
+
+    println!();
+    if key_down(VK_ESCAPE) {
+        println!("  Остановлено по ESC.");
+    } else if limit.is_some() {
+        println!("  Проверка завершена. Кликов: {}.", count);
+    } else {
+        println!("  Клавиша '{}' отпущена. Кликов: {}.", KEYS[cfg.key].0, count);
+    }
+}
+
+fn ask(prompt: &str) -> String {
+    print!("{}", prompt);
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_err() {
+        return String::new();
+    }
+    line.trim().to_string()
+}
+
+fn menu(cfg: &Config) {
+    println!("--------------------------------------------------------");
+    println!("  ТЕКУЩИЕ НАСТРОЙКИ");
+    println!("    Интервал : {} мс", cfg.interval);
+    println!("    Клавиша  : {} (удерживать)", KEYS[cfg.key].0);
+    println!("    Режим    : {}", cfg.mode.title());
+    println!("--------------------------------------------------------");
+    println!("  [1] Интервал         1 - 5000 мс");
+    println!("  [2] Горячая клавиша");
+    println!("  [3] Режим            клики / удержание ЛКМ");
+    println!("  [4] Проверка         5 секунд, без клавиши");
+    println!("  [5] ЗАПУСК");
+    println!("  [0] Выход");
+    println!("--------------------------------------------------------");
+}
+
+fn main() {
+    let fast = enable_fast_timer();
+    let mut cfg = Config {
+        interval: 50,
+        key: 0,
+        mode: Mode::Clicks,
+    };
+
+    println!("========================================================");
+    println!("   АВТОКЛИКЕР  ·  Rust + Win32  ·  без зависимостей");
+    println!("========================================================");
+    if fast {
+        println!("   Таймер: timeBeginPeriod(1) - точность 1 мс");
+    } else {
+        println!("   Таймер: системный - точность ниже, интервалы до ~60 мс крутятся");
+    }
+    println!();
+
+    loop {
+        menu(&cfg);
+        match ask("  > ").as_str() {
+            "1" => {
+                println!("  Интервал в миллисекундах (1-5000):");
+                match ask("  > ").parse::<u64>() {
+                    Ok(v) if (1..=5000).contains(&v) => cfg.interval = v,
+                    Ok(_) => println!("  ! Нужно число от 1 до 5000"),
+                    Err(_) => println!("  ! Это не число"),
+                }
+            }
+            "2" => {
+                println!("  Выбери горячую клавишу:");
+                for (i, k) in KEYS.iter().enumerate() {
+                    print!("    [{:>2}] {:<16}", i + 1, k.0);
+                    if (i + 1) % 3 == 0 {
+                        println!();
+                    }
+                }
+                println!();
+                match ask("  > ").parse::<usize>() {
+                    Ok(n) if n >= 1 && n <= KEYS.len() => cfg.key = n - 1,
+                    _ => println!("  ! Неверный номер"),
+                }
+            }
+            "3" => {
+                cfg.mode = match cfg.mode {
+                    Mode::Clicks => Mode::Hold,
+                    Mode::Hold => Mode::Clicks,
+                };
+            }
+            "4" => run(&cfg, fast, Some(Duration::from_secs(5))),
+            "5" => run(&cfg, fast, None),
+            "0" => break,
+            _ => println!("  ! Нет такого пункта"),
+        }
+        println!();
+    }
+
+    println!("Выход. Пока!");
+}
+</script>
+
+<script>
+(function(){
+'use strict';
+const $ = s => document.querySelector(s);
+const rustSrc = document.getElementById('rust-src').textContent.replace(/^\n+/, '');
+const psTemplate = document.getElementById('ps-template').textContent.replace(/^\n+/, '');
+
+/* ---------- подсветка ---------- */
+function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+
+const RUST_RE = /(\/\/[^\n]*)|("(?:[^"\\]|\\.)*")|(#!?\[[^\]]*\])|\b(0x[0-9a-fA-F_]+|\d[\d_]*(?:\.\d+)?)\b|\b(fn|let|mut|const|static|struct|enum|union|impl|trait|use|pub|mod|crate|unsafe|extern|if|else|match|loop|while|for|in|return|break|continue|as|true|false|Self|self|type|where|ref|move|dyn)\b|\b([A-Z][A-Za-z0-9_]*)\b|([a-z_][A-Za-z0-9_]*)(?=\s*!)/g;
+
+function hlRust(src){
+  let out='', last=0, m; RUST_RE.lastIndex=0;
+  while((m=RUST_RE.exec(src))){
+    out += esc(src.slice(last, m.index));
+    const t = m[0];
+    if(m[1]) out += '<span class="c-com">'+esc(t)+'</span>';
+    else if(m[2]) out += '<span class="c-str">'+esc(t)+'</span>';
+    else if(m[3]) out += '<span class="c-attr">'+esc(t)+'</span>';
+    else if(m[4]) out += '<span class="c-num">'+esc(t)+'</span>';
+    else if(m[5]) out += '<span class="c-kw">'+esc(t)+'</span>';
+    else if(m[6]) out += '<span class="c-typ">'+esc(t)+'</span>';
+    else out += '<span class="c-mac">'+esc(t)+'</span>';
+    last = m.index + t.length;
+  }
+  out += esc(src.slice(last));
+  return out;
+}
+
+const PS_RE = /(#[^\n]*)|("(?:[^"\\\n]|\\.)*")|('[^'\n]*')|(\$[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z_][A-Za-z0-9_]*)?)/g;
+function hlPs(src){
+  let out='', last=0, m; PS_RE.lastIndex=0;
+  while((m=PS_RE.exec(src))){
+    out += esc(src.slice(last, m.index));
+    const t=m[0];
+    if(m[1]) out += '<span class="ps-com">'+esc(t)+'</span>';
+    else if(m[2] || m[3]) out += '<span class="ps-str">'+esc(t)+'</span>';
+    else out += '<span class="ps-var">'+esc(t)+'</span>';
+    last = m.index + t.length;
+  }
+  out += esc(src.slice(last));
+  return out;
+}
+
+function renderLines(src, hl, box){
+  const html = hl(src).split('\n');
+  let s = '';
+  for(let i=0;i<html.length;i++) s += '<div class="cl"><span class="n">'+(i+1)+'</span><span class="c">'+html[i]+'</span></div>';
+  box.innerHTML = s;
+}
+
+const lineCount = rustSrc.split('\n').length;
+// полный PowerShell-скрипт: шаблон + настоящий исходник вместо токена
+const psFull = psTemplate.replace('__RUST_SOURCE__', () => rustSrc);
+renderLines(rustSrc, hlRust, $('#code-view'));
+$('#ps-view').innerHTML = hlPs(psFull);
+$('#ln-plate').textContent = lineCount;
+$('#ln-strip').textContent = lineCount;
+$('#ln-code').textContent = lineCount;
+
+/* ---------- копирование / скачивание ---------- */
+function copyText(txt, btn){
+  const done = ()=>{
+    const old = btn.dataset.orig || btn.textContent;
+    btn.dataset.orig = old;
+    btn.textContent = 'Скопировано ✓';
+    btn.classList.add('ok');
+    setTimeout(()=>{ btn.textContent = old; btn.classList.remove('ok'); }, 1600);
+  };
+  if(navigator.clipboard && window.isSecureContext){
+    navigator.clipboard.writeText(txt).then(done, ()=>fallback(txt,done));
+  } else fallback(txt,done);
+}
+function fallback(txt, done){
+  const ta=document.createElement('textarea');
+  ta.value=txt; ta.style.position='fixed'; ta.style.top='-1000px';
+  document.body.appendChild(ta); ta.select();
+  try{document.execCommand('copy');}catch(e){}
+  ta.remove(); done();
+}
+function downloadRs(){
+  const blob = new Blob([rustSrc], {type:'text/plain;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'auto_clicker.rs';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url), 4000);
+}
+$('#copy-ps').addEventListener('click', e=>copyText(psFull, e.currentTarget));
+$('#copy-rs').addEventListener('click', e=>copyText(rustSrc, e.currentTarget));
+$('#dl-rs').addEventListener('click', downloadRs);
+$('#dl-rs2').addEventListener('click', downloadRs);
+
+/* ================= ПУЛЬТ ================= */
+const KEYS = [
+  {n:'F6', c:'F6'}, {n:'F5', c:'F5'}, {n:'F7', c:'F7'}, {n:'F8', c:'F8'},
+  {n:'F9', c:'F9'}, {n:'F10', c:'F10'},
+  {n:'Левый Ctrl', c:'ControlLeft'}, {n:'Правый Ctrl', c:'ControlRight'},
+  {n:'Левый Alt', c:'AltLeft'}, {n:'Правый Alt', c:'AltRight'},
+  {n:'Пробел', c:'Space'}, {n:'Кнопка мыши 5', c:'Mouse5'}
+];
+const PRESETS = [1,5,10,25,50,100,250,1000,5000];
+const MIN=1, MAX=5000;
+const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const S = {interval:50, mode:'clicks', key:0, active:false, start:0, activeFrom:0, holdMs:0, totalHold:0};
+
+const rng=$('#rng'), rv=$('#rv-int'), ctlX=$('#ctl-x');
+
+function toVal(v){ // 0..1000 -> 1..5000 (log)
+  return Math.round(Math.exp(Math.log(MIN) + (v/1000)*(Math.log(MAX)-Math.log(MIN))));
+}
+function toSlider(v){
+  return Math.round(1000*(Math.log(Math.max(MIN,v))-Math.log(MIN))/(Math.log(MAX)-Math.log(MIN)));
+}
+function setInterval_(v, syncSlider){
+  S.interval = Math.min(MAX, Math.max(MIN, Math.round(v)));
+  rv.textContent = S.interval;
+  ctlX.textContent = S.interval + ' мс';
+  $('#st-rate').textContent = (1000/S.interval).toFixed(1) + '/с';
+  if(syncSlider) rng.value = toSlider(S.interval);
+  document.querySelectorAll('.chip').forEach(c=>{
+    c.classList.toggle('on', Number(c.dataset.v)===S.interval);
+  });
+  if(S.active && S.mode==='clicks'){ S.start = performance.now(); S.activeFrom = S.start; }
+  drawScale();
+}
+
+/* чипы */
+const chips = $('#chips');
+PRESETS.forEach(v=>{
+  const b=document.createElement('button');
+  b.type='button'; b.className='chip'; b.dataset.v=v; b.textContent=v+' мс';
+  b.addEventListener('click',()=>setInterval_(v,true));
+  chips.appendChild(b);
+});
+
+/* тики шкалы */
+(function(){
+  const box=$('#ticks');
+  [1,10,100,1000,5000].forEach(v=>{
+    const s=document.createElement('span');
+    s.textContent=v; s.style.left=(toSlider(v)/10)+'%';
+    if(v===1) s.style.transform='none';
+    else if(v===5000) s.style.transform='translateX(-100%)';
+    box.appendChild(s);
+  });
+})();
+
+rng.addEventListener('input', ()=>setInterval_(toVal(Number(rng.value)), false));
+
+/* режим */
+document.querySelectorAll('#seg button').forEach(b=>{
+  b.addEventListener('click', ()=>{
+    document.querySelectorAll('#seg button').forEach(x=>x.classList.remove('on'));
+    b.classList.add('on');
+    S.mode = b.dataset.mode;
+    $('#ov-mode').textContent = 'режим: ' + (S.mode==='clicks' ? 'клики' : 'удержание ЛКМ');
+    if(S.active){
+      S.totalHold += performance.now()-S.activeFrom;
+      S.start=performance.now(); S.activeFrom=S.start;
+    }
+  });
+});
+
+/* клавиша */
+const keysel=$('#keysel');
+KEYS.forEach((k,i)=>{
+  const o=document.createElement('option');
+  o.value=i; o.textContent=(i+1<10?' ':'')+(i+1)+'  ·  '+k.n;
+  keysel.appendChild(o);
+});
+keysel.addEventListener('change', ()=>{
+  S.key = Number(keysel.value);
+  $('#hold-sub').textContent = 'или клавишу ' + KEYS[S.key].n;
+});
+
+/* активация */
+const holdBtn=$('#hold');
+let pointerHeld=false;
+function activate(){
+  if(S.active) return;
+  S.active=true; S.start=performance.now(); S.activeFrom=S.start;
+  holdBtn.classList.add('on');
+  $('#ov-state').textContent='активно';
+  $('#ov-state').classList.add('on');
+}
+function deactivate(){
+  if(!S.active) return;
+  S.totalHold += performance.now()-S.activeFrom;
+  S.active=false;
+  holdBtn.classList.remove('on');
+  $('#ov-state').textContent='ожидание';
+  $('#ov-state').classList.remove('on');
+}
+holdBtn.addEventListener('pointerdown', e=>{e.preventDefault(); pointerHeld=true; activate();});
+window.addEventListener('pointerup', ()=>{ if(pointerHeld){ pointerHeld=false; if(pressed.size===0) deactivate(); } });
+window.addEventListener('pointercancel', ()=>{ if(pointerHeld){ pointerHeld=false; if(pressed.size===0) deactivate(); } });
+// кнопка мыши 5 (XButton2) — её можно назначить горячей в приложении
+window.addEventListener('pointerdown', e=>{ if(e.button===4) activate(); });
+window.addEventListener('pointerup', e=>{ if(e.button===4 && pressed.size===0) deactivate(); });
+
+const pressed = new Set();
+function isDemoKey(code){ return KEYS.some(k=>k.c===code); }
+window.addEventListener('keydown', e=>{
+  if(!isDemoKey(e.code)) return;
+  e.preventDefault();
+  if(e.repeat) return;
+  pressed.add(e.code);
+  activate('key');
+}, {passive:false});
+window.addEventListener('keyup', e=>{
+  if(!isDemoKey(e.code)) return;
+  e.preventDefault();
+  pressed.delete(e.code);
+  if(pressed.size===0) deactivate();
+}, {passive:false});
+window.addEventListener('blur', ()=>{pressed.clear(); deactivate();});
+
+/* ================= ОСЦИЛЛОГРАФ ================= */
+const cv=$('#scope'), ctx=cv.getContext('2d');
+let W=0,H=0,DPR=1;
+function resize(){
+  const r=cv.getBoundingClientRect();
+  DPR=Math.min(window.devicePixelRatio||1,2);
+  W=Math.max(1,Math.round(r.width)); H=Math.max(1,Math.round(r.height));
+  cv.width=Math.round(W*DPR); cv.height=Math.round(H*DPR);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+if(window.ResizeObserver) new ResizeObserver(resize).observe(cv);
+window.addEventListener('resize', resize);
+resize();
+
+function windowMs(){ return Math.min(Math.max(S.interval*16, 40), 6000); }
+function drawScale(){
+  const w=windowMs(), per=w/10;
+  $('#ov-scale').textContent = (per<10?per.toFixed(1):Math.round(per))+' мс/дел';
+}
+drawScale();
+
+function levelAt(t){
+  if(S.mode==='hold') return (S.active && t>=S.activeFrom) ? 1 : 0;
+  if(!S.active || t<S.start) return 0;
+  const p=(t-S.start)/S.interval;
+  return (p-Math.floor(p)) < 0.42 ? 1 : 0;
+}
+
+let lastFrame=performance.now(), smoothFrame=16.7, lastUi=0;
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt = now - lastFrame; lastFrame = now;
+  smoothFrame = smoothFrame*0.9 + dt*0.1;
+
+  const win = windowMs(), px = W/win;
+  const yHigh = H*0.30, yLow = H*0.74;
+
+  ctx.clearRect(0,0,W,H);
+  ctx.fillStyle = '#0B0D10'; ctx.fillRect(0,0,W,H);
+
+  // сетка осциллографа
+  ctx.lineWidth = 1;
+  ctx.setLineDash([2,5]);
+  ctx.strokeStyle = 'rgba(255,176,0,0.10)';
+  ctx.beginPath();
+  for(let i=1;i<10;i++){ const x=Math.round(W*i/10)+.5; ctx.moveTo(x,0); ctx.lineTo(x,H); }
+  for(let i=1;i<6;i++){ const y=Math.round(H*i/6)+.5; ctx.moveTo(0,y); ctx.lineTo(W,y); }
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  ctx.strokeStyle='rgba(255,176,0,0.22)';
+  ctx.beginPath(); ctx.moveTo(0,Math.round(yLow)+.5); ctx.lineTo(W,Math.round(yLow)+.5); ctx.stroke();
+
+  // индикатор ожидания
+  if(!S.active && !reduce){
+    const sx = ((now/1400)%1)*W;
+    ctx.strokeStyle='rgba(255,176,0,0.28)';
+    ctx.beginPath(); ctx.moveTo(sx,0); ctx.lineTo(sx,H); ctx.stroke();
+  }
+
+  // след сигнала
+  ctx.beginPath();
+  let prev=-1;
+  for(let x=0;x<=W;x++){
+    const t = now - (W-x)/px;
+    const lv = levelAt(t);
+    const y = lv ? yHigh : yLow;
+    if(prev===-1) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    prev=lv;
+  }
+  ctx.lineWidth=7; ctx.strokeStyle='rgba(255,176,0,0.16)'; ctx.stroke();
+  ctx.lineWidth=2; ctx.strokeStyle='#FFB000';
+  ctx.shadowColor='rgba(255,176,0,0.85)'; ctx.shadowBlur=9;
+  ctx.stroke();
+  ctx.shadowBlur=0;
+
+  // метки срабатываний
+  if(S.mode==='clicks' && S.active){
+    ctx.fillStyle='#FF4436';
+    const t0 = now-win;
+    let k = Math.max(0, Math.ceil((t0-S.start)/S.interval));
+    let guard=0;
+    while(guard++ < 20000){
+      const tk = S.start + k*S.interval;
+      if(tk > now) break;
+      const x = W - (now-tk)*px;
+      if(x >= -3 && x <= W+3){
+        ctx.beginPath(); ctx.arc(x, yHigh, 3.2, 0, Math.PI*2); ctx.fill();
+      }
+      k++;
+    }
+  }
+
+  // обновление показаний ~10 раз в секунду
+  if(now-lastUi > 100){
+    lastUi = now;
+    const curHold = S.totalHold + (S.active ? (now-S.activeFrom) : 0);
+    $('#st-hold').textContent = (curHold/1000).toFixed(1)+' с';
+    if(S.mode==='clicks'){
+      const count = S.active ? Math.floor((now-S.activeFrom)/S.interval)+1 : 0;
+      $('#st-count').textContent = count.toLocaleString('ru-RU');
+    } else {
+      $('#st-count').textContent = '—';
+    }
+    $('#st-frame').textContent = smoothFrame.toFixed(1)+' мс';
+  }
+}
+requestAnimationFrame(frame);
+
+/* стартовые значения */
+keysel.value = 0;
+$('#hold-sub').textContent = 'или клавишу F6';
+setInterval_(50, true);
+})();
+</script>
+</body>
+</html>
