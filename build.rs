@@ -16,9 +16,7 @@ fn main() {
                 .set("ProductVersion", version)
                 .set("FileVersion", version)
                 .set("LegalCopyright", "MIT License");
-            if let Err(e) = res.compile() {
-                println!("cargo:warning=Не удалось вшить иконку: {e}");
-            }
+            res.compile().expect("Не удалось вшить иконку и сведения о файле");
         }
     }
 }
