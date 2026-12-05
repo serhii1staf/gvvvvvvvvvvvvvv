@@ -99,7 +99,19 @@ jobs:
           $job = '11111111-2222-3333-4444-555555555555'
           try {
             $sv = Invoke-RestMethod 'https://games.roblox.com/v1/games/1818/servers/Public?limit=25' -TimeoutSec 15
-            if ($sv.data.Count -gt 0) { $job = ($sv.data | Sort-Object playing -Descending)[0].id }
+            if ($sv.data.Count -gt 0) {
+              $top = ($sv.data | Sort-Object playing -Descending)[0]
+              $job = $top.id
+              $tok = @($top.playerTokens)
+              Write-Host "::notice::Аватарки сервера: токенов $($tok.Count), полей: $(($top | Get-Member -MemberType NoteProperty).Name -join ',')"
+              if ($tok.Count -gt 0) {
+                $body = ConvertTo-Json -Compress @(@{ requestId = '0'; token = $tok[0]; type = 'AvatarHeadShot'; size = '48x48'; format = 'png'; isCircular = $false })
+                try {
+                  $tb = Invoke-RestMethod -Method Post 'https://thumbnails.roblox.com/v1/batch' -ContentType 'application/json' -Body $body -TimeoutSec 15
+                  Write-Host "::notice::Аватарки (batch): $(ConvertTo-Json -Compress $tb)"
+                } catch { Write-Host "::notice::Аватарки (batch) ошибка: $($_.Exception.Message)" }
+              }
+            }
           } catch {}
           Write-Host "::notice::Сервер для теста: $job"
           $t0 = [DateTime]::UtcNow.AddMinutes(-7)

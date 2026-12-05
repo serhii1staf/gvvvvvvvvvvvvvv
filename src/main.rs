@@ -1221,9 +1221,9 @@ impl App {
         self.refresh_rbx_live();
         self.apply_color();
         self.boost_msg = if cap_ok {
-            "✓ Всё вернул как было: питание, приоритеты, видеокарта, Game Bar, игровой режим, лимит FPS, графика Roblox.".into()
+            "✓ Всё вернул как было — Windows и Roblox как до программы.".into()
         } else {
-            "✓ Всё вернул; лимит FPS Roblox верну, когда закроешь Roblox.".into()
+            "✓ Всё вернул; лимит FPS верну, когда закроешь Roblox.".into()
         };
         self.save();
     }
@@ -2553,9 +2553,7 @@ impl App {
             text(hdc, val, &rect(cx, cy, cx + cw - self.s(6), cy + self.s(26)), vf, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             text(hdc, name, &rect(cx, cy + self.s(25), cx + cw - self.s(6), cy + self.s(40)), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
-        let about = if i.game_about.is_empty() { String::new() } else { i.game_about.replace('\r', "").replace('\n', " ") };
         let ob = self.rbx_openg_rect();
-        text(hdc, &about, &rect(tx, gc.top + self.s(150), ob.left - self.s(12), gc.bottom - self.s(6)), f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         self.action_btn(hdc, RBXOPENG, &ob, "Открыть игру в браузере ↗", false);
 
         // ---- сервер ----
@@ -2587,7 +2585,12 @@ impl App {
         text(hdc, &line, &rect(lx, sc.top + self.s(30), rx, sc.top + self.s(50)), f.body, lc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         if self.faces_px.is_empty() {
             let r = rect(lx, sc.top + self.s(56), rx, sc.top + self.s(96));
-            text(hdc, "Аватарки игроков появятся, когда сервер найдётся.", &r, f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            let t = if i.server_state == 2 {
+                "Аватарки игроков этого сервера Roblox сейчас не прислал."
+            } else {
+                "Аватарки игроков появятся, когда сервер найдётся."
+            };
+            text(hdc, t, &r, f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         } else {
             let pitch = self.s(46);
             let fit = ((rx - lx) / pitch).max(1) as usize;
@@ -2710,14 +2713,14 @@ impl App {
         let key = &self.settings.ai_key;
         let kr = rect(self.cl(), self.s(570), self.ai_key_rect(0).left - self.s(10), self.s(602));
         let kt = if key.is_empty() {
-            "Без ключа пробую бесплатные открытые серверы. Надёжнее — бесплатный ключ: вставь его в поле и нажми «Отправить».".to_string()
+            "Работает без ключа. Если ИИ не отвечает — возьми бесплатный ключ и вставь в поле.".to_string()
         } else {
             format!("✓ Ключ {} — хранится только на этом ПК.", ai::provider_name(key))
         };
         text(hdc, &kt, &kr, f.small, if key.is_empty() { INK2() } else { GREEN }, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         if key.is_empty() {
-            self.action_btn(hdc, AI_KEY0, &self.ai_key_rect(0), "Ключ Groq — бесплатно ↗", false);
-            self.action_btn(hdc, AI_KEY0 + 1, &self.ai_key_rect(1), "Ключ Gemini — бесплатно ↗", false);
+            self.action_btn(hdc, AI_KEY0, &self.ai_key_rect(0), "Ключ Groq ↗", false);
+            self.action_btn(hdc, AI_KEY0 + 1, &self.ai_key_rect(1), "Ключ Gemini ↗", false);
         } else {
             self.action_btn(hdc, AI_KEY0 + 1, &self.ai_key_rect(1), "Убрать ключ", false);
         }
