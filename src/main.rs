@@ -137,6 +137,8 @@ struct App {
     zoom: zoom::Zoom,
     game: game::Running,
     rbx_status: String,
+    /// состояние настроек у запущенного Roblox (ок?, текст)
+    rbx_live: Option<(bool, String)>,
     ticks: u32,
     hand: HCURSOR,
     arrow: HCURSOR,
@@ -532,6 +534,7 @@ impl App {
     unsafe fn set_rbx(&mut self, f: impl FnOnce(&mut game::Rbx)) {
         f(&mut self.settings.rbx);
         self.write_rbx(true);
+        self.refresh_rbx_live();
     }
 
     /// Записать флаги Roblox. `user` — пользователь только что что-то поменял (показать результат).
@@ -556,15 +559,25 @@ impl App {
         }
     }
 
+    fn refresh_rbx_live(&mut self) {
+        let live = game::rbx_state(&self.settings.rbx, &self.game);
+        if live != self.rbx_live {
+            self.rbx_live = live;
+            self.invalidate();
+        }
+    }
+
     unsafe fn detect_game(&mut self) {
         let fg = filter::foreground_ident();
         let g = game::detect(&fg);
+        self.refresh_rbx_live();
         if g != self.game {
             let became_roblox = g.is_roblox() && !self.game.is_roblox();
             self.game = g;
             if became_roblox && self.settings.rbx != game::Rbx::default() {
                 self.write_rbx(false);
             }
+            self.refresh_rbx_live();
             self.invalidate();
         }
     }
@@ -947,14 +960,19 @@ impl App {
         self.checkbox(hdc, RLOD, &self.rchk_rect(2), "Простые модели (FPS)", r.low_detail);
         let rr = self.rreset_rect();
         self.option(hdc, RRESET, &rr, "Сбросить", false, f.small);
-        let st = if self.rbx_status.is_empty() {
-            "Только настройки из официального списка Roblox (allowlist) — их разрешено менять. Применяются после перезапуска Roblox."
-                .to_string()
+        let (st, col) = if let Some((ok, t)) = &self.rbx_live {
+            (t.clone(), if *ok { GREEN } else { RED })
+        } else if self.rbx_status.is_empty() {
+            (
+                "Только настройки из официального списка Roblox — их разрешено менять. Применяются после перезапуска Roblox. FPS выше 60 — в настройках самого Roblox."
+                    .to_string(),
+                INK2,
+            )
         } else {
-            self.rbx_status.clone()
+            (self.rbx_status.clone(), INK2)
         };
         let sr = self.r(M, 486, W - 2 * M, 56);
-        text(hdc, &st, &sr, f.small, INK2, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        text(hdc, &st, &sr, f.small, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
     unsafe fn draw(&self, hdc: HDC, cw: i32) {
@@ -1184,7 +1202,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 TIMER_UI => {
                     a.ticks = a.ticks.wrapping_add(1);
-                    if running() {
+                    // окно за игрой перерисовываем редко — чтобы не отнимать у игры ни капли
+                    if running() && (GetForegroundWindow() == hwnd || a.ticks % 10 == 0) {
                         a.invalidate();
                     }
                     if running() || a.ticks % 10 == 0 {
@@ -1384,6 +1403,7 @@ fn main() {
             zoom: zoom::Zoom::new(hinst),
             game: game::Running::default(),
             rbx_status: String::new(),
+            rbx_live: None,
             ticks: 0,
             hand,
             arrow,

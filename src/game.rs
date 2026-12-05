@@ -6,13 +6,14 @@
 //!    Roblox сам разрешает их менять через ClientAppSettings.json — это не чит и не мод клиента.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 // ---------------- какая игра запущена ----------------
@@ -63,11 +64,33 @@ pub struct Running {
     pub name: String,
     /// Полный путь к exe Roblox (если запущен) — чтобы точно найти его папку.
     pub roblox_exe: Option<PathBuf>,
+    /// Когда запущен Roblox (чтобы понять, видел ли он новые настройки).
+    pub roblox_started: Option<SystemTime>,
 }
 
 impl Running {
     pub fn is_roblox(&self) -> bool {
         self.name == "Roblox"
+    }
+}
+
+fn start_time(pid: u32) -> Option<SystemTime> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+        let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+        CloseHandle(h);
+        if ok == 0 {
+            return None;
+        }
+        let t = ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64;
+        // FILETIME — сотни наносекунд с 1601 года
+        let unix = t.checked_sub(116_444_736_000_000_000)?;
+        Some(UNIX_EPOCH + Duration::from_nanos(unix * 100))
     }
 }
 
@@ -115,8 +138,9 @@ pub fn detect(fg_exe: &str) -> Running {
     let Some((nice, pid, _)) = found.first() else {
         return Running::default();
     };
-    let roblox_exe = if *nice == "Roblox" { exe_path(*pid) } else { None };
-    Running { name: nice.to_string(), roblox_exe }
+    let (roblox_exe, roblox_started) =
+        if *nice == "Roblox" { (exe_path(*pid), start_time(*pid)) } else { (None, None) };
+    Running { name: nice.to_string(), roblox_exe, roblox_started }
 }
 
 // ---------------- цветовой фильтр (любая игра) ----------------
@@ -361,4 +385,44 @@ pub fn apply(r: &Rbx, running: Option<&Path>) -> (usize, usize) {
         }
     }
     (ok, err)
+}
+
+/// Что сейчас с настройками у ЗАПУЩЕННОГО Roblox — понятным языком.
+/// None — Roblox не запущен (тогда показываем результат последней записи).
+pub fn rbx_state(r: &Rbx, run: &Running) -> Option<(bool, String)> {
+    if !run.is_roblox() {
+        return None;
+    }
+    let Some(exe) = &run.roblox_exe else {
+        return Some((false, "Roblox запущен, но Windows не показывает, откуда — запусти автокликер от администратора.".into()));
+    };
+    let p = exe.to_string_lossy().to_lowercase();
+    if p.contains("\\windowsapps\\") || p.ends_with("windows10universal.exe") {
+        return Some((
+            false,
+            "Это Roblox из Microsoft Store — в нём настройки менять нельзя. Поставь Roblox с сайта roblox.com.".into(),
+        ));
+    }
+    let Some(dir) = exe.parent() else { return None };
+    let file = dir.join("ClientSettings").join("ClientAppSettings.json");
+    let map = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let want = desired(r);
+    let has_all = want.iter().all(|(k, v)| map.get(*k).and_then(|x| x.as_str()) == Some(v.as_str()));
+    let extra = OUR_KEYS.iter().any(|k| map.contains_key(*k) && !want.iter().any(|(w, _)| w == k));
+    if !has_all || extra {
+        return Some((false, "Настройки ещё не записаны для этого Roblox — подожди пару секунд.".into()));
+    }
+    let written = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+    match (run.roblox_started, written) {
+        (Some(st), Some(w)) if st < w => Some((
+            false,
+            "Roblox запущен ДО изменения — выйди из Roblox полностью и зайди снова, тогда применится.".into(),
+        )),
+        _ if want.is_empty() => Some((true, "Roblox запущен со своими обычными настройками.".into())),
+        _ => Some((true, "✓ Roblox запущен с этими настройками — всё применилось.".into())),
+    }
 }
