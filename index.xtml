@@ -1,0 +1,89 @@
+# ============================================================
+#  АВТОКЛИКЕР · сборка на Rust + ярлык на рабочий стол
+#  Вставь ВЕСЬ блок в PowerShell и нажми Enter. Больше ничего.
+# ============================================================
+$ErrorActionPreference = 'Continue'
+
+$dir = Join-Path $env:USERPROFILE 'AutoClicker'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$src = Join-Path $dir 'auto_clicker.rs'
+$exe = Join-Path $dir 'auto_clicker.exe'
+
+# --- исходник: UTF-8 без BOM, чтобы русский текст не покорёжился ---
+$code = @'
+__RUST_SOURCE__
+'@
+[IO.File]::WriteAllText($src, $code, (New-Object Text.UTF8Encoding($false)))
+Write-Host "[1/4] Исходник записан -> $src" -ForegroundColor Gray
+
+function Update-Path {
+  $c = Join-Path $env:USERPROFILE '.cargo\bin'
+  $m = [Environment]::GetEnvironmentVariable('Path','Machine')
+  $u = [Environment]::GetEnvironmentVariable('Path','User')
+  $env:Path = "$c;$m;$u;$env:Path"
+}
+Update-Path
+
+# --- нужен ли Rust? ---
+if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
+  Write-Host '[2/4] Rust не найден. Ставим (GNU-тулчейн, Visual Studio не нужна)...' -ForegroundColor Yellow
+  $have = $false
+  if (Get-Command winget -ErrorAction SilentlyContinue) {
+    winget install --id Rustlang.Rustup -e --accept-source-agreements --accept-package-agreements | Out-Host
+    Update-Path
+    $have = [bool](Get-Command rustc -ErrorAction SilentlyContinue)
+  }
+  if (-not $have) {
+    Write-Host '       winget недоступен - качаю rustup-init напрямую...' -ForegroundColor Yellow
+    $init = Join-Path $env:TEMP 'rustup-init.exe'
+    Invoke-WebRequest -UseBasicParsing 'https://win.rustup.rs/x86_64' -OutFile $init
+    & $init -y --default-host x86_64-pc-windows-gnu --profile minimal
+    Update-Path
+  }
+} else {
+  Write-Host '[2/4] Rust уже установлен' -ForegroundColor Gray
+}
+
+if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
+  Write-Host 'rustc не найден. Поставь Rust вручную: https://rustup.rs' -ForegroundColor Red
+  exit 1
+}
+
+# --- сборка (с автопереключением на GNU, если нет link.exe) ---
+function Build {
+  param([bool]$UseGnu)
+  if ($UseGnu) {
+    rustup set default-host x86_64-pc-windows-gnu | Out-Null
+    rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal | Out-Null
+    rustup default stable-x86_64-pc-windows-gnu | Out-Null
+  }
+  rustc --edition 2021 -O -o $exe $src
+  return ($LASTEXITCODE -eq 0)
+}
+
+Write-Host '[3/4] Компилирую...' -ForegroundColor Cyan
+if (-not (Build $false)) {
+  Write-Host '       Текущий тулчейн не смог собрать (нет link.exe?). Пробую GNU...' -ForegroundColor Yellow
+  if (-not (Build $true)) {
+    Write-Host 'Сборка не удалась. Проверь: rustc --version' -ForegroundColor Red
+    exit 1
+  }
+}
+
+# --- ярлык на рабочий стол ---
+$desktop = [Environment]::GetFolderPath('Desktop')
+$lnkPath = Join-Path $desktop 'Автокликер.lnk'
+$shell = New-Object -ComObject WScript.Shell
+$lnk = $shell.CreateShortcut($lnkPath)
+$lnk.TargetPath = $exe
+$lnk.WorkingDirectory = $dir
+$lnk.IconLocation = "$exe,0"
+$lnk.Description = 'Автокликер на Rust'
+$lnk.Save()
+
+Write-Host '[4/4] Готово!' -ForegroundColor Green
+Write-Host "       exe   : $exe"
+Write-Host "       ярлык : $lnkPath"
+Write-Host ''
+Write-Host 'Открываю. Поставь интервал, нажми [5], потом держи F6. ESC - стоп.' -ForegroundColor Green
+Start-Process $exe
