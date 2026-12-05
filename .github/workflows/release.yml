@@ -79,7 +79,7 @@ jobs:
           Start-Sleep -Seconds 4
           $p.Refresh()
           if ($p.HasExited) { Write-Host "::error::AutoClicker.exe закрылся сразу после запуска (код $($p.ExitCode))"; exit 1 }
-          $h = [W]::FindWindow("AutoClickerPaperWindow", $null)
+          $h = [W]::FindWindow("AutoClickerPaperWindow", [NullString]::Value)
           if ($h -eq [IntPtr]::Zero) { Write-Host "::error::У AutoClicker.exe нет окна"; exit 1 }
           [W]::SetForegroundWindow($h) | Out-Null
           Start-Sleep -Milliseconds 500
