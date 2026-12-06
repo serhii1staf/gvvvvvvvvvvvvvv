@@ -22,7 +22,7 @@ mod zoom;
 
 use std::cell::{Cell, RefCell};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicPtr, Ordering::Relaxed};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::*;
@@ -143,6 +143,7 @@ const TEXMAT0: u32 = 310; // 310..=317 — что меняем (пластик, 
 const TEXPAT0: u32 = 320; // 320..=327 — узор (0 — родная, 7 — своя картинка)
 const TEXBACK: u32 = 330;
 const TEXOPEN: u32 = 331;
+const TEXFIX: u32 = 332;
 const SND0: u32 = 340; // 340..=357 — звук (ряд*3 + 0 родной / 1 без звука / 2 свой файл)
 
 const TAB_CLICKER: u8 = 0;
@@ -178,6 +179,8 @@ static TEX_DONE: Mutex<Option<(String, String, Result<usize, String>)>> = Mutex:
 /// что нашлось в установленном Roblox: (картинки, звуки, как выглядят родные текстуры)
 type TexScan = (Vec<&'static str>, Vec<&'static str>, Vec<(&'static str, Img)>);
 static TEX_SCAN: Mutex<Option<TexScan>> = Mutex::new(None);
+/// графика в настройках самого Roblox (0 — авто/не знаю)
+static TEX_Q: AtomicU32 = AtomicU32::new(0);
 
 const CHIPS: [u32; 6] = [1, 10, 50, 100, 500, 1000];
 const BOOST_IDS: [u32; 9] = [BPRIO, BBG, BPOWER, BGPU, BDVR, BFPS, BGM, BWHITE, BMIN];
@@ -493,6 +496,12 @@ impl App {
     fn texback_rect(&self) -> RECT {
         self.r(CX + self.cw() - 170, 90, 170, 28)
     }
+    fn texrep_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 170 - 196, 90, 186, 28)
+    }
+    fn texfix_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 250, 158, 250, 24)
+    }
     fn texmat_rect(&self, i: usize) -> RECT {
         self.cols(8, i, 126, 30)
     }
@@ -731,6 +740,10 @@ impl App {
             }
             TAB_GFX if self.gfx_view == 1 => {
                 v.push((TEXBACK, self.texback_rect()));
+                v.push((RBXREPORT, self.texrep_rect()));
+                if self.tex_warn().is_some() {
+                    v.push((TEXFIX, self.texfix_rect()));
+                }
                 if let Some((imgs, snds, _)) = &self.tex_scan {
                     for i in 0..imgs.len().min(8) {
                         v.push((TEXMAT0 + i as u32, self.texmat_rect(i)));
@@ -1139,9 +1152,21 @@ impl App {
             XSIZE0..=272 => self.settings.xh.size = (id - XSIZE0) as u8,
             TEXOPEN => {
                 self.gfx_view = 1;
+                self.tex_msg.clear();
                 self.tex_rescan();
             }
             TEXBACK => self.gfx_view = 0,
+            TEXFIX => {
+                let q = TEX_Q.load(Relaxed);
+                if self.settings.rbx.quality == 1 || (self.settings.rbx.quality == 0 && (1..=3).contains(&q)) {
+                    self.settings.rbx.quality = 2;
+                }
+                if self.settings.rbx.textures == 1 {
+                    self.settings.rbx.textures = 0;
+                }
+                self.write_rbx(true);
+                self.tex_msg = "✓ Графика Roblox: «Сред» — на ней текстуры материалов рисуются. Перезапусти Roblox (красная кнопка на «Графике»).".into();
+            }
             TEXMAT0..=317 => {
                 if let Some(t) = self.tex_scan.as_ref().and_then(|(imgs, _, _)| imgs.get((id - TEXMAT0) as usize).copied()) {
                     self.tex_target = t;
@@ -1690,6 +1715,7 @@ impl App {
                     }
                 }
             }
+            TEX_Q.store(rbxset::saved_quality().unwrap_or(0), Relaxed);
             if let Ok(mut g) = TEX_SCAN.lock() {
                 *g = Some((imgs, snds, prev));
             }
@@ -2807,9 +2833,16 @@ impl App {
             let t = if self.tex_src(id).is_some() { format!("{n} ✓") } else { n.to_string() };
             self.option(hdc, TEXMAT0 + i as u32, &self.texmat_rect(i), &t, self.tex_target == *id, f.small);
         }
-        let hint = rbxtex::target(self.tex_target).map(|t| t.hint).unwrap_or("");
-        if !hint.is_empty() {
-            text(hdc, hint, &self.row(160, 20), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        self.option(hdc, RBXREPORT, &self.texrep_rect(), "Отчёт: что в файлах", false, f.small);
+        if let Some(w) = self.tex_warn() {
+            let fr = self.texfix_rect();
+            text(hdc, &w, &rect(self.cl(), fr.top, fr.left - self.s(8), fr.bottom), f.small, RED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            self.action_btn(hdc, TEXFIX, &fr, "Включить текстуры (Сред)", true);
+        } else {
+            let hint = rbxtex::target(self.tex_target).map(|t| t.hint).unwrap_or("");
+            if !hint.is_empty() {
+                text(hdc, hint, &self.row(160, 20), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
         }
         if !imgs.is_empty() {
             let cur = self.tex_pat_of(self.tex_target);
@@ -2866,6 +2899,18 @@ impl App {
             512,
             72,
         );
+    }
+
+    /// Почему текстуры могут быть не видны в игре (графика на минимуме).
+    fn tex_warn(&self) -> Option<String> {
+        let q = TEX_Q.load(Relaxed);
+        if self.settings.rbx.quality == 1 {
+            Some("Графика «Мин» (или «Максимум FPS») — на минимуме Roblox вообще не рисует текстуры!".into())
+        } else if self.settings.rbx.quality == 0 && (1..=3).contains(&q) {
+            Some(format!("В Roblox графика {q} из 10 — на такой Roblox не рисует текстуры материалов!"))
+        } else {
+            None
+        }
     }
 
     fn has_orig(&self) -> bool {
@@ -4115,6 +4160,13 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--rbx-report" {
         let _ = std::fs::write(&args[2], rbxinfo::report());
+        return;
+    }
+    if args.len() >= 4 && args[1] == "--dds-png" {
+        // проверка в CI: как выглядит файл текстуры, который увидит Roblox
+        if let Some(png) = rbxtex::dds_png(&args[2]) {
+            let _ = std::fs::write(&args[3], png);
+        }
         return;
     }
     if args.len() >= 3 && args[1] == "--ai-test" {
