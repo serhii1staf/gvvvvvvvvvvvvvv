@@ -118,6 +118,13 @@ jobs:
             "$(Ts 1),0.000000,1a2b,6 [FLog::Network] UDMUX Address = 128.116.44.100, Port = 55001 | RCC Server Address = 10.1.1.1, Port = 1234",
             "$(Ts 5),0.000000,1a2b,6 [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:1818, universeid:0, userid:1"
           ))
+          # логи обработчика вылетов (как у пользователя): тоже «_Player_», новее настоящего — их надо пропустить
+          foreach ($c in 'CR001', 'CR002', 'CR003', 'CR004') {
+            [IO.File]::WriteAllLines((Join-Path $rblogs "0.650.0.6500000_20261205T100000Z_Player_${c}_CrashHandler_last.log"), [string[]]@(
+              "$(Ts 2),0.000000,1a2b,6 [FLog::CrashReportLog] Crash handler started",
+              "$(Ts 3),0.000000,1a2b,6 [FLog::CrashReportLog] Waiting"
+            ))
+          }
           # настройки самого Roblox (Esc → Настройки) — для проверки «Снять лимит FPS»
           $gbs = Join-Path $env:LOCALAPPDATA 'Roblox\GlobalBasicSettings_13.xml'
           [IO.File]::WriteAllText($gbs, '<roblox version="4"><Item class="UserGameSettings" referent="RBX0"><Properties><int name="FramerateCap">-1</int><token name="SavedQualityLevel">0</token></Properties></Item></roblox>')

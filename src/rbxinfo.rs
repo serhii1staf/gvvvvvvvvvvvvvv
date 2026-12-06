@@ -247,6 +247,25 @@ fn file_time(p: &PathBuf) -> std::time::SystemTime {
     a.max(b).unwrap_or(std::time::UNIX_EPOCH)
 }
 
+/// Время запуска из имени лога: "2.749.0.1425_20261206T012845Z_Player_1FE7A_last.log" → 20261206T012845Z.
+fn name_time(name: &str) -> std::time::SystemTime {
+    for part in name.split('_') {
+        let b = part.as_bytes();
+        if b.len() == 16 && b[8] == b'T' && b[15] == b'Z' && part[..8].bytes().all(|c| c.is_ascii_digit()) {
+            let iso = format!("{}-{}-{}T{}:{}:{}Z", &part[0..4], &part[4..6], &part[6..8], &part[9..11], &part[11..13], &part[13..15]);
+            if let Some(e) = epoch_of(&iso) {
+                return std::time::UNIX_EPOCH + Duration::from_secs(e);
+            }
+        }
+    }
+    std::time::UNIX_EPOCH
+}
+
+/// Лог обработчика вылетов (…_Player_XXXX_CrashHandler_last.log) — в нём игры нет, пропускаем.
+fn is_crash_log(name: &str) -> bool {
+    name.contains("crashhandler") || name.contains("crash_handler")
+}
+
 /// Логи игрока, новые первыми.
 fn player_logs() -> Vec<PathBuf> {
     let mut v: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
@@ -254,11 +273,12 @@ fn player_logs() -> Vec<PathBuf> {
         let Ok(rd) = std::fs::read_dir(dir) else { continue };
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_lowercase();
-            if !n.ends_with(".log") || !(store || n.contains("player")) {
+            if !n.ends_with(".log") || !(store || n.contains("player")) || is_crash_log(&n) {
                 continue;
             }
             let p = e.path();
-            v.push((file_time(&p), p));
+            // Windows обновляет время изменения открытого лога с опозданием — учитываем и время из имени
+            v.push((file_time(&p).max(name_time(&n)), p));
         }
     }
     v.sort_by(|a, b| b.0.cmp(&a.0));
@@ -487,7 +507,13 @@ pub fn report() -> String {
         let _ = writeln!(o, "  {} (Store: {store}) файлов: {}\r", d.display(), n.map_or("папки нет".into(), |n| n.to_string()));
     }
     let logs = player_logs();
-    let _ = writeln!(o, "\r\nСвежие логи игрока (всего {}):\r", logs.len());
+    let crash = logs_dirs()
+        .iter()
+        .filter_map(|(d, _)| std::fs::read_dir(d).ok())
+        .flat_map(|r| r.flatten())
+        .filter(|e| is_crash_log(&e.file_name().to_string_lossy().to_lowercase()))
+        .count();
+    let _ = writeln!(o, "\r\nСвежие логи игрока (всего {}, логи вылетов CrashHandler пропущены: {crash}):\r", logs.len());
     for (k, p) in logs.iter().take(6).enumerate() {
         let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         let age = now.duration_since(file_time(p)).map(|d| d.as_secs()).unwrap_or(0);
