@@ -78,7 +78,8 @@ fn live(now: bool, f: impl FnOnce(&mut Live)) {
     }
     let paint = now
         || LAST_PAINT.lock().map_or(true, |mut t| {
-            let go = t.is_none_or(|x| x.elapsed() >= Duration::from_millis(80));
+            // перерисовка окна — не чаще ~6 раз в секунду (окно тяжёлое, иначе лагает)
+            let go = t.is_none_or(|x| x.elapsed() >= Duration::from_millis(160));
             if go {
                 *t = Some(Instant::now());
             }
@@ -116,6 +117,13 @@ pub fn start(cfg: ai::Cfg, files: Vec<PathBuf>, idea: String) {
         *g = Some(Live { stage: "Открываю записи…".into(), ..Default::default() });
     }
     let _ = std::thread::Builder::new().name("montage".into()).spawn(move || {
+        // пониженный приоритет: монтаж не должен отнимать время у игры и окна
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
         match run(&cfg, &files, &idea) {
             Ok(p) => {
                 let name = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
@@ -288,7 +296,12 @@ fn ask(cfg: &ai::Cfg, system: &str, user: &str, images: &[Vec<u8>], max_tokens: 
 const SEE: &str = "Ты — монтажёр игровых видео. Тебе дают кадры из записи игры (чаще всего Roblox, часто шутеры). \
 По каждому кадру определи, что происходит. Смотри на ленту убийств (kill feed, обычно справа сверху), надписи вроде \
 «Eliminated», «Killed», «You killed», «+100», «Headshot», «Victory», экран смерти, «You died», «Respawn», камеру на \
-убийце, попадания, взрывы, стрельбу, прицеливание, меню и загрузку. Ответь ТОЛЬКО JSON-массивом без пояснений: \
+убийце, попадания, взрывы, стрельбу, прицеливание, меню и загрузку. ВАЖНО: kill — только если убил САМ игрок, \
+который записывал (надпись по центру/снизу экрана: «Eliminated», «You killed», «+100», «Headshot», маркер попадания, \
+или в ленте его ник слева). Строчка в ленте про ЧУЖОЕ убийство — это other. death — убили самого игрока (экран \
+смерти, «You died», «Killed by», серый/красный экран, камера показывает убийцу, обратный отсчёт возрождения). \
+В note пиши только то, что точно видно; не выдумывай технику, оружие и предметы. \
+Ответь ТОЛЬКО JSON-массивом без пояснений: \
 [{\"i\": номер кадра, \"event\": \"kill|death|fight|shoot|explosion|win|menu|walk|other\", \"score\": 0-10 (насколько \
 момент зрелищный для монтажа), \"note\": \"3–8 слов по-русски, что видно (если есть надпись — процитируй)\"}]";
 
@@ -304,7 +317,10 @@ const PLAN: &str = "Ты — профессиональный монтажёр �
 zoom — резкий наезд камеры в момент focus (хорошо для убийств), replay — повтор лучшего момента (не больше 2 на \
 ролик); flash — перед эффектными моментами, fade — смена сцены, cut — обычная склейка; подписи короткие и живые, \
 не на каждом куске, СТРОГО на том языке, на котором написана идея пользователя (любой язык); общая длина — как \
-просит пользователь, иначе 20–60 с (если моментов много — до 90 с); меню, загрузку и долгий экран смерти не бери; \
+просит пользователь, иначе 20–60 с (если моментов много — до 90 с); меню, загрузку и экран смерти не бери; \
+моменты, где УБИВАЮТ игрока (death), НЕ бери вообще, если пользователь сам не просит смерти/фейлы — заканчивай кусок \
+до смерти; подписи и outro — только если пользователь просит текст, иначе пусто; в подписях только факты из списка \
+моментов (убийство, серия, победа) — НЕ выдумывай технику, оружие, предметы; никаких «подпишись», «лайк», «канал»; \
 порядок — по времени, если идея не просит другого; куски НЕ должны пересекаться (если убийства идут подряд — \
 один кусок на серию или куски встык: конец одного = начало следующего).";
 
@@ -360,7 +376,11 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
     });
     let mut scans: Vec<Scan> = Vec::with_capacity(shots.len());
     for (k, &(fi, t)) in shots.iter().enumerate() {
-        let Ok(img) = clipedit::thumb_w(&opened[fi], (t * TICKS as f64) as i64, 320) else { continue };
+        // кадры достаёт видеокарта — делаем паузу (половину времени кадра), чтобы окно, плеер и игра не лагали
+        let t_frame = Instant::now();
+        let got = clipedit::thumb_w(&opened[fi], (t * TICKS as f64) as i64, 320);
+        std::thread::sleep((t_frame.elapsed() / 2).clamp(Duration::from_millis(4), Duration::from_millis(60)));
+        let Ok(img) = got else { continue };
         let sig = region(&img, 0.0, 0.0, 1.0, 1.0, 48, 27);
         let bright = sig.iter().map(|v| *v as f32).sum::<f32>() / sig.len().max(1) as f32;
         let sc = Scan {
@@ -559,7 +579,9 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
         let s = &scans[i];
         let near = |m: &Moment| m.file == s.file && (m.t - s.t).abs() < 1.2;
         if spike[i] && !seen.iter().any(|m| near(m)) {
-            moments.push(Moment { file: s.file, t: s.t, event: "hud".into(), score: 6, note: "изменилась лента/надпись".into() });
+            // ИИ кадры смотрел, а убийства тут не нашёл — скорее всего, в ленте чужое убийство: не главный момент
+            let (score, what) = if seen.is_empty() { (6, "изменилась лента/надпись") } else { (4, "изменилась лента (может быть чужое убийство)") };
+            moments.push(Moment { file: s.file, t: s.t, event: "hud".into(), score, note: what.into() });
         }
     }
     // пики движения (локальные максимумы), если моментов мало
@@ -602,7 +624,18 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
             }
         }
     }
-    let moments = merged;
+    let mut moments = merged;
+    // чего хочет пользователь: смерти — только если сам просит; подписи и концовку — только если просит текст
+    let low = idea.to_lowercase();
+    let has = |ws: &[&str]| ws.iter().any(|w| low.contains(w));
+    let want_deaths = has(&["смерт", "умира", "умер", "умру", "убивают меня", "меня убива", "death", "die", "dying", "фейл", "fail", "провал"]);
+    let want_text = has(&["подпис", "текст", "надпис", "титр", "caption", "text", "subtit"]);
+    let want_outro = want_text || has(&["в конце", "концовк", "outro", "финал"]);
+    if !want_deaths {
+        // изменение ленты рядом со смертью — это строчка «тебя убили», а не твоё убийство
+        let dt: Vec<(usize, f64)> = moments.iter().filter(|m| m.event == "death").map(|m| (m.file, m.t)).collect();
+        moments.retain(|m| !(m.event == "hud" && dt.iter().any(|(f, t)| *f == m.file && (m.t - t).abs() < 2.0)));
+    }
     let kills = moments.iter().filter(|m| m.event == "kill").count();
     let deaths = moments.iter().filter(|m| m.event == "death").count();
     note(format!(
@@ -663,6 +696,33 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
     let added = complete_plan(&mut plan, &moments, &durs);
     if added > 0 {
         note(format!("ИИ пропустил {added} ярких момент(а) — добавил их сам."));
+    }
+    if !want_deaths {
+        let gone = drop_deaths(&mut plan, &moments);
+        if plan.segs.is_empty() {
+            plan = auto_plan(&moments, &durs);
+            complete_plan(&mut plan, &moments, &durs);
+            drop_deaths(&mut plan, &moments);
+        }
+        if gone > 0 {
+            note(format!("Убрал куски, где убивают тебя ({gone}) — в ролике только твои моменты."));
+        }
+    }
+    // подписи и концовка — только по просьбе; никаких «подпишись на канал»
+    let spam = |t: &str| {
+        let l = t.to_lowercase();
+        ["подпиш", "subscribe", "лайк", "like", "канал", "channel"].iter().any(|w| l.contains(w))
+    };
+    if !want_text || spam(&plan.subtitle) {
+        plan.subtitle.clear();
+    }
+    if !want_outro || spam(&plan.outro) {
+        plan.outro.clear();
+    }
+    for s in plan.segs.iter_mut() {
+        if !want_text || spam(&s.caption) {
+            s.caption.clear();
+        }
     }
     if plan.segs.is_empty() {
         return Err("не нашлось кусков для ролика".into());
@@ -791,18 +851,14 @@ fn parse_plan(t: &str, durs: &[f64]) -> Option<Plan> {
 
 /// Запасной план без ИИ: куски вокруг лучших моментов.
 fn auto_plan(moments: &[Moment], durs: &[f64]) -> Plan {
-    let mut best: Vec<&Moment> = moments.iter().filter(|m| m.event != "death" || m.score >= 7).collect();
+    let mut best: Vec<&Moment> = moments.iter().filter(|m| m.event != "death").collect();
     if best.is_empty() {
         best = moments.iter().collect();
     }
     let mut segs: Vec<Seg> = Vec::new();
     for m in best {
         let (a, b) = ((m.t - 2.5).max(0.0), (m.t + 1.5).min(durs[m.file]));
-        let caption = match m.event.as_str() {
-            "kill" => "Минус один!".to_string(),
-            "win" => "Победа!".to_string(),
-            _ => String::new(),
-        };
+        let caption = String::new();
         let strong = matches!(m.event.as_str(), "kill" | "hud");
         segs.push(Seg {
             file: m.file,
@@ -818,6 +874,50 @@ fn auto_plan(moments: &[Moment], durs: &[f64]) -> Plan {
     let mut p = Plan { title: "ХАЙЛАЙТЫ".into(), subtitle: String::new(), segs, outro: String::new() };
     merge(&mut p.segs);
     p
+}
+
+/// Убрать из плана смерти игрока: кусок с убийствами до смерти обрезается перед ней, с убийствами после —
+/// начинается после неё; кусок только со смертью выбрасывается. Возвращает, сколько кусков изменено/убрано.
+fn drop_deaths(plan: &mut Plan, moments: &[Moment]) -> usize {
+    let is_kill = |m: &Moment| m.event == "kill" || m.event == "win" || (m.event == "hud" && m.score >= 6);
+    let mut changed = 0;
+    plan.segs.retain_mut(|s| {
+        let d = moments
+            .iter()
+            .filter(|m| m.file == s.file && m.event == "death" && m.t >= s.a - 0.2 && m.t <= s.b + 0.5)
+            .map(|m| m.t)
+            .fold(f64::INFINITY, f64::min);
+        if !d.is_finite() {
+            return true;
+        }
+        changed += 1;
+        let before = moments.iter().any(|m| m.file == s.file && is_kill(m) && m.t >= s.a && m.t < d - 0.3);
+        let after = moments
+            .iter()
+            .filter(|m| m.file == s.file && is_kill(m) && m.t > d + 0.3 && m.t <= s.b)
+            .map(|m| m.t)
+            .fold(f64::INFINITY, f64::min);
+        if before && d - 0.5 - s.a >= 1.2 {
+            s.b = s.b.min(d - 0.5);
+        } else if after.is_finite() && s.b - (after - 2.5).max(d + 0.8) >= 1.2 {
+            s.a = s.a.max((after - 2.5).max(d + 0.8));
+        } else {
+            return false;
+        }
+        let (a, b) = (s.a, s.b);
+        s.hits.retain(|h| *h > a && *h < b - 0.2);
+        if s.focus.is_some_and(|f| f <= a || f >= b) {
+            s.focus = s.hits.first().copied();
+        }
+        if s.effect == "replay" && s.focus.is_none() {
+            s.effect = "zoom".into();
+        }
+        if s.effect != "none" && s.hits.is_empty() && s.focus.is_none() {
+            s.effect = "none".into();
+        }
+        true
+    });
+    changed
 }
 
 /// Склеить пересекающиеся куски одной записи (план по времени).

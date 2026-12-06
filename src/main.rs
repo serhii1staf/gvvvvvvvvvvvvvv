@@ -137,6 +137,8 @@ const KB_ADD: u32 = 473;
 const KB_KEY0: u32 = 474; // 474..=479 — сменить клавишу
 const KB_BTN0: u32 = 480; // 480..=497 — кнопка мыши (ряд*3 + 0 левая / 1 правая / 2 средняя)
 const KB_DEL0: u32 = 500; // 500..=505 — убрать
+/// кнопки ряда → действие: «Клавиша» (повтор), ЛКМ, ПКМ
+const KB_ACTS: [u8; 3] = [keyclick::KEY, 0, 1];
 const KB_DEL_END: u32 = KB_DEL0 + keyclick::MAX as u32 - 1;
 const KB_KEY_END: u32 = KB_KEY0 + keyclick::MAX as u32 - 1;
 const KB_BTN_END: u32 = KB_BTN0 + 3 * keyclick::MAX as u32 - 1;
@@ -653,16 +655,16 @@ impl App {
         204 + i as i32 * 44
     }
     fn kb_key_rect(&self, i: usize) -> RECT {
-        self.r(CX, self.kb_y(i), 160, 38)
+        self.r(CX, self.kb_y(i), 150, 38)
     }
     fn kb_btn_rect(&self, i: usize, b: usize) -> RECT {
-        self.r(CX + 168 + b as i32 * 68, self.kb_y(i), 62, 38)
+        self.r(CX + 158 + b as i32 * 80, self.kb_y(i), 74, 38)
     }
     fn kb_ms_rect(&self, i: usize) -> RECT {
-        self.r(CX + 376, self.kb_y(i), 120, 38)
+        self.r(CX + 400, self.kb_y(i), 116, 38)
     }
     fn kb_rate_rect(&self, i: usize) -> RECT {
-        self.r(CX + 508, self.kb_y(i), self.cw() - 508 - 50, 38)
+        self.r(CX + 526, self.kb_y(i), self.cw() - 526 - 50, 38)
     }
     fn kb_del_rect(&self, i: usize) -> RECT {
         self.r(CX + self.cw() - 40, self.kb_y(i), 40, 38)
@@ -1404,8 +1406,14 @@ impl App {
             KB_BTN0..=KB_BTN_END => {
                 let i = ((id - KB_BTN0) / 3) as usize;
                 if i < self.kb.len() {
-                    self.kb[i].button = ((id - KB_BTN0) % 3) as u8;
-                    self.kb_apply(false);
+                    let act = KB_ACTS[((id - KB_BTN0) % 3) as usize];
+                    if act == keyclick::KEY && keyclick::is_mouse(self.kb[i].vk) {
+                        self.kb_msg = "Кнопку мыши повторять как клавишу нельзя — для неё только ЛКМ / ПКМ".into();
+                    } else {
+                        self.kb[i].button = act;
+                        self.kb_msg.clear();
+                        self.kb_apply(false);
+                    }
                 }
             }
             KB_DEL0..=KB_DEL_END => {
@@ -3257,21 +3265,23 @@ impl App {
                     if i < self.kb.len() {
                         if self.kb.iter().enumerate().any(|(j, b)| j != i && b.vk == vk) {
                             self.kb_msg = format!("{} уже назначена — выбери другую клавишу", keys::name(vk));
-                        } else if vk == SHARED.hotkey.load(Relaxed) {
-                            self.kb_msg = format!("{} — это клавиша вкл/выкл кликера, выбери другую", keys::name(vk));
+                        } else if vk == SHARED.hotkey.load(Relaxed) || vk == self.rec_vk(0) || vk == self.rec_vk(1) {
+                            self.kb_msg = format!("{} — уже клавиша кликера или записи, выбери другую", keys::name(vk));
                         } else {
                             self.kb[i].vk = vk;
+                            if keyclick::is_mouse(vk) && self.kb[i].button == keyclick::KEY {
+                                self.kb[i].button = 0;
+                            }
                             if !keyclick::ON.load(Relaxed) {
                                 keyclick::ON.store(true, Relaxed);
                                 self.settings.set_x("kb_on", "1");
                             }
                             let b = self.kb[i];
-                            self.kb_msg = format!(
-                                "✓ Держишь {} — кликает {} каждые {} мс",
-                                keys::name(vk),
-                                keyclick::button_name(b.button),
-                                b.ms
-                            );
+                            self.kb_msg = if b.button == keyclick::KEY {
+                                format!("✓ Держишь {} — программа сама жмёт её каждые {} мс", keys::name(vk), b.ms)
+                            } else {
+                                format!("✓ Держишь {} — кликает {} каждые {} мс", keys::name(vk), keyclick::button_name(b.button), b.ms)
+                            };
                             self.kb_apply(false);
                         }
                     }
@@ -3780,7 +3790,7 @@ impl App {
         let t1 = rect(dx + self.s(18), kr.top, dx + self.s(200), kr.bottom);
         text(hdc, "Клики на клавишах", &t1, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         let sum = if self.kb.iter().all(|b| b.vk == 0) {
-            "держишь клавишу — программа кликает мышью сама".to_string()
+            "держишь клавишу — программа сама жмёт её (или кликает мышью)".to_string()
         } else {
             let list = self
                 .kb
@@ -3803,11 +3813,11 @@ impl App {
         self.label(hdc, "КЛИКИ НА КЛАВИШАХ", 96);
         self.option(hdc, KB_BACK, &self.kb_back_rect(), "‹  Назад к кликеру", false, f.small);
         let on = keyclick::ON.load(Relaxed);
-        self.checkbox(hdc, KB_ON, &self.kb_on_rect(), "Включено: держу клавишу — программа сама кликает мышью", on);
+        self.checkbox(hdc, KB_ON, &self.kb_on_rect(), "Включено: держу клавишу — программа сама жмёт её снова и снова", on);
         self.note(
             hdc,
-            "Назначь клавиши, которыми пользуешься в игре, и задержку между кликами в мс. Пока держишь клавишу, \
-             программа кликает выбранной кнопкой мыши — самому жать ЛКМ / ПКМ не надо. Сама клавиша работает в игре как обычно.",
+            "«Клавиша» — держишь, а программа сама быстро нажимает её с твоей задержкой: прыжки на пробеле, наклоны на Q / E — \
+             больше не надо долбить самому. «ЛКМ» / «ПКМ» — вместо этого кликает мышью, пока держишь клавишу.",
             156,
             40,
         );
@@ -3830,8 +3840,9 @@ impl App {
                 let fnt = if b.vk == 0 { f.small } else { f.body_b };
                 text(hdc, &t, &kr, fnt, c, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
-            for (j, t) in ["ЛКМ", "ПКМ", "СКМ"].iter().enumerate() {
-                self.option(hdc, KB_BTN0 + (i * 3 + j) as u32, &self.kb_btn_rect(i, j), t, b.button == j as u8, f.body);
+            for (j, t) in ["Клавиша", "ЛКМ", "ПКМ"].iter().enumerate() {
+                let sel = b.button == KB_ACTS[j];
+                self.option(hdc, KB_BTN0 + (i * 3 + j) as u32, &self.kb_btn_rect(i, j), t, sel, f.body);
             }
             let mr = self.kb_ms_rect(i);
             card(hdc, &mr, CARD(), INK(), self.s(3));
@@ -3839,10 +3850,11 @@ impl App {
             text(hdc, "мс", &unit, f.body_b, INK2(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             let per = 1000.0 / b.ms.max(1) as f64;
             let rate = if per >= 10.0 { format!("{}", per.round() as u64) } else { format!("{:.1}", per).replace('.', ",") };
-            let info = if gc && per > cap {
+            let key_mode = b.button == keyclick::KEY;
+            let info = if (gc || key_mode) && per > cap {
                 format!("≈ {rate}/с, игра примет до ~{}", cap as u32)
             } else {
-                format!("≈ {rate} {} в секунду", if per >= 5.0 || per < 1.0 { "кликов" } else { "клика" })
+                format!("≈ {rate} {} в секунду", if key_mode { "нажатий" } else { "кликов" })
             };
             text(hdc, &info, &self.kb_rate_rect(i), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             self.option(hdc, KB_DEL0 + i as u32, &self.kb_del_rect(i), "×", false, f.body_b);
@@ -3855,23 +3867,25 @@ impl App {
         let status = if !self.kb_msg.is_empty() {
             self.kb_msg.clone()
         } else if n == 0 {
-            "Нажми «Добавить», потом клавишу (или боковую кнопку мыши), выбери кнопку мыши и впиши задержку.".to_string()
+            "Нажми «Добавить», потом нужную клавишу (например, пробел), и впиши задержку в мс.".to_string()
+        } else if !keyclick::HOOK_OK.load(Relaxed) && self.kb.iter().any(|b| b.button == keyclick::KEY) {
+            "Windows не дала следить за клавиатурой — режим «Клавиша» не работает (ЛКМ / ПКМ работают).".to_string()
         } else if !on {
             "Выключено — поставь галочку сверху.".to_string()
         } else if active != 0 {
             let c = keyclick::CLICKS.load(Relaxed);
-            format!("Кликает: держишь {} · всего {} {}", keys::name(active), group(c), plural(c, "клик", "клика", "кликов"))
+            format!("Работает: держишь {} · всего {} {}", keys::name(active), group(c), plural(c, "нажатие", "нажатия", "нажатий"))
         } else {
-            "Готово: держи назначенную клавишу в игре — пойдут клики.".to_string()
+            "Готово: держи назначенную клавишу в игре.".to_string()
         };
         let sr = self.row(474, 20);
         let sc = if active != 0 && on { RED } else { INK() };
         text(hdc, &status, &sr, f.body_b, sc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         self.note(
             hdc,
-            "Работает в любой игре и программе (кроме окна автокликера), даже когда кликер выключен. \
-             «Только в игре» и пауза, когда виден курсор (вкладка «Где»), действуют и здесь. «Игровые клики» и «Турбо» — \
-             как на главной странице. Кнопку мыши, которую ты держишь сам, программа не трогает.",
+            "Отпустил клавишу — сразу стоп. Работает, даже когда кликер выключен, но не в окне автокликера; «Только в игре» \
+             и пауза, когда виден курсор (вкладка «Где»), действуют и здесь. Игра видит нажатие, если оно длится хотя бы кадр, \
+             поэтому обычно примет до ~25 в секунду («Турбо» — до ~60).",
             502,
             60,
         );
@@ -3881,7 +3895,8 @@ impl App {
     unsafe fn kb_apply(&mut self, refill: bool) {
         keyclick::set(&self.kb);
         let s = keyclick::format(&self.kb);
-        self.settings.set_x("kb", &s);
+        self.settings.set_x("kb2", if s.is_empty() { "-" } else { &s });
+        self.settings.set_x("kb", "");
         self.save();
         if refill {
             self.kb_fill();
@@ -6111,7 +6126,7 @@ impl App {
         } else if keyclick::ON.load(Relaxed) && self.kb.iter().any(|b| b.vk != 0) {
             match keyclick::ACTIVE.load(Relaxed) {
                 0 => "Выключено · клики на клавишах готовы".to_string(),
-                vk => format!("Клики на клавише {} · кликает", keys::name(vk)),
+                vk => format!("Клики на клавишах · работает {}", keys::name(vk)),
             }
         } else {
             "Выключено".to_string()
@@ -6828,7 +6843,16 @@ fn main() {
         let kcue = wide("нажми сюда и Ctrl+V — вставь ключ");
         SendMessageW(ai_key_edit, 0x1501 /* EM_SETCUEBANNER */, 1, kcue.as_ptr() as isize);
 
-        let kb_list = keyclick::parse(settings.x("kb"));
+        // «kb2» — с режимом «Клавиша» (повтор); старый список «kb» (только клики мышью) переводим в повтор
+        let kb_list = if settings.x("kb2").is_empty() {
+            let mut v = keyclick::parse(settings.x("kb"));
+            for b in v.iter_mut().filter(|b| !keyclick::is_mouse(b.vk)) {
+                b.button = keyclick::KEY;
+            }
+            v
+        } else {
+            keyclick::parse(settings.x("kb2"))
+        };
         let boxed = Box::new(App {
             hwnd,
             edit,

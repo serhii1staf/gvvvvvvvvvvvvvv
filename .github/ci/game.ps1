@@ -19,7 +19,8 @@ $lbl.Text = "+`nклики: 0"
 $script:n = 0      # клики по сообщениям окна (как видит обычная программа)
 $script:p = 0      # клики, замеченные опросом раз в кадр (как видят игры: Roblox, Unity…)
 $script:was = $false
-function Save { [IO.File]::WriteAllText($Out, "$($script:n);$($script:p)") }
+$script:k = 0      # нажатия клавиш (KeyDown), для теста «Клики на клавишах» (повтор клавиши)
+function Save { [IO.File]::WriteAllText($Out, "$($script:n);$($script:p);$($script:k)") }
 Save
 $t = New-Object Windows.Forms.Timer
 $t.Interval = 16
@@ -37,6 +38,8 @@ $lbl.Add_MouseDown({
     Save
   }
 })
+$f.KeyPreview = $true
+$f.Add_KeyDown({ $script:k++; Save })
 $f.Controls.Add($lbl)
 if ($Anim) {
   # для теста записи: картинка всё время меняется (как в настоящей игре) + «лента убийств»

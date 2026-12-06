@@ -429,8 +429,9 @@ jobs:
             Tab 0
             Start-Sleep -Milliseconds 300
 
-            # ---- 5б. клики на клавишах: держу Q -> программа сама кликает ЛКМ (задержка 60 мс) ----
+            # ---- 5б. клики на клавишах: держу Q -> программа сама повторяет Q (60 мс), потом режим «ЛКМ» ----
             try {
+              function GameKeys { [int]((Get-Content $cnt -Raw).Split(';')[2]) }
               ClickApp 610 570               # «Клики на клавишах — Настроить»
               Start-Sleep -Milliseconds 300
               ClickApp 382 221               # «+ Добавить первую клавишу» -> сразу ждёт клавишу
@@ -446,16 +447,36 @@ jobs:
               Start-Sleep -Milliseconds 200
               AppShot "docs/screenshot-keys.png"
               $ini = Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw
-              if ($ini -notmatch 'x_kb=81:0:60') { Write-Host "::error::Клики на клавишах: настройка не сохранилась: $((($ini -split "`r?`n") | Where-Object { $_ -like 'x_kb*' }) -join ' ')"; exit 1 }
+              if ($ini -notmatch 'x_kb2=81:3:60') { Write-Host "::error::Клики на клавишах: настройка не сохранилась: $((($ini -split "`r?`n") | Where-Object { $_ -like 'x_kb*' }) -join ' ')"; exit 1 }
+              # режим «Клавиша»: держу Q — игра получает много отдельных нажатий Q, а не одно
               GameFront
               [W]::SetCursorPos($gcx, $gcy) | Out-Null
               ClickAt $gcx $gcy              # активировать «игру»
               Start-Sleep -Milliseconds 300
-              $k0 = GameClicks; $kp0 = GamePolled
+              $q0 = GameKeys; $m0 = GameClicks
               [W]::keybd_event(0x51, 0, 0, [UIntPtr]::Zero)      # держу Q
               Start-Sleep -Milliseconds 1500
               AppShot "docs/screenshot-keys-live.png"
               [W]::keybd_event(0x51, 0, 2, [UIntPtr]::Zero)      # отпустил
+              Start-Sleep -Milliseconds 400
+              $q1 = GameKeys; $m1 = GameClicks
+              Start-Sleep -Milliseconds 600
+              $q2 = GameKeys
+              if (([W]::GetAsyncKeyState(0x51) -band 0x8000) -ne 0) { Write-Host "::error::Клики на клавишах: Q осталась зажатой"; exit 1 }
+              if (($q1 - $q0) -lt 12) { Write-Host "::error::Повтор клавиши: за 1,5 с держания Q игра получила мало нажатий: $($q1 - $q0)"; exit 1 }
+              if ($m1 -ne $m0) { Write-Host "::error::Повтор клавиши: в режиме «Клавиша» прилетели клики мышью ($($m1 - $m0))"; exit 1 }
+              if ($q2 -ne $q1) { Write-Host "::error::Повтор клавиши: после отпускания Q нажатия продолжились ($($q2 - $q1))"; exit 1 }
+              Write-Host "::warning::Повтор клавиши: держал Q 1,5 с — игра получила $($q1 - $q0) отдельных нажатий Q, кликов мышью 0, после отпускания — стоп"
+              # режим «ЛКМ»: держу Q — клики мышью
+              ClickApp 537 223               # «ЛКМ» в первой строке
+              Start-Sleep -Milliseconds 300
+              GameFront
+              ClickAt $gcx $gcy
+              Start-Sleep -Milliseconds 300
+              $k0 = GameClicks; $kp0 = GamePolled
+              [W]::keybd_event(0x51, 0, 0, [UIntPtr]::Zero)
+              Start-Sleep -Milliseconds 1500
+              [W]::keybd_event(0x51, 0, 2, [UIntPtr]::Zero)
               Start-Sleep -Milliseconds 400
               $k1 = GameClicks; $kp1 = GamePolled
               Start-Sleep -Milliseconds 600
@@ -464,18 +485,20 @@ jobs:
               if (($k1 - $k0) -lt 12) { Write-Host "::error::Клики на клавишах: за 1,5 с держания Q до игры дошло мало кликов: $($k1 - $k0)"; exit 1 }
               if (($kp1 - $kp0) -lt 10) { Write-Host "::error::Клики на клавишах: опрос раз в кадр заметил мало кликов: $($kp1 - $kp0)"; exit 1 }
               if ($k2 -ne $k1) { Write-Host "::error::Клики на клавишах: после отпускания Q клики продолжились ($($k2 - $k1))"; exit 1 }
-              Write-Host "::notice::Клики на клавишах: держал Q 1,5 с — до игры дошло $($k1 - $k0) кликов ЛКМ (опрос раз в кадр: $($kp1 - $kp0)), после отпускания — стоп"
+              Write-Host "::warning::Клики на клавишах (ЛКМ): держал Q 1,5 с — до игры дошло $($k1 - $k0) кликов (опрос раз в кадр: $($kp1 - $kp0)), после отпускания — стоп"
+              ClickApp 457 223               # обратно «Клавиша»
               ClickApp 400 138               # выключить клики на клавишах
               Start-Sleep -Milliseconds 300
               GameFront
               ClickAt $gcx $gcy
-              $k3 = GameClicks
+              $k3 = GameClicks; $q3 = GameKeys
               [W]::keybd_event(0x51, 0, 0, [UIntPtr]::Zero)
               Start-Sleep -Milliseconds 800
               [W]::keybd_event(0x51, 0, 2, [UIntPtr]::Zero)
               Start-Sleep -Milliseconds 300
-              $k4 = GameClicks
+              $k4 = GameClicks; $q4 = GameKeys
               if ($k4 -ne $k3) { Write-Host "::error::Клики на клавишах: выключено, а Q всё равно кликает ($($k4 - $k3))"; exit 1 }
+              if (($q4 - $q3) -lt 1) { Write-Host "::error::Клики на клавишах: выключено — Q должна дойти до игры как обычно, а дошла $($q4 - $q3)"; exit 1 }
               ClickApp 873 102               # «Назад к кликеру»
               Start-Sleep -Milliseconds 300
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
