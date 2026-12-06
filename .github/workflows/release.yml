@@ -457,8 +457,25 @@ jobs:
               $sb = [IO.File]::ReadAllBytes($sky)
               if ([Text.Encoding]::ASCII.GetString($sb, 32, 4) -ne 'ACL2') { Write-Host "::error::Небо не заменено"; exit 1 }
               Write-Host "::notice::Небо заменено ($($sb.Length) байт)"
-              ClickApp 302 141                             # обратно «Пластик» — для скриншота
             }
+            # металл и «Остальные»: у Roblox этих файлов нет — программа создаёт их сама (как паки текстур)
+            $texroot = Join-Path $rbv 'PlatformContent\pc\textures'
+            $metal = Join-Path $texroot 'metal\diffuse.dds'
+            $grass = Join-Path $texroot 'grass\diffuse.dds'
+            ClickApp 563 141                               # «Металл»
+            ClickApp 736 236                               # плитка «Тёмная»
+            Start-Sleep -Seconds 3
+            ClickApp 911 141                               # «Остальные»
+            ClickApp 736 236                               # плитка «Тёмная»
+            Start-Sleep -Seconds 5
+            foreach ($mf in @($metal, $grass)) {
+              if (-not (Test-Path $mf) -or -not (Test-Path "$mf.autoclicker-new")) { Write-Host "::error::Материал не создан: $mf"; exit 1 }
+              $mb = [IO.File]::ReadAllBytes($mf)
+              if ([Text.Encoding]::ASCII.GetString($mb, 32, 4) -ne 'ACL2' -or [BitConverter]::ToInt32($mb, 16) -ne 512) { Write-Host "::error::Материал не тот: $mf"; exit 1 }
+            }
+            Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$metal`"", 'docs/texture-metal-dark.png' -Wait
+            Write-Host "::notice::Металл и остальные материалы созданы: $((Get-ChildItem $texroot -Recurse -Filter diffuse.dds).Count) файлов diffuse.dds, DXT1 512×512"
+            ClickApp 302 141                               # обратно «Пластик» — для скриншота
             ClickApp 480 378                               # «Смерть» → «Без звука»
             Start-Sleep -Seconds 2
             $ob = [IO.File]::ReadAllBytes($oof)
@@ -580,6 +597,9 @@ jobs:
             if ($j -match 'DFIntDebugFRMQualityLevelOverride' -or $j -notmatch 'FFlagUserOwnFlag') { Write-Host "::error::«Вернуть всё» не убрал флаги"; exit 1 }
             Write-Host "::notice::«Вернуть всё как было»: лимит FPS и флаги Roblox возвращены, чужой флаг цел"
             $d = [IO.File]::ReadAllBytes($dds)
+            if ((Test-Path $metal) -or (Test-Path "$metal.autoclicker-new") -or (Test-Path (Split-Path $metal)) -or (Test-Path $grass)) {
+              Write-Host "::error::«Вернуть всё» не убрал созданные материалы"; exit 1
+            }
             if ((Get-FileHash $dds).Hash -ne $ddsHash -or (Test-Path "$dds.autoclicker-orig") -or ((Test-Path $sky) -and (Test-Path "$sky.autoclicker-orig"))) {
               Write-Host "::error::«Вернуть всё» не вернул родную текстуру"; exit 1
             }

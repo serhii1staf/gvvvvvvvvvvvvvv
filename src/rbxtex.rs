@@ -5,10 +5,13 @@
 //!
 //! Что лежит на ПК у нового Roblox: текстура пластика, шипов на блоках, небо по умолчанию и
 //! стандартные звуки персонажа. Металл, дерево и другие материалы новый Roblox скачивает
-//! со своих серверов — их файлов на ПК нет (если в старой версии они есть — тоже покажем).
+//! со своих серверов, но сначала смотрит в свою папку: если там лежит
+//! `PlatformContent\pc\textures\<материал>\diffuse.dds`, берёт его (так работают паки вроде
+//! «Rivals Dark») — такие файлы программа создаёт сама.
 //!
 //! Безопасность: перед первой заменой оригинал копируется рядом (`.autoclicker-orig`),
-//! «Родная»/«Родной» и «Вернуть всё как было» кладут его обратно.
+//! «Родная»/«Родной» и «Вернуть всё как было» кладут его обратно. Файл, которого у Roblox не
+//! было, помечается (`.autoclicker-new`) и при возврате просто удаляется.
 
 use std::path::{Path, PathBuf};
 
@@ -17,11 +20,15 @@ use crate::gfx::Img;
 const ORIG: &str = ".autoclicker-orig";
 /// Метка в папке Modifications лаунчеров (Bloxstrap и т.п.), что файл положили мы.
 const MARK: &str = ".autoclicker";
+/// Метка «этого файла у Roblox не было — его создали мы» (при возврате файл удаляется).
+const NEW: &str = ".autoclicker-new";
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     /// текстура DDS (пишем DDS того же размера)
     Dds,
+    /// материал: файла на ПК может не быть — тогда создаём свой DDS 512×512
+    Mat,
     /// небо: 6 граней (DDS — пишем DDS, иначе PNG — Roblox берёт и его)
     Sky,
     /// звук персонажа (mp3/ogg/wav — Roblox узнаёт формат по содержимому)
@@ -36,15 +43,15 @@ pub struct Target {
     pub kind: Kind,
 }
 
+macro_rules! tex {
+    ($id:literal) => {
+        concat!("PlatformContent\\pc\\textures\\", $id, "\\diffuse.dds")
+    };
+}
+
 macro_rules! mat {
-    ($id:literal, $name:literal) => {
-        Target {
-            id: $id,
-            name: $name,
-            hint: "Старый материал Roblox: меняется везде, где он есть (детали, стены, оружие из него).",
-            files: &[concat!("PlatformContent\\pc\\textures\\", $id, "\\diffuse.dds")],
-            kind: Kind::Dds,
-        }
+    ($id:literal, $name:literal, $hint:literal) => {
+        Target { id: $id, name: $name, hint: $hint, files: &[tex!($id)], kind: Kind::Mat }
     };
 }
 
@@ -67,7 +74,7 @@ pub const TARGETS: &[Target] = &[
     Target {
         id: "sky",
         name: "Небо",
-        hint: "Стандартное небо — в играх без своего неба (например, Crossroads). Проще всего проверить на нём.",
+        hint: "Стандартное небо — только в играх без своего неба (Crossroads, обычный Baseplate). В шутерах вроде MWT небо своё — оно не меняется.",
         files: &[
             "PlatformContent\\pc\\textures\\sky\\sky512_bk.tex",
             "PlatformContent\\pc\\textures\\sky\\sky512_dn.tex",
@@ -78,20 +85,32 @@ pub const TARGETS: &[Target] = &[
         ],
         kind: Kind::Sky,
     },
-    mat!("metal", "Металл"),
-    mat!("wood", "Дерево"),
-    mat!("woodplanks", "Доски"),
-    mat!("diamondplate", "Рифлёный металл"),
-    mat!("rust", "Ржавчина"),
-    mat!("aluminum", "Фольга"),
-    mat!("concrete", "Бетон"),
-    mat!("brick", "Кирпич"),
-    mat!("granite", "Гранит"),
-    mat!("marble", "Мрамор"),
-    mat!("fabric", "Ткань"),
-    mat!("grass", "Трава"),
-    mat!("sand", "Песок"),
-    mat!("ice", "Лёд"),
+    mat!("metal", "Металл", "Материал Metal: машины, оружие, заборы, двери. Работает в любой игре, где автор не поставил свою текстуру."),
+    mat!("wood", "Дерево", "Материал Wood: ящики, мебель, деревья. Работает в любой игре, где автор не поставил свою текстуру."),
+    mat!("concrete", "Бетон", "Материал Concrete: стены, дороги, бункеры. Работает в любой игре, где автор не поставил свою текстуру."),
+    mat!("brick", "Кирпич", "Материал Brick: дома и стены. Работает в любой игре, где автор не поставил свою текстуру."),
+    Target {
+        id: "rest",
+        name: "Остальные",
+        hint: "Сразу все остальные материалы: доски, ржавчина, фольга, рифлёный металл, гранит, мрамор, булыжник, сланец, галька, ткань, трава, песок, лёд, стекло.",
+        files: &[
+            tex!("woodplanks"),
+            tex!("rust"),
+            tex!("aluminum"),
+            tex!("diamondplate"),
+            tex!("granite"),
+            tex!("marble"),
+            tex!("cobblestone"),
+            tex!("slate"),
+            tex!("pebble"),
+            tex!("fabric"),
+            tex!("grass"),
+            tex!("sand"),
+            tex!("ice"),
+            tex!("glass"),
+        ],
+        kind: Kind::Mat,
+    },
     Target {
         id: "s_death",
         name: "Смерть",
@@ -129,9 +148,33 @@ pub fn known(id: &str) -> bool {
 }
 
 fn orig_of(p: &Path) -> PathBuf {
+    with_suffix(p, ORIG)
+}
+
+fn new_of(p: &Path) -> PathBuf {
+    with_suffix(p, NEW)
+}
+
+fn with_suffix(p: &Path, suf: &str) -> PathBuf {
     let mut s = p.as_os_str().to_os_string();
-    s.push(ORIG);
+    s.push(suf);
     PathBuf::from(s)
+}
+
+/// Образец для материала, которого на ПК нет: заголовок DDS DXT1 512×512, 10 мип-уровней.
+fn mat_template() -> Vec<u8> {
+    let mut h = vec![0u8; 128];
+    h[0..4].copy_from_slice(b"DDS ");
+    for (i, v) in [(4usize, 124u32), (12, 512), (16, 512), (28, 10)] {
+        h[i..i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    h[84..88].copy_from_slice(b"DXT1");
+    h
+}
+
+/// Папка с текстурами есть — значит, материал можно положить (даже если его файла нет).
+fn can_create(t: &Target, root: &Path) -> bool {
+    t.kind == Kind::Mat && root.join("PlatformContent").join("pc").join("textures").is_dir()
 }
 
 /// Папки всех установленных версий Roblox (у самого Roblox и у Bloxstrap/Fishstrap).
@@ -145,7 +188,7 @@ pub fn roots() -> Vec<PathBuf> {
 
 /// Есть ли файлы этой цели хоть в одной версии.
 pub fn available(t: &Target, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|r| t.files.iter().any(|f| r.join(f).is_file()))
+    roots.iter().any(|r| can_create(t, r) || t.files.iter().any(|f| r.join(f).is_file()))
 }
 
 /// Подпись в заголовке DDS (поле «reserved»), чтобы узнавать свои файлы.
@@ -178,7 +221,10 @@ pub fn missing(id: &str) -> bool {
     roots().iter().any(|r| {
         t.files.iter().any(|f| {
             let p = r.join(f);
-            p.is_file() && ((!orig_of(&p).exists() && !is_ours(&p, f)) || has_old_sig(&p))
+            if !p.is_file() {
+                return can_create(t, r);
+            }
+            (!orig_of(&p).exists() && !new_of(&p).exists() && !is_ours(&p, f)) || has_old_sig(&p)
         })
     })
 }
@@ -195,26 +241,37 @@ fn replace_all(t: &Target, make: &dyn Fn(&[u8]) -> Result<Vec<u8>, String>) -> R
     for r in &roots {
         for f in t.files {
             let p = r.join(f);
-            if !p.is_file() {
-                continue;
-            }
             let o = orig_of(&p);
-            let sample = if o.exists() {
-                o.clone()
-            } else if is_ours(&p, f) {
-                p.clone()
-            } else {
-                if let Err(e) = std::fs::copy(&p, &o) {
-                    last = format!("не получилось сохранить оригинал: {e}");
+            let created = new_of(&p);
+            let orig = if !p.is_file() || created.exists() {
+                // у Roblox такого файла нет — создаём свой и помечаем, что он наш
+                if !can_create(t, r) {
                     continue;
                 }
-                o.clone()
-            };
-            let orig = match std::fs::read(&sample) {
-                Ok(b) => b,
-                Err(e) => {
-                    last = e.to_string();
+                let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+                if std::fs::create_dir_all(&dir).is_err() || std::fs::write(&created, b"AutoClicker").is_err() {
+                    last = "Windows не дала создать файл в папке Roblox".into();
                     continue;
+                }
+                mat_template()
+            } else {
+                let sample = if o.exists() {
+                    o.clone()
+                } else if is_ours(&p, f) {
+                    p.clone()
+                } else {
+                    if let Err(e) = std::fs::copy(&p, &o) {
+                        last = format!("не получилось сохранить оригинал: {e}");
+                        continue;
+                    }
+                    o.clone()
+                };
+                match std::fs::read(&sample) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        last = e.to_string();
+                        continue;
+                    }
                 }
             };
             let bytes = match make(&orig) {
@@ -345,6 +402,16 @@ pub fn restore(id: &str) {
             if o.exists() && std::fs::copy(&o, &p).is_ok() {
                 let _ = std::fs::remove_file(&o);
             }
+            let n = new_of(&p);
+            if n.exists() {
+                // файла у Roblox не было — убираем наш (и пустую папку материала)
+                if !p.exists() || std::fs::remove_file(&p).is_ok() {
+                    let _ = std::fs::remove_file(&n);
+                    if let Some(d) = p.parent() {
+                        let _ = std::fs::remove_dir(d);
+                    }
+                }
+            }
         }
     }
     for md in crate::game::mod_dirs() {
@@ -386,6 +453,9 @@ pub fn diag() -> String {
             for f in t.files.iter().take(1) {
                 let p = r.join(f);
                 if !p.is_file() {
+                    if t.kind == Kind::Mat {
+                        let _ = writeln!(o, "    {}: файла нет (Roblox качает с сервера), можно положить: {}\r", t.name, can_create(t, r));
+                    }
                     continue;
                 }
                 let b = std::fs::read(&p).unwrap_or_default();
@@ -400,7 +470,7 @@ pub fn diag() -> String {
                     "    {}: {} КБ, {head}, {}, оригинал сохранён: {}\r",
                     t.name,
                     b.len() / 1024,
-                    if ours { "НАШ файл" } else { "родной Roblox" },
+                    if new_of(&p).exists() { "НАШ файл (у Roblox его не было)" } else if ours { "НАШ файл" } else { "родной Roblox" },
                     orig_of(&p).exists()
                 );
             }
