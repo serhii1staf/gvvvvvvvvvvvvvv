@@ -169,6 +169,8 @@ struct Seg {
     focus: Option<f64>,
     /// none | zoom | replay
     effect: String,
+    /// убийства внутри куска — на каждом короткий наезд камеры
+    hits: Vec<f64>,
 }
 
 struct Plan {
@@ -675,9 +677,11 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
             fmt_t(s.a),
             fmt_t(s.b),
             match s.effect.as_str() {
-                "zoom" => " · наезд",
-                "replay" => " · повтор",
-                _ => "",
+                "zoom" if s.hits.len() > 1 => format!(" · наездов: {}", s.hits.len()),
+                "zoom" => " · наезд".to_string(),
+                "replay" if s.hits.len() > 1 => format!(" · наездов: {} + повтор", s.hits.len()),
+                "replay" => " · повтор".to_string(),
+                _ => String::new(),
             },
             if s.caption.is_empty() { String::new() } else { format!(" · «{}»", s.caption) }
         );
@@ -773,6 +777,7 @@ fn parse_plan(t: &str, durs: &[f64]) -> Option<Plan> {
             tr: it.get("transition").and_then(|x| x.as_str()).unwrap_or("cut").to_lowercase(),
             focus,
             effect: if matches!(effect.as_str(), "zoom" | "replay") { effect } else { "none".into() },
+            hits: Vec::new(),
         });
         if segs.len() >= 40 {
             break;
@@ -807,6 +812,7 @@ fn auto_plan(moments: &[Moment], durs: &[f64]) -> Plan {
             tr: if strong { "flash".into() } else { "cut".into() },
             focus: Some(m.t),
             effect: if strong { "zoom".into() } else { "none".into() },
+            hits: Vec::new(),
         });
     }
     let mut p = Plan { title: "ХАЙЛАЙТЫ".into(), subtitle: String::new(), segs, outro: String::new() };
@@ -895,6 +901,7 @@ fn complete_plan(plan: &mut Plan, moments: &[Moment], durs: &[f64]) -> usize {
                 tr: "flash".into(),
                 focus: Some(m.t),
                 effect: "zoom".into(),
+                hits: Vec::new(),
             });
             added += 1;
         }
@@ -913,6 +920,24 @@ fn complete_plan(plan: &mut Plan, moments: &[Moment], durs: &[f64]) -> usize {
         }
     }
     no_overlap(&mut plan.segs, moments);
+    // наезд на КАЖДОЕ убийство в куске (не чаще раза в 1,5 с), а не только на главный момент
+    for s in plan.segs.iter_mut() {
+        if s.effect == "none" {
+            continue;
+        }
+        let mut hits: Vec<f64> = Vec::new();
+        for m in moments.iter().filter(|m| {
+            m.file == s.file && m.t > s.a + 0.3 && m.t < s.b - 0.25 && (m.event == "kill" || (m.event == "hud" && m.score >= 6))
+        }) {
+            if hits.last().is_none_or(|h| m.t - h >= 1.5) && hits.len() < 8 {
+                hits.push(m.t);
+            }
+        }
+        if hits.is_empty() {
+            hits.extend(s.focus);
+        }
+        s.hits = hits;
+    }
     // повторов — не больше двух
     let mut rp = 0;
     for s in plan.segs.iter_mut() {
@@ -1184,18 +1209,24 @@ fn build(opened: &[clipedit::Opened], files: &[PathBuf], plan: &Plan, bg: Option
         let start = at;
         // куски: обычный → наезд в момент focus → обычный
         let mut parts: Vec<(f64, f64, bool)> = Vec::new();
-        match s.focus {
-            Some(f) if fx && s.effect != "none" && f - 0.1 > s.a + 0.2 && f + 0.2 < s.b => {
-                let z1 = (f + 0.75).min(s.b);
-                parts.push((s.a, f - 0.1, false));
-                parts.push((f - 0.1, z1, true));
-                if s.b - z1 > 0.15 {
-                    parts.push((z1, s.b, false));
-                } else if let Some(l) = parts.last_mut() {
-                    l.1 = s.b;
+        let mut cur = s.a;
+        if fx && s.effect != "none" {
+            for &f in &s.hits {
+                let z0 = f - 0.1;
+                if z0 < cur + 0.2 || f + 0.2 >= s.b {
+                    continue;
                 }
+                let mut z1 = (f + 0.75).min(s.b);
+                if s.b - z1 <= 0.15 {
+                    z1 = s.b;
+                }
+                parts.push((cur, z0, false));
+                parts.push((z0, z1, true));
+                cur = z1;
             }
-            _ => parts.push((s.a, s.b, false)),
+        }
+        if s.b - cur > 0.05 {
+            parts.push((cur, s.b, false));
         }
         for (a, b, z) in parts {
             let c = piece(o, a, b)?;
