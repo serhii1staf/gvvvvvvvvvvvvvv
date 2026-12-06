@@ -938,6 +938,40 @@ fn complete_plan(plan: &mut Plan, moments: &[Moment], durs: &[f64]) -> usize {
         }
         s.hits = hits;
     }
+    // длинный кусок с несколькими убийствами режем на короткие (между убийствами, со вспышкой) —
+    // так ролик динамичнее, а не «две минуты подряд»
+    let mut out: Vec<Seg> = Vec::new();
+    for s in plan.segs.drain(..) {
+        if s.b - s.a <= 9.0 || s.hits.len() < 2 {
+            out.push(s);
+            continue;
+        }
+        let mut cuts: Vec<f64> = Vec::new();
+        let mut from = s.a;
+        for w in s.hits.windows(2) {
+            let mid = (w[0] + w[1]) / 2.0;
+            if mid - from >= 2.5 && s.b - mid >= 2.5 {
+                cuts.push(mid);
+                from = mid;
+            }
+        }
+        let mut a = s.a;
+        for (k, &c) in cuts.iter().chain(std::iter::once(&s.b)).enumerate() {
+            let hits: Vec<f64> = s.hits.iter().copied().filter(|h| *h > a && *h < c).collect();
+            out.push(Seg {
+                file: s.file,
+                a,
+                b: c,
+                caption: if k == 0 { s.caption.clone() } else { String::new() },
+                tr: if k == 0 { s.tr.clone() } else { "flash".into() },
+                focus: hits.first().copied().or(if k == 0 { s.focus } else { None }),
+                effect: if s.effect == "replay" && s.focus.is_some_and(|f| f > a && f < c) { "replay".into() } else { "zoom".into() },
+                hits,
+            });
+            a = c;
+        }
+    }
+    plan.segs = out;
     // повторов — не больше двух
     let mut rp = 0;
     for s in plan.segs.iter_mut() {

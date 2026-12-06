@@ -741,6 +741,9 @@ impl ContainerSettingsSubType {
 pub struct VideoEncoder {
     // Video timing
     first_timestamp: Option<TimeSpan>,
+    /// AutoClicker patch: constant frame rate — timestamps snapped to n × period (0 = off)
+    cfr_period: i64,
+    cfr_last: i64,
 
     // Channels
     frame_sender: mpsc::Sender<Option<(VideoEncoderSource, TimeSpan)>>,
@@ -1067,6 +1070,8 @@ impl VideoEncoder {
 
         Ok(Self {
             first_timestamp: None,
+            cfr_period: 0,
+            cfr_last: -1,
             frame_sender,
             audio_sender,
             sample_requested,
@@ -1217,6 +1222,8 @@ impl VideoEncoder {
 
         Ok(Self {
             first_timestamp: None,
+            cfr_period: 0,
+            cfr_last: -1,
             frame_sender,
             audio_sender,
             sample_requested,
@@ -1247,6 +1254,10 @@ impl VideoEncoder {
 
     /// AutoClicker patch: where the picture starts inside the captured frame (e.g. to skip the
     /// window title bar). Frames are always copied into a ring of own surfaces.
+    pub fn set_cfr(&mut self, period: i64) {
+        self.cfr_period = period.max(0);
+    }
+
     pub fn set_crop(&mut self, x: u32, y: u32) {
         self.crop_x = x;
         self.crop_y = y;
@@ -1357,7 +1368,7 @@ impl VideoEncoder {
             return Err(VideoEncoderError::VideoDisabled);
         }
 
-        let timestamp = match self.first_timestamp {
+        let mut timestamp = match self.first_timestamp {
             Some(t0) => TimeSpan { Duration: frame.timestamp()?.Duration - t0.Duration },
             None => {
                 let ts = frame.timestamp()?;
@@ -1365,11 +1376,28 @@ impl VideoEncoder {
                 TimeSpan { Duration: 0 }
             }
         };
+        // AutoClicker patch: ровный шаг кадров. Время кадра — ближайшая «клетка» n × period
+        // (игра отдаёт кадры неровно — плееры на телефоне показывали это рывками). Пропущенный
+        // кадр оставляет пустую клетку, два кадра в одну клетку не попадают.
+        let mut cell = -1;
+        if self.cfr_period > 0 {
+            let p = self.cfr_period;
+            let real = (timestamp.Duration + p / 2).max(0) / p;
+            let n = real.max(self.cfr_last + 1);
+            if n > real + 1 {
+                return Ok(()); // кадры пришли гуще, чем нужно — этот лишний
+            }
+            cell = n;
+            timestamp = TimeSpan { Duration: n * p };
+        }
 
         let Some((surface, busy)) = self.build_padded_surface(frame)? else {
             return Ok(());
         };
 
+        if cell >= 0 {
+            self.cfr_last = cell;
+        }
         self.queued.fetch_add(1, atomic::Ordering::Relaxed);
         self.frame_sender.send(Some((
             VideoEncoderSource::DirectXTracked(surface, busy, self.processed_seen.clone()),

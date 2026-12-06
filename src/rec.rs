@@ -273,6 +273,7 @@ impl GraphicsCaptureApiHandler for Handler {
                 self.next_ts = Some(ts + self.period);
             }
             enc.set_crop(x, y);
+            enc.set_cfr(self.period);
             if let Err(e) = enc.send_frame(frame) {
                 let msg = format!("Кодировщик видео остановился: {e}");
                 if let Ok(mut er) = self.sh.err.lock() {

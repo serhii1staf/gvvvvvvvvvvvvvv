@@ -682,12 +682,26 @@ jobs:
             }
             if ($script:gameWnd -eq [IntPtr]::Zero) { Write-Host "::warning::Окно «игры» для записи не открылось" }
             GameFront
+            # замер FPS (вкладка «FPS» → «📊 Замерить FPS»): считаем кадры окна «игры» (обновляется ~30 раз в секунду)
+            $fpsOut = Join-Path $env:TEMP 'fps-test.txt'
+            Start-Process target\release\AutoClicker.exe -ArgumentList '--fps-test', 'Game', $fpsOut -Wait -WindowStyle Hidden
+            if (Test-Path $fpsOut) { Write-Host "::warning::Замер FPS окна игры: $(Get-Content $fpsOut -Raw)" } else { Write-Host "::warning::Замер FPS: нет результата" }
+            GameFront
             [W]::SetCursorPos($gcx, $gcy) | Out-Null
             Press 0x77                                     # F8 — скриншот окна «игры»
             Start-Sleep -Seconds 2
             Press 0x76                                     # F7 — начать запись
-            Start-Sleep -Seconds 16
+            # рамка записи: полоска выходит снизу и бежит по краям к плашке с временем (снимки по ходу)
+            Start-Sleep -Milliseconds 700
+            Shot ($gx - 12) ($gy - 12) ($gw + 24) ($gh + 24) "docs/screenshot-rec-frame-1.png"
+            Start-Sleep -Milliseconds 350
+            Shot ($gx - 12) ($gy - 12) ($gw + 24) ($gh + 24) "docs/screenshot-rec-frame-2.png"
+            Start-Sleep -Milliseconds 2500
+            Shot ($gx - 12) ($gy - 12) ($gw + 24) ($gh + 24) "docs/screenshot-rec-frame.png"
+            Start-Sleep -Seconds 13
             Press 0x76                                     # F7 — остановить
+            Start-Sleep -Milliseconds 300
+            Shot ($gx - 12) ($gy - 12) ($gw + 24) ($gh + 24) "docs/screenshot-rec-frame-out.png"
             Start-Sleep -Seconds 5
             Alive "запись F7"
             Stop-Process -Id $game2.Id -Force -ErrorAction SilentlyContinue
@@ -698,7 +712,7 @@ jobs:
             if ($mp4 -and $mp4.Length -gt 1000) {
               Write-Host "::notice::Запись F7: $($mp4.Name) $($mp4.Length) байт"
               $tr = Join-Path $env:TEMP 'autoclicker-trace.txt'
-              if (Test-Path $tr) { Write-Host "::notice::Запись (счётчики): $((Get-Content $tr | Where-Object { $_ -like 'rec:*' }) -join ' | ')" }
+              if (Test-Path $tr) { Write-Host "::warning::Запись (счётчики): $((Get-Content $tr | Where-Object { $_ -like 'rec:*' }) -join ' | ')" }
               # ровность записи: время кадров (ffprobe) и порядок кадров по движущейся оранжевой полоске «игры»
               try {
                 if (-not (Get-Command ffprobe -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress *> $null }
@@ -710,7 +724,7 @@ jobs:
                   $avg = ($d | Measure-Object -Average).Average
                   $mx = ($d | Measure-Object -Maximum).Maximum
                   $gaps = @($d | Where-Object { $_ -gt 2.5 * $avg }).Count
-                  Write-Host "::notice::Ровность записи: кадров $($fr.Count) за $([math]::Round($fr[-1], 1)) с, в среднем $([math]::Round(1 / $avg, 1)) к/с, пауз длиннее 2,5 кадра: $gaps, самая длинная $([math]::Round($mx * 1000)) мс"
+                  Write-Host "::warning::Ровность записи: кадров $($fr.Count) за $([math]::Round($fr[-1], 1)) с, в среднем $([math]::Round(1 / $avg, 1)) к/с, пауз длиннее 2,5 кадра: $gaps, самая длинная $([math]::Round($mx * 1000)) мс"
                 }
                 $rawf = Join-Path $env:TEMP 'rec160.raw'
                 & ffmpeg -v error -y -i "$($mp4.FullName)" -vf "scale=160:90,format=rgb24" -f rawvideo $rawf
@@ -741,7 +755,7 @@ jobs:
             }
           }
           "@
-                  Write-Host "::notice::Порядок кадров (полоска): $([BarCheck]::Run([IO.File]::ReadAllBytes($rawf), 160, 90))"
+                  Write-Host "::warning::Порядок кадров (полоска): $([BarCheck]::Run([IO.File]::ReadAllBytes($rawf), 160, 90))"
                 }
               } catch { Write-Host "::warning::Проверка ровности записи не удалась: $_" }
               ClickApp 640 415                             # запись в списке → редактор

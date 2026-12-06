@@ -523,10 +523,17 @@ fn free_chat(chosen: &str, msgs: &serde_json::Value, max_tokens: u32, temp: f32,
     let mut seen: Vec<String> = Vec::new();
     list.retain(|m| if seen.contains(m) { false } else { seen.push(m.clone()); true });
     let mut last = String::new();
-    // сначала те, что не «остывают» после отказа; если остыли все — пробуем и их
-    for pass in 0..2 {
+    // сначала те, что не «остывают» после отказа; если остыли все — пробуем и их;
+    // если и они заняты (лимит в минуту) — ждём немного и ещё раз: сильная модель лучше запасной
+    for pass in 0..3 {
+        if pass == 2 {
+            if vision || !last.contains("лимит") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        }
         for m in &list {
-            if (pass == 0) == cooled(m) {
+            if (pass == 0 && cooled(m)) || (pass == 1 && !cooled(m)) {
                 continue;
             }
             let Some((base, id, srv)) = free_split(m) else { continue };

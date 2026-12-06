@@ -1,5 +1,6 @@
 //! Значки поверх игры во время записи:
-//! - красная рамка по краям окна игры (мягко «дышит») и плашка «● ЗАПИСЬ 0:12»;
+//! - красная рамка по краям окна игры: при старте записи полоска выходит снизу из центра, бежит по краям
+//!   вверх и сходится у плашки «● ЗАПИСЬ 0:12»; при остановке — всё в обратном порядке; мягко «дышит»;
 //! - скриншот: фото на миг появляется крупно, садится в правый нижний угол и плавно уезжает вниз.
 //! Это отдельные прозрачные окна (как прицел) — клики проходят насквозь, а в саму запись они
 //! не попадают: Windows пишет только окно игры.
@@ -7,6 +8,7 @@
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, POINT, RECT, SIZE};
@@ -29,18 +31,37 @@ static TOAST_GEN: AtomicU32 = AtomicU32::new(0);
 
 struct State {
     hinst: HINSTANCE,
-    edges: [HWND; 4],
-    pill: HWND,
-    /// окно игры, которое пишем (0 — запись не идёт)
-    game: isize,
-    pill_text: String,
-    pill_font: HFONT,
-    shown: bool,
-    last_rect: RECT,
 }
 
 thread_local! {
     static ST: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+/// Что сейчас с записью — главный поток пишет, поток рамки читает.
+struct Ctrl {
+    /// окно игры, которое пишем (0 — запись не идёт)
+    game: isize,
+    /// номер записи: новая запись — заново анимация появления
+    gen: u32,
+    enabled: bool,
+    secs: u64,
+    /// подсказка поверх игры (замер FPS): окно игры, текст, до какого момента
+    note_game: isize,
+    note: String,
+    note_until: Option<Instant>,
+}
+
+static CTRL: Mutex<Ctrl> =
+    Mutex::new(Ctrl { game: 0, gen: 0, enabled: true, secs: 0, note_game: 0, note: String::new(), note_until: None });
+
+/// Тёмная плашка с текстом сверху окна игры на `secs` секунд (видно, только когда ты в игре).
+/// Пустой текст — убрать.
+pub fn note(game: isize, text: &str, secs: f32) {
+    if let Ok(mut c) = CTRL.lock() {
+        c.note_game = game;
+        c.note = text.to_string();
+        c.note_until = (!text.is_empty()).then(|| Instant::now() + Duration::from_secs_f32(secs));
+    }
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
@@ -52,14 +73,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
             let mut r: RECT = std::mem::zeroed();
             GetClientRect(h, &mut r);
             gfx::fill(dc, &r, RED);
-            let info = ST.with(|s| {
-                s.try_borrow().ok().and_then(|g| g.as_ref().filter(|st| st.pill == h).map(|st| (st.pill_text.clone(), st.pill_font)))
-            });
-            if let Some((t, f)) = info {
-                if !t.is_empty() {
-                    gfx::text(dc, &t, &r, f, 0x00FF_FFFF, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-            }
             EndPaint(h, &ps);
             return 0;
         }
@@ -91,7 +104,7 @@ unsafe fn make(hinst: HINSTANCE, cls: &[u16], ex: u32) -> HWND {
     )
 }
 
-/// Создать окна (один раз, в потоке главного окна).
+/// Один раз, в потоке главного окна: класс окон и поток рамки записи.
 pub unsafe fn init(hinst: HINSTANCE) {
     let cls = gfx::wide("AutoClickerRecOverlay");
     let mut wc: WNDCLASSEXW = std::mem::zeroed();
@@ -100,54 +113,29 @@ pub unsafe fn init(hinst: HINSTANCE) {
     wc.hInstance = hinst;
     wc.lpszClassName = cls.as_ptr();
     RegisterClassExW(&wc);
-    let mut edges = [null_mut(); 4];
-    for e in edges.iter_mut() {
-        *e = make(hinst, &cls, WS_EX_LAYERED);
-        SetLayeredWindowAttributes(*e, 0, 220, LWA_ALPHA);
-    }
-    let pill = make(hinst, &cls, WS_EX_LAYERED);
-    SetLayeredWindowAttributes(pill, 0, 235, LWA_ALPHA);
-    ST.with(|s| {
-        *s.borrow_mut() = Some(State {
-            hinst,
-            edges,
-            pill,
-            game: 0,
-            pill_text: String::new(),
-            pill_font: null_mut(),
-            shown: false,
-            last_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-        })
-    });
+    ST.with(|s| *s.borrow_mut() = Some(State { hinst }));
+    let hi = hinst as isize;
+    let _ = std::thread::Builder::new().name("rec-frame".into()).spawn(move || frame_thread(hi));
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     ST.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
-/// Запись пошла: рамка вокруг окна игры.
+/// Запись пошла: рамка вокруг окна игры (с анимацией появления).
 pub fn rec_start(game: isize) {
-    with(|st| {
-        st.game = game;
-        st.last_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    });
-}
-
-/// Запись остановлена.
-pub fn rec_stop() {
-    with(|st| {
-        st.game = 0;
-        unsafe { hide_frame(st) };
-    });
-}
-
-unsafe fn hide_frame(st: &mut State) {
-    if st.shown {
-        for e in st.edges {
-            ShowWindow(e, SW_HIDE);
+    if let Ok(mut c) = CTRL.lock() {
+        if c.game != game {
+            c.gen = c.gen.wrapping_add(1);
         }
-        ShowWindow(st.pill, SW_HIDE);
-        st.shown = false;
+        c.game = game;
+    }
+}
+
+/// Запись остановлена: рамка уходит обратно (анимация), потом прячется.
+pub fn rec_stop() {
+    if let Ok(mut c) = CTRL.lock() {
+        c.game = 0;
     }
 }
 
@@ -155,75 +143,402 @@ fn dpi_k(h: HWND) -> f32 {
     (unsafe { GetDpiForWindow(h) }.max(96) as f32 / 96.0).clamp(1.0, 3.0)
 }
 
-/// Раз в ~100 мс: рамка следует за окном игры, «дышит», время на плашке.
-/// `enabled` — галочка «Показывать рамку»; `secs` — сколько идёт запись.
-pub fn tick(enabled: bool, secs: u64, ticks: u32) {
-    with(|st| unsafe {
-        let g = st.game as HWND;
-        let fg = GetForegroundWindow();
+/// Раз в ~100 мс из главного окна: включена ли рамка и сколько идёт запись.
+pub fn tick(enabled: bool, secs: u64, _ticks: u32) {
+    if let Ok(mut c) = CTRL.lock() {
+        c.enabled = enabled;
+        c.secs = secs;
+    }
+}
+
+/// появление (мс): полоска выходит снизу из центра, бежит по краям вверх и сходится у плашки с временем
+const T_FRAME_IN: f32 = 950.0;
+/// уход (мс): всё в обратном порядке
+const T_FRAME_OUT: f32 = 700.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Hidden,
+    /// p растёт 0 → 1
+    In,
+    Shown,
+    /// p падает 1 → 0
+    Out,
+}
+
+/// Окна рамки: низ (растёт из центра), левый и правый край (снизу вверх), верх слева и справа
+/// (от углов к плашке) и сама плашка «● ЗАПИСЬ 0:12».
+struct Frame {
+    bottom: HWND,
+    left: HWND,
+    right: HWND,
+    top_l: HWND,
+    top_r: HWND,
+    pill: HWND,
+    font: HFONT,
+    font_k: f32,
+}
+
+impl Frame {
+    unsafe fn edges(&self) -> [HWND; 5] {
+        [self.bottom, self.left, self.right, self.top_l, self.top_r]
+    }
+
+    unsafe fn hide(&self) {
+        for e in self.edges() {
+            ShowWindow(e, SW_HIDE);
+        }
+        ShowWindow(self.pill, SW_HIDE);
+    }
+
+    unsafe fn place(e: HWND, x: i32, y: i32, w: i32, h: i32) {
+        if w <= 0 || h <= 0 {
+            ShowWindow(e, SW_HIDE);
+        } else {
+            SetWindowPos(e, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+
+    /// Нарисовать рамку на стадии p (0 — ничего, 1 — вся) вокруг r.
+    unsafe fn draw(&mut self, r: &RECT, k: f32, p: f32, secs: u64, alpha: u8) {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let t = (3.0 * k).round().max(2.0) as i32;
+        let (pw, ph) = ((148.0 * k) as i32, (26.0 * k) as i32 + t);
+        let cx = (r.left + r.right) / 2;
+        // путь одной половины полоски: пол-низа → край снизу вверх → верх от угла до плашки
+        let (l1, l2, l3) = (w as f32 / 2.0, h as f32, (w - pw) as f32 / 2.0);
+        let d = p.clamp(0.0, 1.0) * (l1 + l2 + l3);
+        let half = d.min(l1).round() as i32;
+        let side = (d - l1).clamp(0.0, l2).round() as i32;
+        let top = (d - l1 - l2).clamp(0.0, l3).round() as i32;
+        Self::place(self.bottom, cx - half, r.bottom - t, half * 2, t);
+        Self::place(self.left, r.left, r.bottom - side, t, side);
+        Self::place(self.right, r.right - t, r.bottom - side, t, side);
+        Self::place(self.top_l, r.left, r.top, top, t);
+        Self::place(self.top_r, r.right - top, r.top, top, t);
+        for e in self.edges() {
+            SetLayeredWindowAttributes(e, 0, alpha, LWA_ALPHA);
+        }
+        // плашка раскрывается из центра, когда полоски подходят к её краям
+        let pp = ((p - 0.8) / 0.2).clamp(0.0, 1.0);
+        if pp <= 0.0 {
+            ShowWindow(self.pill, SW_HIDE);
+            return;
+        }
+        let e = ease_out(pp);
+        let cw = ((t * 2) as f32 + (pw - t * 2) as f32 * e).round() as i32;
+        if self.font.is_null() || (self.font_k - k).abs() > 0.01 {
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+            }
+            self.font = gfx::font((13.0 * k) as i32, 700, false, "Segoe UI");
+            self.font_k = k;
+        }
+        if let Some(px) = pill_px(pw, ph, cw, t, self.font, secs) {
+            push(self.pill, &px, pw, ph, cx - pw / 2, r.top, (e * 255.0) as u8);
+        }
+    }
+}
+
+/// Плашка-«язычок», свисающий с верхней полоски: красная, скруглённая снизу, текст белый.
+/// `cw` — видимая ширина (при раскрытии меньше полной), всё остальное прозрачно.
+unsafe fn pill_px(w: i32, h: i32, cw: i32, t: i32, font: HFONT, secs: u64) -> Option<Vec<u32>> {
+    let screen = GetDC(null_mut());
+    let mem = CreateCompatibleDC(screen);
+    let mut bi: BITMAPINFO = std::mem::zeroed();
+    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut core::ffi::c_void = null_mut();
+    let bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if bmp.is_null() || bits.is_null() {
+        DeleteDC(mem);
+        ReleaseDC(null_mut(), screen);
+        return None;
+    }
+    let old = SelectObject(mem, bmp);
+    let all = RECT { left: 0, top: 0, right: w, bottom: h };
+    gfx::fill(mem, &all, RED);
+    let tr = RECT { left: 0, top: t / 2, right: w, bottom: h };
+    // точка мигает раз в секунду — видно, что запись идёт
+    let dot = if secs % 2 == 0 { "●" } else { "○" };
+    let txt = format!("{dot}  ЗАПИСЬ  {}:{:02}", secs / 60, secs % 60);
+    gfx::text(mem, &txt, &tr, font, 0x00FF_FFFF, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    GdiFlush();
+    let buf = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+    let rad = ((h - t) as f32 * 0.5).max(1.0);
+    let (x0, x1) = ((w - cw) as f32 / 2.0, (w + cw) as f32 / 2.0);
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            // сверху углы прямые (язычок прирастает к полоске), снизу — скруглённые
+            let cxx = fx.clamp(x0 + rad, (x1 - rad).max(x0 + rad));
+            let cyy = fy.clamp(0.0, h as f32 - rad);
+            let dd = ((fx - cxx).powi(2) + (fy - cyy).powi(2)).sqrt();
+            let mut a = (rad - dd + 0.5).clamp(0.0, 1.0);
+            a *= (fx - x0 + 0.5).clamp(0.0, 1.0) * (x1 - fx + 0.5).clamp(0.0, 1.0);
+            let i = (y * w + x) as usize;
+            let pix = buf[i];
+            let (r, g, b) = ((pix >> 16) & 0xFF, (pix >> 8) & 0xFF, pix & 0xFF);
+            let ai = (a * 255.0) as u32;
+            buf[i] = ai << 24 | (r * ai / 255) << 16 | (g * ai / 255) << 8 | (b * ai / 255);
+        }
+    }
+    let out = buf.to_vec();
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(null_mut(), screen);
+    Some(out)
+}
+
+/// Плашка подсказки: тёмная, полностью скруглённая, белый текст. Возвращает картинку и размер.
+unsafe fn note_px(text: &str, k: f32) -> Option<(Vec<u32>, i32, i32)> {
+    let screen = GetDC(null_mut());
+    let mem = CreateCompatibleDC(screen);
+    let font = gfx::font((14.0 * k) as i32, 600, false, "Segoe UI");
+    let tw = gfx::text_width(mem, text, font);
+    let (w, h) = (tw + (36.0 * k) as i32, (34.0 * k) as i32);
+    let mut bi: BITMAPINFO = std::mem::zeroed();
+    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut core::ffi::c_void = null_mut();
+    let bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if bmp.is_null() || bits.is_null() {
+        DeleteObject(font);
+        DeleteDC(mem);
+        ReleaseDC(null_mut(), screen);
+        return None;
+    }
+    let old = SelectObject(mem, bmp);
+    gfx::fill(mem, &RECT { left: 0, top: 0, right: w, bottom: h }, 0x0020_1C1A);
+    // красная метка слева — как у плашки записи
+    let m = (14.0 * k) as i32;
+    let dot = (6.0 * k) as i32;
+    gfx::fill(mem, &RECT { left: m - dot / 2, top: h / 2 - dot / 2, right: m + dot / 2, bottom: h / 2 + dot / 2 }, RED);
+    let tr = RECT { left: (24.0 * k) as i32, top: 0, right: w - (8.0 * k) as i32, bottom: h };
+    gfx::text(mem, text, &tr, font, 0x00F4_F4F4, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    GdiFlush();
+    let buf = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+    let rad = h as f32 / 2.0;
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let cx = fx.clamp(rad, w as f32 - rad);
+            let d = ((fx - cx).powi(2) + (fy - rad).powi(2)).sqrt();
+            let a = (rad - d + 0.5).clamp(0.0, 1.0) * 0.94;
+            let i = (y * w + x) as usize;
+            let pix = buf[i];
+            let (r, g, b) = ((pix >> 16) & 0xFF, (pix >> 8) & 0xFF, pix & 0xFF);
+            let ai = (a * 255.0) as u32;
+            buf[i] = ai << 24 | (r * ai / 255) << 16 | (g * ai / 255) << 8 | (b * ai / 255);
+        }
+    }
+    let out = buf.to_vec();
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteObject(font);
+    DeleteDC(mem);
+    ReleaseDC(null_mut(), screen);
+    Some((out, w, h))
+}
+
+/// Где сейчас картинка игры на экране (клиентская часть окна), если её видно.
+unsafe fn game_rect(g: HWND) -> Option<RECT> {
+    if g.is_null() || IsWindow(g) == 0 || IsIconic(g) != 0 {
+        return None;
+    }
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(g, &mut cr);
+    let mut p = POINT { x: 0, y: 0 };
+    ClientToScreen(g, &mut p);
+    let r = RECT { left: p.x, top: p.y, right: p.x + cr.right, bottom: p.y + cr.bottom };
+    (r.right - r.left >= 50 && r.bottom - r.top >= 50).then_some(r)
+}
+
+/// Поток рамки записи: свои окна, анимация в такт экрану (DwmFlush), между анимациями — редкие проверки.
+unsafe fn frame_thread(hinst: isize) {
+    let cls = gfx::wide("AutoClickerRecOverlay");
+    let hi = hinst as HINSTANCE;
+    let mk = || {
+        let e = make(hi, &cls, WS_EX_LAYERED);
+        SetLayeredWindowAttributes(e, 0, 220, LWA_ALPHA);
+        e
+    };
+    let mut fr = Frame {
+        bottom: mk(),
+        left: mk(),
+        right: mk(),
+        top_l: mk(),
+        top_r: mk(),
+        pill: make(hi, &cls, WS_EX_LAYERED),
+        font: null_mut(),
+        font_k: 0.0,
+    };
+    let mut phase = Phase::Hidden;
+    let mut p = 0f32; // стадия рамки 0..1
+    let mut last = Instant::now();
+    let mut shown_gen = u32::MAX; // для какой записи уже было появление
+    let mut rect_last = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut k = 1.0f32;
+    let mut drawn = (-1f32, u64::MAX, 0u8, RECT { left: 0, top: 0, right: 0, bottom: 0 });
+    let t0 = Instant::now();
+    let mut top_tick = 0u32;
+    let note_w = make(hi, &cls, WS_EX_LAYERED);
+    let mut note_a = 0f32; // прозрачность подсказки 0..1
+    let mut note_img: Option<(String, f32, Vec<u32>, i32, i32)> = None;
+    let mut note_pos = (i32::MIN, i32::MIN, 0u8);
+    let mut note_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    loop {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let (game, gen, enabled, secs) = CTRL.lock().map(|c| (c.game, c.gen, c.enabled, c.secs)).unwrap_or((0, 0, false, 0));
+        let g = game as HWND;
         // рамку видно, только когда ты в игре (в других окнах она бы мешала)
-        let want = enabled && st.game != 0 && IsWindow(g) != 0 && IsIconic(g) == 0 && fg == g;
-        if !want {
-            hide_frame(st);
-            return;
+        let vis = if enabled && game != 0 && GetForegroundWindow() == g { game_rect(g) } else { None };
+        let dt = last.elapsed().as_secs_f32() * 1000.0;
+        last = Instant::now();
+        if let Some(r) = vis {
+            rect_last = r;
+            k = dpi_k(g);
         }
-        let mut cr: RECT = std::mem::zeroed();
-        GetClientRect(g, &mut cr);
-        let mut p = POINT { x: 0, y: 0 };
-        ClientToScreen(g, &mut p);
-        let r = RECT { left: p.x, top: p.y, right: p.x + cr.right, bottom: p.y + cr.bottom };
-        if r.right - r.left < 50 || r.bottom - r.top < 50 {
-            hide_frame(st);
-            return;
-        }
-        let k = dpi_k(g);
-        let t = (3.0 * k).round() as i32;
-        let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-        let moved = r.left != st.last_rect.left
-            || r.top != st.last_rect.top
-            || r.right != st.last_rect.right
-            || r.bottom != st.last_rect.bottom;
-        if moved || !st.shown {
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            let pos = [(r.left, r.top, w, t), (r.left, r.bottom - t, w, t), (r.left, r.top, t, h), (r.right - t, r.top, t, h)];
-            for (e, (x, y, ww, hh)) in st.edges.iter().zip(pos) {
-                SetWindowPos(*e, HWND_TOPMOST, x, y, ww, hh, flags);
+        phase = match (phase, vis.is_some(), game != 0) {
+            // запись идёт и игру видно
+            (Phase::Hidden, true, true) if shown_gen != gen => {
+                shown_gen = gen;
+                p = 0.0;
+                Phase::In
             }
-            st.last_rect = r;
-        }
-        // плашка с временем — сверху по центру, чуть ниже рамки
-        let txt = format!("●  ЗАПИСЬ  {}:{:02}", secs / 60, secs % 60);
-        let (pw, ph) = ((150.0 * k) as i32, (26.0 * k) as i32);
-        if st.pill_font.is_null() || moved || !st.shown {
-            if !st.pill_font.is_null() {
-                DeleteObject(st.pill_font);
+            (Phase::Hidden, true, true) => {
+                p = 1.0; // вернулся в игру — рамка сразу на месте
+                Phase::Shown
             }
-            st.pill_font = gfx::font((13.0 * k) as i32, 700, false, "Segoe UI");
-            let px = (r.left + r.right) / 2 - pw / 2;
-            SetWindowPos(st.pill, HWND_TOPMOST, px, r.top + t + (6.0 * k) as i32, pw, ph, flags);
-            let rgn = CreateRoundRectRgn(0, 0, pw + 1, ph + 1, ph, ph);
-            SetWindowRgn(st.pill, rgn, 1);
-        }
-        if txt != st.pill_text {
-            st.pill_text = txt;
-            InvalidateRect(st.pill, null_mut(), 1);
-        }
-        // «дыхание»: прозрачность рамки плавно ходит туда-сюда (период ~1,6 с)
-        let ph_ = (ticks % 16) as f32 / 16.0 * std::f32::consts::TAU;
-        let a = (175.0 + 60.0 * ph_.cos()) as u8;
-        for e in st.edges {
-            SetLayeredWindowAttributes(e, 0, a, LWA_ALPHA);
-        }
-        if !st.shown {
-            st.shown = true;
-        } else if ticks % 10 == 0 {
-            // игры иногда встают поверх «поверх всех»
-            for e in st.edges {
-                SetWindowPos(e, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            (Phase::Out, true, true) => Phase::In,
+            // запись остановлена — уходим, если было видно
+            (Phase::In | Phase::Shown, _, false) => Phase::Out,
+            // ушёл из игры (или свернул) — прячем сразу
+            (Phase::In | Phase::Shown, false, true) => {
+                fr.hide();
+                Phase::Hidden
             }
-            SetWindowPos(st.pill, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            (ph, _, _) => ph,
+        };
+        match phase {
+            Phase::In => {
+                p += dt / T_FRAME_IN;
+                if p >= 1.0 {
+                    p = 1.0;
+                    phase = Phase::Shown;
+                }
+            }
+            Phase::Out => {
+                p -= dt / T_FRAME_OUT;
+                if p <= 0.0 {
+                    p = 0.0;
+                    fr.hide();
+                    phase = Phase::Hidden;
+                }
+            }
+            _ => {}
         }
-    });
+        let mut animating = matches!(phase, Phase::In | Phase::Out);
+        // ---- подсказка поверх игры (замер FPS) ----
+        let (ng, ntext, nuntil) = CTRL.lock().map(|c| (c.note_game, c.note.clone(), c.note_until)).unwrap_or((0, String::new(), None));
+        let nrect = if ng != 0 && nuntil.is_some_and(|u| Instant::now() < u) && GetForegroundWindow() == ng as HWND {
+            game_rect(ng as HWND)
+        } else {
+            None
+        };
+        if let Some(r) = nrect {
+            note_rect = r;
+        }
+        let target = if nrect.is_some() { 1.0 } else { 0.0 };
+        if note_a != target {
+            note_a = if target > note_a { (note_a + dt / 180.0).min(1.0) } else { (note_a - dt / 220.0).max(0.0) };
+            animating = true;
+        }
+        if note_a <= 0.0 {
+            if note_pos.2 != 0 {
+                ShowWindow(note_w, SW_HIDE);
+                note_pos = (i32::MIN, i32::MIN, 0);
+            }
+        } else {
+            let r = note_rect;
+            let kk = dpi_k(ng as HWND);
+            if note_img.as_ref().is_none_or(|n| n.0 != ntext || n.1 != kk) && !ntext.is_empty() {
+                note_img = note_px(&ntext, kk).map(|(px, w, h)| (ntext.clone(), kk, px, w, h));
+                note_pos = (i32::MIN, i32::MIN, 0);
+            }
+            if let Some((_, _, px, w, h)) = &note_img {
+                // под плашкой записи, если она видна; появляется, чуть съезжая сверху
+                let below = if phase != Phase::Hidden { (40.0 * kk) as i32 } else { (14.0 * kk) as i32 };
+                let e = ease_out(note_a);
+                let x = (r.left + r.right) / 2 - w / 2;
+                let y = r.top + below - ((1.0 - e) * 10.0 * kk) as i32;
+                let a = (e * 255.0) as u8;
+                if (x, y, a) != note_pos {
+                    if note_pos.0 == i32::MIN {
+                        push(note_w, px, *w, *h, x, y, a);
+                    } else {
+                        let dst = POINT { x, y };
+                        let blend = BLENDFUNCTION {
+                            BlendOp: AC_SRC_OVER as u8,
+                            BlendFlags: 0,
+                            SourceConstantAlpha: a,
+                            AlphaFormat: AC_SRC_ALPHA as u8,
+                        };
+                        UpdateLayeredWindow(note_w, null_mut(), &dst, null(), null_mut(), null(), 0, &blend, ULW_ALPHA);
+                    }
+                    note_pos = (x, y, a);
+                }
+            }
+        }
+        if phase != Phase::Hidden {
+            // «дыхание»: прозрачность рамки плавно ходит туда-сюда (период ~1,6 с)
+            let ph_ = t0.elapsed().as_secs_f32() / 1.6 * std::f32::consts::TAU;
+            let a = if phase == Phase::Shown { (175.0 + 60.0 * ph_.cos()) as u8 } else { 225 };
+            let e = ease_in_out(p);
+            let r = rect_last;
+            let same_rect = r.left == drawn.3.left && r.top == drawn.3.top && r.right == drawn.3.right && r.bottom == drawn.3.bottom;
+            if animating || !same_rect || drawn.1 != secs || drawn.0 != e {
+                fr.draw(&r, k, e, secs, a);
+                drawn = (e, secs, a, r);
+            } else if drawn.2.abs_diff(a) >= 3 {
+                for ed in fr.edges() {
+                    SetLayeredWindowAttributes(ed, 0, a, LWA_ALPHA);
+                }
+                drawn.2 = a;
+            }
+            top_tick += 1;
+            if !animating && top_tick % 20 == 0 {
+                // игры иногда встают поверх «поверх всех»
+                for ed in fr.edges() {
+                    if IsWindowVisible(ed) != 0 {
+                        SetWindowPos(ed, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                }
+                SetWindowPos(fr.pill, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        if animating {
+            // ждём следующий кадр экрана — движение ровное
+            if DwmFlush() < 0 {
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(if phase == Phase::Hidden { 60 } else { 50 }));
+        }
+    }
 }
 
 /// Показать всплывашку скриншота. `near` — окно игры (на каком мониторе показывать).

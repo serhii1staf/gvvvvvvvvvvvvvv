@@ -24,6 +24,7 @@ mod player;
 mod settings;
 mod sysinfo;
 mod thumbs;
+mod fpsmeter;
 mod xhair;
 mod zoom;
 
@@ -123,6 +124,8 @@ const BWHITE: u32 = 236;
 const BFPS: u32 = 237;
 const BGM: u32 = 238;
 const UNDO: u32 = 239;
+/// «📊 Замерить FPS»
+const FPS_TEST: u32 = 460;
 const THEME: u32 = 240;
 const RBXPROF: u32 = 241;
 const RBXGAME: u32 = 242;
@@ -296,6 +299,21 @@ impl Fonts {
     }
 }
 
+/// Замер FPS: 0 — разгон без ускорения, 1 — замер без ускорения, 2 — разгон с ускорением, 3 — замер с ним.
+struct FpsTest {
+    meter: fpsmeter::Meter,
+    hwnd: isize,
+    phase: u8,
+    /// сколько секунд текущей стадии игра была на переднем плане
+    acc: f32,
+    frames: u64,
+    last_frames: u64,
+    last: std::time::Instant,
+    started: std::time::Instant,
+    /// FPS без ускорения
+    without: f32,
+}
+
 struct App {
     hwnd: HWND,
     edit: HWND,
@@ -317,6 +335,8 @@ struct App {
     rec_view: u8,
     rec_msg: String,
     rec_files: Vec<std::path::PathBuf>,
+    /// идёт замер FPS (без ускорения → с ускорением)
+    fps_test: Option<FpsTest>,
     /// горячие клавиши F7/F8 заняты другой программой
     rec_hk_fail: bool,
     /// записи, отмеченные для склейки (по порядку отметки)
@@ -694,6 +714,9 @@ impl App {
     fn bchk_rect(&self, i: usize) -> RECT {
         self.row(196 + i as i32 * 38, 22)
     }
+    fn fps_test_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 200, 551, 190, 28)
+    }
     fn undo_rect(&self) -> RECT {
         self.r(CX + self.cw() - 220, 116, 220, 46)
     }
@@ -1044,6 +1067,7 @@ impl App {
             TAB_BOOST => {
                 v.push((UNDO, self.undo_rect()));
                 v.push((RESTART, self.restart_rect()));
+                v.push((FPS_TEST, self.fps_test_rect()));
                 for (i, id) in BOOST_IDS.iter().enumerate() {
                     v.push((*id, self.bchk_rect(i)));
                 }
@@ -1399,6 +1423,7 @@ impl App {
             AI_LONG => self.settings.ai_long = !self.settings.ai_long,
             AI_AUTO => self.settings.ai_auto = !self.settings.ai_auto,
             UNDO => self.undo_all(),
+            FPS_TEST => self.fps_test_toggle(),
             BFPS => {
                 self.settings.fps_cap = !self.settings.fps_cap;
                 self.apply_fps_cap(true);
@@ -2740,6 +2765,12 @@ impl App {
     }
 
     fn run_boost(&mut self) {
+        // замер FPS: первая половина — без ускорения (для сравнения)
+        if self.fps_test.as_ref().is_some_and(|t| t.phase < 2) {
+            self.boost.restore_all();
+            self.boosted.clear();
+            return;
+        }
         let s = &self.settings;
         let sb = self.smart_boost;
         // при перегрузе — приоритет и фон, а питание только если включено (тихий режим не ломаем)
@@ -2749,6 +2780,141 @@ impl App {
         let names = self.boost.tick(&want, pid, fg);
         if names != self.boosted {
             self.boosted = names;
+            self.invalidate();
+        }
+    }
+
+    /// «📊 Замерить FPS»: считаем кадры окна игры 8 с без ускорения, потом 8 с с ускорением.
+    unsafe fn fps_test_toggle(&mut self) {
+        if let Some(t) = self.fps_test.take() {
+            overlay::note(t.hwnd, "", 0.0);
+            t.meter.stop();
+            self.boost_msg = "Замер остановлен.".into();
+            self.run_boost();
+            return;
+        }
+        if self.game.pid == 0 {
+            self.boost_msg = "Сначала запусти игру — замер считает кадры её окна.".into();
+            return;
+        }
+        let h = boost::main_window(self.game.pid);
+        if h.is_null() {
+            self.boost_msg = "Не нашёл окно игры — разверни её и нажми ещё раз.".into();
+            return;
+        }
+        match fpsmeter::start(h as isize) {
+            Ok(meter) => {
+                self.boost.restore_all();
+                self.boosted.clear();
+                let now = std::time::Instant::now();
+                self.fps_test = Some(FpsTest {
+                    meter,
+                    hwnd: h as isize,
+                    phase: 0,
+                    acc: 0.0,
+                    frames: 0,
+                    last_frames: fpsmeter::frames(),
+                    last: now,
+                    started: now,
+                    without: 0.0,
+                });
+                self.boost_msg = "📊 Замер: переключаюсь в игру. 8 с без ускорения, потом 8 с с ускорением —                                   стой на месте или делай одно и то же."
+                    .into();
+                overlay::note(h as isize, "Замер FPS · готовлюсь…", 4.0);
+                if boost::is_iconic(h) {
+                    ShowWindow(h, SW_RESTORE);
+                }
+                SetForegroundWindow(h);
+            }
+            Err(e) => self.boost_msg = e,
+        }
+    }
+
+    /// Раз в 100 мс, пока идёт замер. Считаем только время, когда игра на переднем плане.
+    fn fps_test_tick(&mut self) {
+        const WARM: f32 = 1.5;
+        const MEAS: f32 = 8.0;
+        let Some(t) = self.fps_test.as_mut() else { return };
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(t.last).as_secs_f32();
+        t.last = now;
+        let f = fpsmeter::frames();
+        let df = f.saturating_sub(t.last_frames);
+        t.last_frames = f;
+        let (alive, fg) = unsafe { (IsWindow(t.hwnd as HWND) != 0, GetForegroundWindow() as isize == t.hwnd) };
+        if !alive || t.started.elapsed().as_secs() > 150 {
+            let t = self.fps_test.take();
+            if let Some(t) = t {
+                overlay::note(t.hwnd, "", 0.0);
+                t.meter.stop();
+            }
+            self.boost_msg = if alive {
+                "Замер не закончился: ты почти не был в игре. Нажми «📊 Замерить FPS» и останься в игре на 20 с.".into()
+            } else {
+                "Замер прерван: игра закрылась.".into()
+            };
+            self.run_boost();
+            self.invalidate();
+            return;
+        }
+        if !fg {
+            return;
+        }
+        t.acc += dt;
+        t.frames += df;
+        let hwnd = t.hwnd;
+        let mut boost_now = false;
+        let mut done: Option<(f32, f32)> = None;
+        match t.phase {
+            0 | 2 if t.acc >= WARM => {
+                t.phase += 1;
+                t.acc = 0.0;
+                t.frames = 0;
+            }
+            1 if t.acc >= MEAS => {
+                t.without = t.frames as f32 / t.acc;
+                t.phase = 2;
+                t.acc = 0.0;
+                t.frames = 0;
+                boost_now = true;
+            }
+            3 if t.acc >= MEAS => done = Some((t.without, t.frames as f32 / t.acc)),
+            _ => {}
+        }
+        let (phase, acc) = (t.phase, t.acc);
+        if let Some((a, b)) = done {
+            if let Some(t) = self.fps_test.take() {
+                t.meter.stop();
+            }
+            let pct = (b - a) / a.max(1.0) * 100.0;
+            let hz = self.spec.hz as f32;
+            let mut msg = format!("📊 FPS в игре: без ускорения {a:.0} → с ускорением {b:.0} ({pct:+.0}%).");
+            if hz > 20.0 && a >= hz * 0.93 && b >= hz * 0.93 {
+                msg += &format!(
+                    " Оба раза — предел экрана {hz:.0} Гц: игра выдаёт столько, сколько экран показывает. \
+                     Ускорение даёт запас на тяжёлые моменты."
+                );
+            } else if pct < 3.0 {
+                msg += " Ускорение Windows почти ничего не добавило — FPS упирается в видеокарту и графику. \
+                        Сильнее всего поможет «⚡ Максимум FPS» во вкладке «Графика» + перезапуск Roblox.";
+            } else {
+                msg += " Ускорение работает.";
+            }
+            self.boost_msg = msg;
+            overlay::note(hwnd, &format!("FPS: {a:.0} без ускорения → {b:.0} с ускорением ({pct:+.0}%)"), 7.0);
+            self.run_boost();
+            self.invalidate();
+            return;
+        }
+        let text = match phase {
+            0 => "Замер FPS · готовлюсь…".to_string(),
+            1 => format!("Замер FPS · без ускорения · {:.0} с", (MEAS - acc).max(0.0).ceil()),
+            2 => "Замер FPS · включаю ускорение…".to_string(),
+            _ => format!("Замер FPS · с ускорением · {:.0} с", (MEAS - acc).max(0.0).ceil()),
+        };
+        overlay::note(hwnd, &text, 2.0);
+        if boost_now {
+            self.run_boost();
             self.invalidate();
         }
     }
@@ -3926,12 +4092,17 @@ impl App {
             self.fps_cap_value()
         );
         let rows: [(u32, &str, bool, &str); 9] = [
-            (BPRIO, "Высокий приоритет игре", s.boost_prio, "Процессор — игре в первую очередь, пока её окно активно."),
+            (
+                BPRIO,
+                "Высокий приоритет игре",
+                s.boost_prio,
+                "Процессор и видеокарта — игре в первую очередь, без «экономии» Windows, пока ты в игре.",
+            ),
             (
                 BBG,
                 "Притормозить фоновые программы",
                 s.boost_bg,
-                "Браузеры, лаунчеры, облака — низкий приоритет, пока ты в игре. Discord не трогаем.",
+                "Браузеры, лаунчеры, облака — низкий приоритет; мало памяти — освобождаем её для игры. Discord не трогаем.",
             ),
             (
                 BPOWER,
@@ -4011,8 +4182,12 @@ impl App {
                 (format!("✓ {}", parts.join(" · ")), GREEN)
             }
         };
-        let tr = rect(sr.left + self.s(12), sr.top + self.s(5), sr.right - self.s(10), sr.bottom - self.s(3));
-        text(hdc, &st, &tr, f.body_b, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        let fr = self.fps_test_rect();
+        let label = if self.fps_test.is_some() { "■ Остановить замер" } else { "📊 Замерить FPS" };
+        self.action_btn(hdc, FPS_TEST, &fr, label, self.fps_test.is_none() && self.game.pid != 0);
+        let tr = rect(sr.left + self.s(12), sr.top + self.s(5), fr.left - self.s(10), sr.bottom - self.s(3));
+        let font = if st.chars().count() > 90 { f.small } else { f.body_b };
+        text(hdc, &st, &tr, font, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         self.note(
             hdc,
             "Безопасно: в игры и их память ничего не пишем, разгона и драйверов нет — железу ничего не грозит. Всё, что \
@@ -5036,7 +5211,14 @@ impl App {
         let f = &self.fonts;
         let busy = ai::BUSY.load(Relaxed);
         let model = ai::MODEL.lock().map(|m| m.clone()).unwrap_or_default();
-        let head = if model.is_empty() { "ИИ-ПОМОЩНИК · НАСТОЯЩАЯ НЕЙРОСЕТЬ".to_string() } else { format!("ИИ-ПОМОЩНИК · {}", model.to_uppercase()) };
+        let head = if model.is_empty() {
+            "ИИ-ПОМОЩНИК · НАСТОЯЩАЯ НЕЙРОСЕТЬ".to_string()
+        } else if model.contains("Pollinations") || model.contains("Hack Club") {
+            // сильные бесплатные модели были заняты — ответила запасная; название сервиса ни о чём не говорит
+            "ИИ-ПОМОЩНИК · БЕЗ КЛЮЧА · ЗАПАСНАЯ МОДЕЛЬ".to_string()
+        } else {
+            format!("ИИ-ПОМОЩНИК · {}", model.to_uppercase())
+        };
         self.label(hdc, &head, 96);
         let cr = self.ai_chat_rect();
         card(hdc, &cr, CARD(), INK3(), self.s(2));
@@ -5912,6 +6094,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 TIMER_UI => {
                     a.ticks = a.ticks.wrapping_add(1);
                     overlay::tick(a.rec_ovl(), rec::elapsed().unwrap_or(0), a.ticks);
+                    a.fps_test_tick();
                     // запись: окно игры закрылось — сохраняем; время записи на кнопке — раз в секунду
                     if rec::recording() {
                         rec::poll();
@@ -6128,6 +6311,23 @@ fn main() {
         ai::self_test(&args[2]);
         return;
     }
+    // проверка в CI: AutoClicker.exe --fps-test "Заголовок окна" out.txt — сколько кадров в секунду показывает окно
+    if args.len() >= 4 && args[1] == "--fps-test" {
+        let h = unsafe { FindWindowW(null_mut(), wide(&args[2]).as_ptr()) };
+        let res = match fpsmeter::start(h as isize) {
+            Ok(m) => {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                let (f0, t0) = (fpsmeter::frames(), std::time::Instant::now());
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                let fps = (fpsmeter::frames() - f0) as f32 / t0.elapsed().as_secs_f32();
+                m.stop();
+                format!("OK {fps:.1} FPS")
+            }
+            Err(e) => format!("ERR {e}"),
+        };
+        let _ = std::fs::write(&args[3], res);
+        return;
+    }
     // если в прошлый раз программа закрылась аварийно — вернуть схему питания
     boost::recover_power();
 
@@ -6280,6 +6480,7 @@ fn main() {
             rec_view: 0,
             rec_msg: String::new(),
             rec_files: Vec::new(),
+            fps_test: None,
             rec_hk_fail: false,
             rec_sel: Vec::new(),
             rec_joining: false,

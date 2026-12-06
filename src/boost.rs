@@ -13,11 +13,19 @@ use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, INVALID_HAN
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Power::{PowerGetActiveScheme, PowerSetActiveScheme};
+use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetPriorityClass, OpenProcess, SetPriorityClass, TerminateProcess, WaitForSingleObject,
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
+use windows_sys::Win32::System::Threading::{
+    ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_INFORMATION,
+    PROCESS_SET_QUOTA,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -117,6 +125,10 @@ pub struct Boost {
     power_prev: Option<GUID>,
     pub power_failed: bool,
     own_raised: bool,
+    /// pid игры и её прежний приоритет у видеокарты
+    gpu_prev: Option<(u32, i32)>,
+    /// кому уже освободили память
+    trimmed: Vec<u32>,
 }
 
 pub struct Want {
@@ -150,6 +162,77 @@ pub fn processes() -> Vec<(u32, String)> {
     v
 }
 
+type KmtSet = unsafe extern "system" fn(HANDLE, i32) -> i32;
+type KmtGet = unsafe extern "system" fn(HANDLE, *mut i32) -> i32;
+
+/// Приоритет игры у ВИДЕОКАРТЫ (как приоритет процессора, только для GPU): когда видеокарту делят
+/// браузер с видео, Discord, запись — кадры игры идут первыми. Вернуть прежний (None — не дала).
+fn set_gpu_class(pid: u32, class: i32) -> Option<i32> {
+    unsafe {
+        let gdi = GetModuleHandleW(wide("gdi32.dll").as_ptr());
+        if gdi.is_null() {
+            return None;
+        }
+        let set = GetProcAddress(gdi, b"D3DKMTSetProcessSchedulingPriorityClass\0".as_ptr())?;
+        let get = GetProcAddress(gdi, b"D3DKMTGetProcessSchedulingPriorityClass\0".as_ptr())?;
+        let set: KmtSet = std::mem::transmute(set);
+        let get: KmtGet = std::mem::transmute(get);
+        let h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut prev = 2i32; // NORMAL
+        let _ = get(h, &mut prev);
+        let ok = set(h, class) >= 0;
+        CloseHandle(h);
+        ok.then_some(prev)
+    }
+}
+
+/// Не давать Windows «экономить» на игре (EcoQoS / Power Throttling): на ноутбуках и Windows 11
+/// процесс иногда переводится на медленные ядра и низкие частоты. `on=false` — решает снова Windows.
+fn set_no_throttle(pid: u32, on: bool) {
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        if h.is_null() {
+            return;
+        }
+        let st = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+            StateMask: 0,
+        };
+        SetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            &st as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+        CloseHandle(h);
+    }
+}
+
+/// Свободной памяти меньше трети?
+fn ram_tight() -> bool {
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        GlobalMemoryStatusEx(&mut m) != 0 && m.ullTotalPhys > 0 && m.ullAvailPhys * 3 < m.ullTotalPhys
+    }
+}
+
+/// Выгрузить из оперативной памяти то, что фоновая программа сейчас не использует (как делает сама
+/// Windows, когда памяти мало, — только сразу). Игре достаётся больше памяти — меньше подлагиваний.
+fn trim_memory(pid: u32) {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, 0, pid);
+        if !h.is_null() {
+            K32EmptyWorkingSet(h);
+            CloseHandle(h);
+        }
+    }
+}
+
 /// Поменять класс приоритета; вернуть прежний (None — Windows не дала).
 fn set_class(pid: u32, class: u32, only_if: Option<u32>) -> Option<u32> {
     unsafe {
@@ -180,6 +263,9 @@ impl Boost {
                 if let Some(prev) = set_class(pid, HIGH_PRIORITY_CLASS, None) {
                     self.game = Some((pid, prev));
                 }
+                // видеокарта — тоже игре в первую очередь, и без «экономии» на ней
+                self.gpu_prev = set_gpu_class(pid, 4).map(|p| (pid, p));
+                set_no_throttle(pid, true);
             }
         }
         // свой процесс чуть выше обычного: перехват мыши не должен ждать игру → мышь не лагает
@@ -197,6 +283,8 @@ impl Boost {
             let procs = processes();
             // закрытые процессы забываем
             self.lowered.retain(|pid, _| procs.iter().any(|(p, _)| p == pid));
+            self.trimmed.retain(|pid| procs.iter().any(|(p, _)| p == pid));
+            let tight = ram_tight();
             for (pid, exe) in &procs {
                 if !HEAVY.contains(&exe.as_str()) {
                     continue;
@@ -208,6 +296,11 @@ impl Boost {
                     }
                 }
                 if self.lowered.contains_key(pid) {
+                    // памяти мало — освобождаем то, что браузер/лаунчер держит без дела (раз на процесс)
+                    if tight && !self.trimmed.contains(pid) {
+                        trim_memory(*pid);
+                        self.trimmed.push(*pid);
+                    }
                     let nice = exe.trim_end_matches(".exe").to_string();
                     if !names.contains(&nice) {
                         names.push(nice);
@@ -260,6 +353,10 @@ impl Boost {
     fn restore_game(&mut self) {
         if let Some((pid, prev)) = self.game.take() {
             set_class(pid, prev, Some(HIGH_PRIORITY_CLASS));
+            set_no_throttle(pid, false);
+        }
+        if let Some((pid, prev)) = self.gpu_prev.take() {
+            set_gpu_class(pid, prev);
         }
     }
     fn restore_background(&mut self) {
