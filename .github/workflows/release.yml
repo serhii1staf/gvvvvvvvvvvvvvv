@@ -91,8 +91,8 @@ jobs:
           New-Item -ItemType Directory -Force (Join-Path $rbv 'ClientSettings') | Out-Null
           Copy-Item C:\Windows\System32\PING.EXE (Join-Path $rbv 'RobloxPlayerBeta.exe')
           $rbjson = Join-Path $rbv 'ClientSettings\ClientAppSettings.json'
-          # текстура материала «Металл», как у Roblox: DDS DXT1 512×512, 10 мип-уровней
-          $texd = Join-Path $rbv 'PlatformContent\pc\textures\metal'
+          # текстура пластика, как у Roblox: DDS DXT1 512×512, 10 мип-уровней; звук смерти
+          $texd = Join-Path $rbv 'PlatformContent\pc\textures\plastic'
           New-Item -ItemType Directory -Force $texd | Out-Null
           $dds = Join-Path $texd 'diffuse.dds'
           $db = New-Object byte[] (128 + 174776)
@@ -103,6 +103,10 @@ jobs:
           [Text.Encoding]::ASCII.GetBytes('DXT1').CopyTo($db, 84)
           for ($q = 128; $q -lt $db.Length; $q += 7) { $db[$q] = 0x5A }
           [IO.File]::WriteAllBytes($dds, $db)
+          $sndd = Join-Path $rbv 'content\sounds'
+          New-Item -ItemType Directory -Force $sndd | Out-Null
+          $oof = Join-Path $sndd 'oof.ogg'
+          [IO.File]::WriteAllBytes($oof, [byte[]](@(0x4F, 0x67, 0x67, 0x53) + (1..400 | ForEach-Object { 7 })))
           [IO.File]::WriteAllText($rbjson, '{ "FFlagUserOwnFlag": "True" }')
           # лог Roblox (как его пишет сам Roblox): официальный аккаунт Roblox (id 1) зашёл в Crossroads (place 1818)
           $rblogs = Join-Path $env:LOCALAPPDATA 'Roblox\logs'
@@ -408,19 +412,30 @@ jobs:
               Write-Host "::error::«Максимум FPS» записал не те флаги: $($j -replace '\s+', ' ')"; exit 1
             }
             Write-Host "::notice::«Максимум FPS»: $($j -replace '\s+', ' ')"
-            # текстуры материалов: «Металл» → «Золото»
-            ClickApp 302 530                               # материал «Металл»
-            ClickApp 389 564                               # узор «Золото»
+            # текстуры и звуки: страница с предпросмотром, «Пластик» → «Золото», смерть — без звука
+            ClickApp 397 539                               # «Текстуры и звуки →»
+            Start-Sleep -Seconds 2                         # поиск файлов Roblox в фоне
+            ClickApp 302 141                               # «Пластик»
+            ClickApp 389 236                               # плитка «Золото»
             Start-Sleep -Seconds 3
             $d = [IO.File]::ReadAllBytes($dds)
             $sig = [Text.Encoding]::ASCII.GetString($d, 32, 4)
             if ($sig -ne 'ACLK' -or $d.Length -ne 174904 -or -not (Test-Path "$dds.autoclicker-orig")) {
               Write-Host "::error::Текстура не заменена: подпись=$sig размер=$($d.Length) оригинал=$(Test-Path "$dds.autoclicker-orig")"; exit 1
             }
-            Write-Host "::notice::Текстура «Металл» заменена (DXT1 512×512, 10 мипов, $($d.Length) байт), оригинал сохранён"
+            Write-Host "::notice::Текстура «Пластик» заменена (DXT1 512×512, 10 мипов, $($d.Length) байт), оригинал сохранён"
+            ClickApp 480 378                               # «Смерть» → «Без звука»
+            Start-Sleep -Seconds 2
+            $ob = [IO.File]::ReadAllBytes($oof)
+            if ([Text.Encoding]::ASCII.GetString($ob, 0, 4) -ne 'RIFF' -or -not (Test-Path "$oof.autoclicker-orig")) {
+              Write-Host "::error::Звук смерти не заменён: $([Text.Encoding]::ASCII.GetString($ob, 0, 4))"; exit 1
+            }
+            Write-Host "::notice::Звук смерти заменён тишиной (WAV), оригинал сохранён"
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             Start-Sleep -Milliseconds 300
             AppShot "docs/screenshot-textures.png"
+            ClickApp 875 104                               # «← Назад к графике»
+            Start-Sleep -Milliseconds 300
 
             # ---- 6б. вкладка «Прицел» и тёмная тема (Roblox ещё «запущен» — видна карточка с аватаркой) ----
             Tab 5
@@ -532,6 +547,10 @@ jobs:
             $d = [IO.File]::ReadAllBytes($dds)
             if ([Text.Encoding]::ASCII.GetString($d, 32, 4) -eq 'ACLK' -or $d.Length -ne 174904 -or (Test-Path "$dds.autoclicker-orig")) {
               Write-Host "::error::«Вернуть всё» не вернул родную текстуру"; exit 1
+            }
+            $ob = [IO.File]::ReadAllBytes($oof)
+            if ([Text.Encoding]::ASCII.GetString($ob, 0, 4) -ne 'OggS' -or (Test-Path "$oof.autoclicker-orig")) {
+              Write-Host "::error::«Вернуть всё» не вернул родной звук"; exit 1
             }
             Write-Host "::notice::«Вернуть всё как было»: родная текстура материала на месте"
             # выход из игры в меню Roblox: программа должна понять, что ты уже не в игре

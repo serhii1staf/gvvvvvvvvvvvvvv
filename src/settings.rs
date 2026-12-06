@@ -126,7 +126,7 @@ pub fn load() -> Settings {
             continue;
         }
         if let Some(m) = k.strip_prefix("tex_") {
-            if !v.is_empty() && crate::rbxtex::MATS.iter().any(|(x, _)| *x == m) {
+            if !v.is_empty() && crate::rbxtex::known(m) {
                 s.tex.push((m.to_string(), v.to_string()));
             }
             continue;

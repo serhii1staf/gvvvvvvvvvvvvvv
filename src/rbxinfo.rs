@@ -68,6 +68,10 @@ pub struct Info {
     pub presence_ok: i8,
     /// решили, что игрок уже вышел, хотя строки выхода в логе нет
     pub left_quiet: bool,
+    /// свой настоящий пинг до сервера (ICMP, раз в 5 с); 0 — сервер не отвечает на ping
+    pub my_ping: u32,
+    /// когда последний раз обновили данные сервера из списка Roblox
+    pub server_at: Option<Instant>,
 }
 
 /// Код страны → по-русски (самые частые места серверов Roblox).
@@ -159,6 +163,40 @@ fn presence(user: u64) -> Option<u64> {
     }
     let j: serde_json::Value = serde_json::from_slice(&b).ok()?;
     j.pointer("/userPresences/0/userPresenceType")?.as_u64()
+}
+
+#[link(name = "iphlpapi")]
+extern "system" {
+    fn IcmpCreateFile() -> isize;
+    fn IcmpSendEcho(h: isize, dst: u32, data: *const u8, size: u16, opts: *const u8, reply: *mut u8, reply_size: u32, timeout: u32) -> u32;
+    fn IcmpCloseHandle(h: isize) -> i32;
+}
+
+/// Пинг до адреса (как команда ping): время ответа в мс или None, если не отвечает.
+fn icmp_ping(ip: &str) -> Option<u32> {
+    let o: Vec<u8> = ip.split('.').filter_map(|x| x.parse().ok()).collect();
+    if o.len() != 4 {
+        return None;
+    }
+    // IPAddr — байты адреса по порядку (сетевой порядок)
+    let addr = u32::from_ne_bytes([o[0], o[1], o[2], o[3]]);
+    unsafe {
+        let h = IcmpCreateFile();
+        if h == 0 || h == -1 {
+            return None;
+        }
+        let data = [0x61u8; 32];
+        let mut reply = [0u64; 32]; // ICMP_ECHO_REPLY + данные, выровнено
+        let n = IcmpSendEcho(h, addr, data.as_ptr(), data.len() as u16, std::ptr::null(), reply.as_mut_ptr() as *mut u8, 256, 1000);
+        IcmpCloseHandle(h);
+        if n == 0 {
+            return None;
+        }
+        let b = std::slice::from_raw_parts(reply.as_ptr() as *const u8, 16);
+        let status = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        let rtt = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+        (status == 0).then_some(rtt.max(1))
+    }
 }
 
 /// Лог молчит дольше этого — проверяем по API Roblox, не вышел ли игрок в меню.
@@ -562,6 +600,11 @@ pub fn report() -> String {
             },
             i.left_quiet
         );
+        let _ = writeln!(
+            o,
+            "Пинг: свой до сервера {} мс (0 — сервер не отвечает на ping) · по списку Roblox {} мс · игроков {}/{}\r",
+            i.my_ping, i.server_ping, i.server_players, i.server_max
+        );
     }
     let _ = writeln!(o, "\r\nПроцессы Roblox / лаунчеров:\r");
     let procs = crate::boost::roblox_launches();
@@ -838,6 +881,8 @@ pub fn spawn(hwnd: isize) {
         let mut presence_job = String::new(); // для какого входа уже проверили «можно ли верить»
         let mut presence_next = Instant::now();
         let mut left_quiet = false;
+        let mut ping_next = Instant::now();
+        let mut ping_fail = 0u32;
         let mut server_done = String::new();
         let mut server_retry = Instant::now();
         let mut ip_done = String::new();
@@ -941,10 +986,27 @@ pub fn spawn(hwnd: isize) {
             if st.in_game && !st.server_ip.is_empty() && st.server_ip != ip_done {
                 ip_done = st.server_ip.clone();
                 info.server_ip = st.server_ip.clone();
+                info.my_ping = 0;
+                ping_fail = 0;
+                ping_next = Instant::now();
                 info.server_loc = locate(&st.server_ip);
                 changed = true;
             }
-            // свой сервер в списке серверов игры (раз при входе и раз в 2 минуты)
+            // свой настоящий пинг до сервера — раз в 5 секунд (если сервер не отвечает на ping —
+            // реже, и показываем пинг из списка серверов Roblox)
+            if st.in_game && !info.server_ip.is_empty() && Instant::now() >= ping_next {
+                let p = icmp_ping(&info.server_ip).unwrap_or(0);
+                ping_fail = if p == 0 { ping_fail + 1 } else { 0 };
+                if p != info.my_ping {
+                    info.my_ping = p;
+                    changed = true;
+                }
+                ping_next = Instant::now() + Duration::from_secs(if ping_fail >= 3 { 30 } else { 5 });
+            } else if !st.in_game && info.my_ping != 0 {
+                info.my_ping = 0;
+                changed = true;
+            }
+            // свой сервер в списке серверов игры (раз при входе и раз в 30 секунд)
             if st.in_game && st.place_id != 0 && !st.job_id.is_empty() && Instant::now() >= server_retry {
                 let new = st.job_id != server_done;
                 if new {
@@ -954,6 +1016,9 @@ pub fn spawn(hwnd: isize) {
                 }
                 let ok = fetch_server(&mut info, st.place_id, &st.job_id);
                 info.server_state = if ok { 2 } else { 3 };
+                if ok {
+                    info.server_at = Some(Instant::now());
+                }
                 server_done = st.job_id.clone();
                 server_retry = Instant::now() + Duration::from_secs(if ok { 30 } else { 90 });
                 changed = true;

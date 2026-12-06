@@ -239,9 +239,16 @@ impl Crosshair {
 
 /// Диалог «выбрать картинку» → (путь, картинка).
 pub unsafe fn pick_image(owner: HWND) -> Option<(String, Img)> {
+    let path = pick_file(owner, "Картинки (PNG, JPG)\0*.png;*.jpg;*.jpeg\0Все файлы\0*.*\0\0", "Картинка для прицела")?;
+    let img = load_image(&path)?;
+    Some((path, img))
+}
+
+/// Диалог «выбрать файл» → путь. `filter` — как у Windows: "Имя\0*.ext\0…\0\0".
+pub unsafe fn pick_file(owner: HWND, filter: &str, title: &str) -> Option<String> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
-    let filter: Vec<u16> = "Картинки (PNG, JPG)\0*.png;*.jpg;*.jpeg\0Все файлы\0*.*\0\0".encode_utf16().collect();
-    let title = gfx::wide("Картинка для прицела");
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let title = gfx::wide(title);
     let mut file = [0u16; 1024];
     let mut ofn: OPENFILENAMEW = std::mem::zeroed();
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -255,9 +262,7 @@ pub unsafe fn pick_image(owner: HWND) -> Option<(String, Img)> {
         return None;
     }
     let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
-    let path = String::from_utf16_lossy(&file[..n]);
-    let img = load_image(&path)?;
-    Some((path, img))
+    Some(String::from_utf16_lossy(&file[..n]))
 }
 
 /// Загрузить PNG/JPG и сразу уменьшить до разумного размера (большие фото — до 512 px).
