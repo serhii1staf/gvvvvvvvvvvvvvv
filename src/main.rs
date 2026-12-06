@@ -2760,7 +2760,7 @@ impl App {
         self.action_btn(hdc, TEXOPEN, &self.texopen_rect(), "Текстуры и звуки  →", false);
         let n = self.settings.tex.len();
         let sum = if n == 0 {
-            "Пластик, шипы, небо — золото, карбон, камуфляж или своя картинка; звуки смерти, прыжка, шагов. С предпросмотром.".to_string()
+            "Пластик, шипы, небо и звуки персонажа — с предпросмотром.".to_string()
         } else {
             let list: Vec<String> = self
                 .settings
