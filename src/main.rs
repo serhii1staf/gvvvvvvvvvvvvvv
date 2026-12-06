@@ -139,8 +139,11 @@ const AI_MREFRESH: u32 = 303;
 const AI_LONG: u32 = 304;
 const AI_BACK: u32 = 305;
 const RBXREPORT: u32 = 306;
-const TEXMAT0: u32 = 310; // 310..=317 — материал
+const TEXMAT0: u32 = 310; // 310..=317 — что меняем (пластик, шипы, небо…)
 const TEXPAT0: u32 = 320; // 320..=327 — узор (0 — родная, 7 — своя картинка)
+const TEXBACK: u32 = 330;
+const TEXOPEN: u32 = 331;
+const SND0: u32 = 340; // 340..=357 — звук (ряд*3 + 0 родной / 1 без звука / 2 свой файл)
 
 const TAB_CLICKER: u8 = 0;
 const TAB_ZOOM: u8 = 1;
@@ -172,8 +175,9 @@ const AI_QUESTIONS: [(&str, &str); 3] = [
 static RESTART_MSG: Mutex<String> = Mutex::new(String::new());
 /// результат замены текстуры из фонового потока: (материал, источник, итог)
 static TEX_DONE: Mutex<Option<(String, String, Result<usize, String>)>> = Mutex::new(None);
-/// сколько материалов показывать на вкладке «Графика»
-const TEX_SHOWN: usize = 8;
+/// что нашлось в установленном Roblox: (картинки, звуки, как выглядят родные текстуры)
+type TexScan = (Vec<&'static str>, Vec<&'static str>, Vec<(&'static str, Img)>);
+static TEX_SCAN: Mutex<Option<TexScan>> = Mutex::new(None);
 
 const CHIPS: [u32; 6] = [1, 10, 50, 100, 500, 1000];
 const BOOST_IDS: [u32; 9] = [BPRIO, BBG, BPOWER, BGPU, BDVR, BFPS, BGM, BWHITE, BMIN];
@@ -289,9 +293,16 @@ struct App {
     boost_msg: String,
     xh_msg: String,
     /// текстуры материалов: выбранный материал, сообщение, идёт ли запись
-    tex_sel: usize,
+    tex_target: &'static str,
     tex_msg: String,
+    snd_msg: String,
     tex_busy: bool,
+    /// вкладка «Графика»: 0 — главная, 1 — страница «Текстуры и звуки»
+    gfx_view: u8,
+    /// что есть в установленном Roblox (None — ещё ищу)
+    tex_scan: Option<TexScan>,
+    /// готовые картинки-плитки для предпросмотра: (ключ, размер в px, картинка)
+    tiles: RefCell<Vec<(String, i32, Img)>>,
 }
 
 static APP: AtomicPtr<App> = AtomicPtr::new(null_mut());
@@ -475,11 +486,37 @@ impl App {
             _ => self.r(CX + self.cw() - 230, 410, 230, 32),
         }
     }
+    fn texopen_rect(&self) -> RECT {
+        self.r(CX, 516, 270, 46)
+    }
+    // страница «Текстуры и звуки»
+    fn texback_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 170, 90, 170, 28)
+    }
     fn texmat_rect(&self, i: usize) -> RECT {
-        self.cols(TEX_SHOWN as i32, i, 516, 28)
+        self.cols(8, i, 126, 30)
     }
     fn texpat_rect(&self, i: usize) -> RECT {
-        self.cols(8, i, 550, 28)
+        self.cols(8, i, 184, 104)
+    }
+    /// квадрат картинки внутри плитки
+    fn tile_img_rect(&self, i: usize) -> RECT {
+        let r = self.texpat_rect(i);
+        let side = (r.right - r.left - self.s(12)).min(self.s(72));
+        let x = (r.left + r.right - side) / 2;
+        rect(x, r.top + self.s(6), x + side, r.top + self.s(6) + side)
+    }
+    fn snd_name_rect(&self, row: usize) -> RECT {
+        let half = (self.cw() - 14) / 2;
+        let col = (row / 3) as i32;
+        self.r(CX + col * (half + 14), 364 + (row % 3) as i32 * 34, 104, 28)
+    }
+    fn snd_rect(&self, row: usize, opt: usize) -> RECT {
+        let half = (self.cw() - 14) / 2;
+        let col = (row / 3) as i32;
+        let x0 = CX + col * (half + 14) + 106;
+        let w = (half - 106 - 12) / 3;
+        self.r(x0 + opt as i32 * (w + 6), 364 + (row % 3) as i32 * 34, w, 28)
     }
     // вкладка «FPS»
     fn restart_rect(&self) -> RECT {
@@ -692,6 +729,24 @@ impl App {
                 v.push((XPICK, self.xpick_rect()));
                 v.push((XCUR, self.xcur_rect()));
             }
+            TAB_GFX if self.gfx_view == 1 => {
+                v.push((TEXBACK, self.texback_rect()));
+                if let Some((imgs, snds, _)) = &self.tex_scan {
+                    for i in 0..imgs.len().min(8) {
+                        v.push((TEXMAT0 + i as u32, self.texmat_rect(i)));
+                    }
+                    if !imgs.is_empty() {
+                        for i in 0..8 {
+                            v.push((TEXPAT0 + i as u32, self.texpat_rect(i)));
+                        }
+                    }
+                    for row in 0..snds.len().min(6) {
+                        for opt in 0..3 {
+                            v.push((SND0 + (row * 3 + opt) as u32, self.snd_rect(row, opt)));
+                        }
+                    }
+                }
+            }
             TAB_GFX => {
                 for i in 0..game::COLOR_NAMES.len() {
                     v.push((GCOL0 + i as u32, self.gcol_rect(i)));
@@ -708,12 +763,7 @@ impl App {
                 v.push((RPOTATO, self.rbtn_rect(0)));
                 v.push((RRESET, self.rbtn_rect(1)));
                 v.push((RESTART, self.rbtn_rect(2)));
-                for i in 0..TEX_SHOWN {
-                    v.push((TEXMAT0 + i as u32, self.texmat_rect(i)));
-                }
-                for i in 0..8 {
-                    v.push((TEXPAT0 + i as u32, self.texpat_rect(i)));
-                }
+                v.push((TEXOPEN, self.texopen_rect()));
             }
             TAB_AI if self.ai_view == 1 => {
                 for i in 0..ai::PROVIDERS.len() {
@@ -1087,9 +1137,22 @@ impl App {
             }
             XCOLOR0..=265 => self.settings.xh.color = (id - XCOLOR0) as u8,
             XSIZE0..=272 => self.settings.xh.size = (id - XSIZE0) as u8,
+            TEXOPEN => {
+                self.gfx_view = 1;
+                self.tex_rescan();
+            }
+            TEXBACK => self.gfx_view = 0,
             TEXMAT0..=317 => {
-                self.tex_sel = (id - TEXMAT0) as usize;
+                if let Some(t) = self.tex_scan.as_ref().and_then(|(imgs, _, _)| imgs.get((id - TEXMAT0) as usize).copied()) {
+                    self.tex_target = t;
+                }
                 self.tex_msg.clear();
+            }
+            SND0..=357 => {
+                let k = (id - SND0) as usize;
+                self.snd_click(k / 3, k % 3);
+                self.invalidate();
+                return;
             }
             TEXPAT0..=327 => {
                 self.tex_click((id - TEXPAT0) as usize);
@@ -1333,8 +1396,8 @@ impl App {
             }
             if self.rbx.server_state == 2 {
                 c += &format!(
-                    ", сервер: средний пинг игроков {} мс, сервер {:.0} FPS, игроков {}/{}",
-                    self.rbx.server_ping, self.rbx.server_fps, self.rbx.server_players, self.rbx.server_max
+                    ", сервер: пинг {} мс, сервер {:.0} FPS, игроков {}/{}",
+                    if self.rbx.my_ping > 0 { self.rbx.my_ping } else { self.rbx.server_ping }, self.rbx.server_fps, self.rbx.server_players, self.rbx.server_max
                 );
             }
             if !self.rbx.server_loc.is_empty() {
@@ -1605,55 +1668,122 @@ impl App {
         }
     }
 
-    // ---------- свои текстуры материалов ----------
-    fn tex_mat(&self) -> &'static str {
-        rbxtex::MATS[self.tex_sel.min(TEX_SHOWN - 1)].0
+    // ---------- свои текстуры и звуки ----------
+    /// Поискать в установленном Roblox, что можно поменять, и как выглядят родные текстуры (в фоне).
+    fn tex_rescan(&mut self) {
+        let hwnd = self.hwnd as isize;
+        std::thread::spawn(move || {
+            let roots = rbxtex::roots();
+            let mut imgs = Vec::new();
+            let mut snds = Vec::new();
+            let mut prev = Vec::new();
+            for t in rbxtex::TARGETS {
+                if !rbxtex::available(t, &roots) {
+                    continue;
+                }
+                if t.kind == rbxtex::Kind::Sound {
+                    snds.push(t.id);
+                } else {
+                    imgs.push(t.id);
+                    if let Some(img) = rbxtex::original_preview(t.id, &roots) {
+                        prev.push((t.id, img));
+                    }
+                }
+            }
+            if let Ok(mut g) = TEX_SCAN.lock() {
+                *g = Some((imgs, snds, prev));
+            }
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_APP_TEX, 1, 0);
+            }
+        });
     }
 
-    fn tex_src(&self, mat: &str) -> Option<&str> {
-        self.settings.tex.iter().find(|(m, _)| m == mat).map(|(_, s)| s.as_str())
-    }
-
-    /// Какой узор сейчас у материала: 0 — родной, 1..=6 — готовый, 7 — своя картинка.
-    fn tex_pat_of(&self, mat: &str) -> usize {
-        match self.tex_src(mat) {
-            None => 0,
-            Some(src) => rbxtex::PRESETS.iter().position(|(id, _)| *id == src).map(|i| i + 1).unwrap_or(7),
+    fn on_tex_scan(&mut self) {
+        let Some(sc) = TEX_SCAN.lock().ok().and_then(|mut g| g.take()) else { return };
+        if !sc.0.contains(&self.tex_target) {
+            if let Some(f) = sc.0.first() {
+                self.tex_target = *f;
+            }
         }
+        self.tiles.borrow_mut().retain(|(k, _, _)| !k.starts_with("o:"));
+        self.tex_scan = Some(sc);
+    }
+
+    fn tex_src(&self, id: &str) -> Option<&str> {
+        self.settings.tex.iter().find(|(m, _)| m == id).map(|(_, s)| s.as_str())
+    }
+
+    /// Какой узор сейчас у цели: 0 — родной, 1..=6 — готовый, 7 — своя картинка.
+    fn tex_pat_of(&self, id: &str) -> usize {
+        match self.tex_src(id) {
+            None => 0,
+            Some(src) => rbxtex::PRESETS.iter().position(|(p, _)| *p == src).map(|i| i + 1).unwrap_or(7),
+        }
+    }
+
+    fn tex_name(id: &str) -> &'static str {
+        rbxtex::target(id).map(|t| t.name).unwrap_or("?")
     }
 
     unsafe fn tex_click(&mut self, i: usize) {
         if self.tex_busy {
             return;
         }
-        let mat = self.tex_mat();
-        let name = rbxtex::ru_name(mat);
+        let id = self.tex_target;
+        let name = Self::tex_name(id);
         if i == 0 {
-            rbxtex::restore(mat);
-            self.settings.tex.retain(|(m, _)| m != mat);
+            rbxtex::restore(id);
+            self.settings.tex.retain(|(m, _)| m != id);
             self.save();
-            self.tex_msg = format!("✓ {name} — снова родная текстура (перезапусти Roblox).");
+            self.tex_msg = format!("✓ {name} — снова родная (перезапусти Roblox).");
             return;
         }
         let src = if i <= rbxtex::PRESETS.len() {
             rbxtex::PRESETS[i - 1].0.to_string()
         } else {
-            match xhair::pick_image(self.hwnd) {
-                Some((path, _)) => path,
+            match xhair::pick_file(self.hwnd, "Картинки (PNG, JPG)\0*.png;*.jpg;*.jpeg\0Все файлы\0*.*\0\0", "Картинка для текстуры Roblox") {
+                Some(path) => path,
                 None => return,
             }
         };
+        self.tex_msg = format!("Рисую «{}» для: {name}…", rbxtex::source_name(&src));
+        self.start_tex_job(id, src);
+    }
+
+    unsafe fn snd_click(&mut self, row: usize, opt: usize) {
+        if self.tex_busy {
+            return;
+        }
+        let Some(id) = self.tex_scan.as_ref().and_then(|(_, s, _)| s.get(row).copied()) else { return };
+        let name = Self::tex_name(id);
+        match opt {
+            0 => {
+                rbxtex::restore(id);
+                self.settings.tex.retain(|(m, _)| m != id);
+                self.save();
+                self.snd_msg = format!("✓ {name} — снова родной звук (перезапусти Roblox).");
+            }
+            1 => {
+                self.snd_msg = format!("Ставлю: {name} — без звука…");
+                self.start_tex_job(id, rbxtex::MUTE.to_string());
+            }
+            _ => {
+                if let Some(path) = xhair::pick_file(self.hwnd, "Звуки (MP3, OGG, WAV)\0*.mp3;*.ogg;*.wav\0Все файлы\0*.*\0\0", "Свой звук для Roblox") {
+                    self.snd_msg = format!("Ставлю свой звук: {name}…");
+                    self.start_tex_job(id, path);
+                }
+            }
+        }
+    }
+
+    fn start_tex_job(&mut self, id: &'static str, src: String) {
         self.tex_busy = true;
-        self.tex_msg = format!("Рисую текстуру «{}» для материала {name}…", rbxtex::source_name(&src));
         let hwnd = self.hwnd as isize;
-        let mat = mat.to_string();
         std::thread::spawn(move || {
-            let res = match rbxtex::source_image(&src) {
-                Some(img) => rbxtex::apply(&mat, &img),
-                None => Err("картинка не открылась — нужен PNG или JPG".into()),
-            };
+            let res = rbxtex::apply_src(id, &src);
             if let Ok(mut d) = TEX_DONE.lock() {
-                *d = Some((mat, src, res));
+                *d = Some((id.to_string(), src, res));
             }
             unsafe {
                 PostMessageW(hwnd as HWND, WM_APP_TEX, 0, 0);
@@ -1663,21 +1793,64 @@ impl App {
 
     fn on_tex_done(&mut self) {
         self.tex_busy = false;
-        let Some((mat, src, res)) = TEX_DONE.lock().ok().and_then(|mut d| d.take()) else { return };
-        let name = rbxtex::ru_name(&mat);
-        match res {
+        let Some((id, src, res)) = TEX_DONE.lock().ok().and_then(|mut d| d.take()) else { return };
+        let name = Self::tex_name(&id);
+        let sound = rbxtex::target(&id).map(|t| t.kind == rbxtex::Kind::Sound).unwrap_or(false);
+        let msg = match res {
             Ok(_) => {
-                self.settings.tex.retain(|(m, _)| *m != mat);
-                self.settings.tex.push((mat, src.clone()));
+                self.settings.tex.retain(|(m, _)| *m != id);
+                self.settings.tex.push((id, src.clone()));
                 self.save();
+                self.tiles.borrow_mut().retain(|(k, _, _)| !k.starts_with("f:"));
                 let tail = if boost::roblox_running() {
-                    "Перезапусти Roblox (красная кнопка выше) — и увидишь в игре."
+                    "Перезапусти Roblox (красная кнопка на «Графике») — и будет в игре."
                 } else {
                     "Заходи в игру — уже стоит."
                 };
-                self.tex_msg = format!("✓ {name} → «{}». {tail}", rbxtex::source_name(&src));
+                let what = if src == rbxtex::MUTE { "без звука".to_string() } else { format!("«{}»", rbxtex::source_name(&src)) };
+                format!("✓ {name} → {what}. {tail}")
             }
-            Err(e) => self.tex_msg = format!("Не получилось: {e}"),
+            Err(e) => format!("Не получилось: {e}"),
+        };
+        if sound {
+            self.snd_msg = msg;
+        } else {
+            self.tex_msg = msg;
+        }
+    }
+
+    /// Плитка предпросмотра нужного размера (из кэша или собрать).
+    fn tile(&self, key: &str, side: i32) -> Option<Img> {
+        if let Some((_, _, img)) = self.tiles.borrow().iter().find(|(k, s, _)| k == key && *s == side) {
+            return Some(img.clone());
+        }
+        let src: Option<Img> = if let Some(p) = key.strip_prefix("p:") {
+            Some(rbxtex::preset(p))
+        } else if let Some(id) = key.strip_prefix("o:") {
+            self.tex_scan.as_ref().and_then(|(_, _, pv)| pv.iter().find(|(i, _)| *i == id).map(|(_, img)| img.clone()))
+        } else if let Some(path) = key.strip_prefix("f:") {
+            rbxtex::source_image(path)
+        } else {
+            None
+        };
+        let img = rbxtex::cover_pub(&src?, side, side);
+        let mut t = self.tiles.borrow_mut();
+        if t.len() > 40 {
+            t.clear();
+        }
+        t.push((key.to_string(), side, img.clone()));
+        Some(img)
+    }
+
+    /// Ключ плитки i для текущей цели.
+    fn tile_key(&self, i: usize) -> Option<String> {
+        match i {
+            0 => Some(format!("o:{}", self.tex_target)),
+            7 => match self.tex_src(self.tex_target) {
+                Some(src) if !rbxtex::PRESETS.iter().any(|(p, _)| *p == src) => Some(format!("f:{src}")),
+                _ => None,
+            },
+            _ => Some(format!("p:{}", rbxtex::PRESETS[i - 1].0)),
         }
     }
 
@@ -2130,6 +2303,9 @@ impl App {
                 }
             }
         }
+        if self.tab == TAB_GFX {
+            self.draw_tex_images(px);
+        }
         if self.tab == TAB_XHAIR && self.settings.xh.style != 0 {
             let pr = self.xprev_rect();
             let img = xhair::render(&self.settings.xh, self.scale, self.xh_img.as_ref());
@@ -2579,42 +2755,162 @@ impl App {
         };
         text(hdc, &st, &self.row(450, 36), f.small, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
 
-        // ----- свои текстуры материалов -----
-        self.label(hdc, "ТЕКСТУРЫ МАТЕРИАЛОВ · ФАЙЛЫ НА ТВОЁМ ПК, НЕ ОВЕРЛЕЙ, БЕЗ БАНА", 494);
-        for i in 0..TEX_SHOWN {
-            let (m, n) = rbxtex::MATS[i];
-            let t = if self.tex_src(m).is_some() { format!("{n} ✓") } else { n.to_string() };
-            self.option(hdc, TEXMAT0 + i as u32, &self.texmat_rect(i), &t, self.tex_sel == i, f.small);
-        }
-        let cur = self.tex_pat_of(self.tex_mat());
-        for i in 0..8 {
-            let t = match i {
-                0 => "Родная",
-                7 => "Картинка…",
-                _ => rbxtex::PRESETS[i - 1].1,
-            };
-            self.option(hdc, TEXPAT0 + i as u32, &self.texpat_rect(i), t, cur == i, f.small);
-        }
-        let (tm, tc) = if !self.tex_msg.is_empty() {
-            (
-                self.tex_msg.clone(),
-                if self.tex_msg.starts_with('✓') {
-                    GREEN
-                } else if self.tex_msg.starts_with("Не ") {
-                    RED
-                } else {
-                    INK2()
-                },
-            )
+        // ----- свои текстуры и звуки (отдельная страница) -----
+        self.label(hdc, "ТЕКСТУРЫ И ЗВУКИ ROBLOX · ФАЙЛЫ НА ТВОЁМ ПК, НЕ ОВЕРЛЕЙ", 494);
+        self.action_btn(hdc, TEXOPEN, &self.texopen_rect(), "Текстуры и звуки  →", false);
+        let n = self.settings.tex.len();
+        let sum = if n == 0 {
+            "Пластик, шипы, небо и звуки персонажа — с предпросмотром.".to_string()
         } else {
-            (
-                "Выбери материал, потом узор — меняется везде, где он есть: детали, стены, оружие из этого материала \
-                 (оружие со своей текстурой от автора игры — нет). Видишь только ты. Графика Roblox — от 3 и выше."
-                    .to_string(),
-                INK2(),
-            )
+            let list: Vec<String> = self
+                .settings
+                .tex
+                .iter()
+                .map(|(id, src)| {
+                    let what = if src == rbxtex::MUTE { "без звука".to_string() } else { rbxtex::source_name(src) };
+                    format!("{} → {what}", Self::tex_name(id))
+                })
+                .collect();
+            format!("Сейчас: {}", list.join(" · "))
         };
-        text(hdc, &tm, &self.row(586, 36), f.small, tc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        let o = self.texopen_rect();
+        let sr = rect(o.right + self.s(14) + self.s(5 * 46), o.top - self.s(2), self.cr(), o.bottom + self.s(2));
+        text(hdc, &sum, &sr, f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        self.note(
+            hdc,
+            "Видишь только ты: программа меняет файлы в папке Roblox на твоём ПК, как моды Bloxstrap. «Вернуть всё как было» вернёт родное.",
+            572,
+            36,
+        );
+    }
+
+    /// Страница «Текстуры и звуки» (на вкладке «Графика»).
+    unsafe fn draw_tex_page(&self, hdc: HDC) {
+        let f = &self.fonts;
+        self.label(hdc, "ТЕКСТУРЫ ROBLOX · ЧТО МЕНЯЕМ", 96);
+        self.action_btn(hdc, TEXBACK, &self.texback_rect(), "← Назад к графике", false);
+        let Some((imgs, snds, _)) = &self.tex_scan else {
+            text(hdc, "Ищу Roblox на этом ПК…", &self.row(130, 24), f.body, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            return;
+        };
+        if imgs.is_empty() && snds.is_empty() {
+            self.note(
+                hdc,
+                "Roblox не найден на этом ПК. Установи его с roblox.com (или через Bloxstrap — он не обязателен) и запусти хоть раз, потом открой эту страницу снова.",
+                130,
+                50,
+            );
+            return;
+        }
+        for (i, id) in imgs.iter().take(8).enumerate() {
+            let n = Self::tex_name(id);
+            let t = if self.tex_src(id).is_some() { format!("{n} ✓") } else { n.to_string() };
+            self.option(hdc, TEXMAT0 + i as u32, &self.texmat_rect(i), &t, self.tex_target == *id, f.small);
+        }
+        let hint = rbxtex::target(self.tex_target).map(|t| t.hint).unwrap_or("");
+        if !hint.is_empty() {
+            text(hdc, hint, &self.row(160, 20), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        if !imgs.is_empty() {
+            let cur = self.tex_pat_of(self.tex_target);
+            for i in 0..8 {
+                let r = self.texpat_rect(i);
+                let sel = cur == i;
+                let hov = self.hover == TEXPAT0 + i as u32;
+                let (bg, border) = if sel { (SEL(), SEL()) } else if hov { (CARD_HOVER(), INK3()) } else { (CARD(), LINE()) };
+                card(hdc, &r, bg, border, self.s(2));
+                if sel {
+                    self.glow(&r, 8, GLOW(), if dark() { 0.22 } else { 0.12 });
+                }
+                let ir = self.tile_img_rect(i);
+                let has = self.tile_key(i).map(|k| k.starts_with("p:") || (k.starts_with("o:") && self.has_orig()) || k.starts_with("f:")).unwrap_or(false);
+                if !has {
+                    fill(hdc, &ir, if dark() { rgb(40, 40, 44) } else { rgb(225, 220, 208) });
+                    let t = if i == 7 { "+" } else { "?" };
+                    text(hdc, t, &ir, f.title, INK2(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+                let name = match i {
+                    0 => "Родная",
+                    7 => "Своя…",
+                    _ => rbxtex::PRESETS[i - 1].1,
+                };
+                let cr = rect(r.left + self.s(2), r.bottom - self.s(24), r.right - self.s(2), r.bottom - self.s(4));
+                text(hdc, name, &cr, f.small, if sel { SEL_TEXT() } else { INK() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+        }
+        let (tm, tc) = self.msg_color(&self.tex_msg, "Нажми на узор — сразу поставится. Видишь только ты. Графика в Roblox — от 3 и выше, иначе текстуры не видны.");
+        text(hdc, &tm, &self.row(294, 34), f.small, tc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+
+        self.label(hdc, "ЗВУКИ ПЕРСОНАЖА · В ИГРАХ СО СТАНДАРТНЫМИ ЗВУКАМИ", 340);
+        if snds.is_empty() {
+            text(hdc, "В этой версии Roblox звуков персонажа на ПК нет.", &self.row(364, 24), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        for (row, id) in snds.iter().take(6).enumerate() {
+            text(hdc, Self::tex_name(id), &self.snd_name_rect(row), f.body, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let cur = match self.tex_src(id) {
+                None => 0,
+                Some(s) if s == rbxtex::MUTE => 1,
+                Some(_) => 2,
+            };
+            for (opt, t) in ["Родной", "Без звука", "Свой файл…"].iter().enumerate() {
+                self.option(hdc, SND0 + (row * 3 + opt) as u32, &self.snd_rect(row, opt), t, cur == opt, f.small);
+            }
+        }
+        let (sm, sc) = self.msg_color(&self.snd_msg, "Свой звук — файл MP3, OGG или WAV (до 8 МБ). Слышишь только ты.");
+        text(hdc, &sm, &self.row(470, 34), f.small, sc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        self.note(
+            hdc,
+            "Это не оверлей и не мод клиента: меняются файлы в папке Roblox на твоём ПК (как моды Bloxstrap), бана нет. \
+             Металл, дерево и другие материалы новый Roblox качает с серверов — на ПК их нет, поэтому здесь пластик, шипы и небо. \
+             Оружие из пластика тоже поменяется, со своей текстурой от автора игры — нет. Обновился Roblox — программа поставит всё снова.",
+            512,
+            72,
+        );
+    }
+
+    fn has_orig(&self) -> bool {
+        self.tex_scan.as_ref().map(|(_, _, pv)| pv.iter().any(|(i, _)| *i == self.tex_target)).unwrap_or(false)
+    }
+
+    fn msg_color(&self, msg: &str, default: &str) -> (String, u32) {
+        if msg.is_empty() {
+            return (default.to_string(), INK2());
+        }
+        let c = if msg.starts_with('✓') {
+            GREEN
+        } else if msg.starts_with("Не ") {
+            RED
+        } else {
+            INK2()
+        };
+        (msg.to_string(), c)
+    }
+
+    /// Картинки страницы текстур и полоски-примера на «Графике».
+    unsafe fn draw_tex_images(&self, px: &mut Px) {
+        if self.gfx_view == 1 {
+            if self.tex_scan.as_ref().map(|(i, _, _)| i.is_empty()).unwrap_or(true) {
+                return;
+            }
+            for i in 0..8 {
+                let ir = self.tile_img_rect(i);
+                let side = ir.right - ir.left;
+                if let Some(k) = self.tile_key(i) {
+                    if let Some(img) = self.tile(&k, side) {
+                        px.image(&img, ir.left, ir.top, false);
+                    }
+                }
+            }
+        } else {
+            // полоска узоров рядом с кнопкой — сразу видно, что это
+            let o = self.texopen_rect();
+            let side = self.s(40);
+            for (k, (p, _)) in rbxtex::PRESETS.iter().take(5).enumerate() {
+                if let Some(img) = self.tile(&format!("p:{p}"), side) {
+                    px.image(&img, o.right + self.s(14) + k as i32 * self.s(46), o.top + self.s(3), false);
+                }
+            }
+        }
     }
 
     unsafe fn draw_boost(&self, hdc: HDC) {
@@ -2973,11 +3269,18 @@ impl App {
         let (line, lc) = match i.server_state {
             1 => ("Ищу твой сервер в списке серверов игры…".to_string(), INK2()),
             2 => {
-                let pc = if i.server_ping == 0 { INK() } else if i.server_ping <= 90 { GREEN } else if i.server_ping <= 180 { AMBER } else { RED };
+                let ping = if i.my_ping > 0 { i.my_ping } else { i.server_ping };
+                let pc = if ping == 0 { INK() } else if ping <= 90 { GREEN } else if ping <= 180 { AMBER } else { RED };
+                let age = i.server_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                let ping_t = if i.my_ping > 0 {
+                    format!("твой пинг {} мс (живой)", i.my_ping)
+                } else {
+                    format!("пинг по данным Roblox ~{} мс", i.server_ping)
+                };
                 (
                     format!(
-                        "Игроков {} из {} · средний пинг на сервере {} мс · сервер выдаёт {:.0} FPS",
-                        i.server_players, i.server_max, i.server_ping, i.server_fps
+                        "Игроков {} из {} · {ping_t} · сервер {:.0} FPS · обновлено {age} с назад",
+                        i.server_players, i.server_max, i.server_fps
                     ),
                     pc,
                 )
@@ -3403,6 +3706,7 @@ impl App {
         match self.tab {
             TAB_CLICKER => self.draw_clicker(hdc, &hk),
             TAB_ZOOM => self.draw_zoom(hdc),
+            TAB_GFX if self.gfx_view == 1 => self.draw_tex_page(hdc),
             TAB_GFX => self.draw_gfx(hdc),
             TAB_BOOST => self.draw_boost(hdc),
             TAB_XHAIR => self.draw_xhair(hdc),
@@ -3493,9 +3797,7 @@ impl App {
 fn reapply_tex(tex: &[(String, String)]) {
     for (m, src) in tex {
         if rbxtex::missing(m) {
-            if let Some(img) = rbxtex::source_image(src) {
-                let _ = rbxtex::apply(m, &img);
-            }
+            let _ = rbxtex::apply_src(m, src);
         }
     }
 }
@@ -3525,7 +3827,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_APP_TEX => {
-            a.on_tex_done();
+            if wp == 1 {
+                a.on_tex_scan();
+            } else {
+                a.on_tex_done();
+            }
             a.invalidate();
             0
         }
@@ -3695,6 +4001,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     if a.ticks % 20 == 1 {
                         a.detect_game();
+                    }
+                    // страница Roblox: «обновлено N с назад» — раз в 5 с, только когда окно видно
+                    if a.tab == TAB_RBX && a.ticks % 50 == 25 && GetForegroundWindow() == hwnd {
+                        a.invalidate();
                     }
                     // Roblox при обновлении ставится в новую папку — дописываем флаги и туда
                     if a.ticks % 100 == 50 && a.settings.rbx != game::Rbx::default() {
@@ -3999,9 +4309,13 @@ fn main() {
             ai_key_edit,
             boost_msg: String::new(),
             xh_msg: String::new(),
-            tex_sel: 0,
+            tex_target: "plastic",
             tex_msg: String::new(),
+            snd_msg: String::new(),
             tex_busy: false,
+            gfx_view: 0,
+            tex_scan: None,
+            tiles: RefCell::new(Vec::new()),
         });
         APP.store(Box::into_raw(boxed), Relaxed);
         let a = app().unwrap();
