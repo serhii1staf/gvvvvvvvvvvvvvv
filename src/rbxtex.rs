@@ -3,11 +3,10 @@
 //! Так же их меняют моды Bloxstrap и паки вроде «Rivals Dark»: видишь и слышишь только ты,
 //! в игру и её память ничего не встраивается, сам клиент Roblox не меняется — это не оверлей.
 //!
-//! Что лежит на ПК у нового Roblox: текстура пластика, шипов на блоках, небо по умолчанию и
-//! стандартные звуки персонажа. Металл, дерево и другие материалы новый Roblox скачивает
-//! со своих серверов, но сначала смотрит в свою папку: если там лежит
-//! `PlatformContent\pc\textures\<материал>\diffuse.dds`, берёт его (так работают паки вроде
-//! «Rivals Dark») — такие файлы программа создаёт сама.
+//! Что Roblox берёт с ПК: текстура пластика, шипов на блоках, небо по умолчанию и стандартные
+//! звуки персонажа (тот же список у Fleasion и Bloxstrap). Металл, дерево и другие материалы
+//! с конца 2024 года Roblox качает со своих серверов по id и папку не смотрит — в 2.9.3 мы
+//! клали туда свои файлы, но толку нет, поэтому 2.9.4 их убирает (`RETIRED`).
 //!
 //! Безопасность: перед первой заменой оригинал копируется рядом (`.autoclicker-orig`),
 //! «Родная»/«Родной» и «Вернуть всё как было» кладут его обратно. Файл, которого у Roblox не
@@ -60,7 +59,7 @@ pub const TARGETS: &[Target] = &[
     Target {
         id: "plastic",
         name: "Пластик",
-        hint: "Материал Plastic (зернистый): блоки, стены, оружие из него. SmoothPlastic (гладкий) не меняется — у него нет текстуры.",
+        hint: "Материал Plastic (зернистый) — в классических играх вроде Crossroads. SmoothPlastic (гладкий) не меняется — у него нет текстуры.",
         files: &["PlatformContent\\pc\\textures\\plastic\\diffuse.dds"],
         kind: Kind::Dds,
     },
@@ -74,7 +73,7 @@ pub const TARGETS: &[Target] = &[
     Target {
         id: "sky",
         name: "Небо",
-        hint: "Стандартное небо — только в играх без своего неба (Crossroads, обычный Baseplate). В шутерах вроде MWT небо своё — оно не меняется.",
+        hint: "Стандартное небо — только в играх без своего неба (Crossroads). В Warfare Tycoon, MWT, Ground War небо своё — оно не меняется.",
         files: &[
             "PlatformContent\\pc\\textures\\sky\\sky512_bk.tex",
             "PlatformContent\\pc\\textures\\sky\\sky512_dn.tex",
@@ -144,7 +143,17 @@ pub fn target(id: &str) -> Option<&'static Target> {
 
 /// Старые записи v2.9.0 (tex_metal=…) тоже понимаем.
 pub fn known(id: &str) -> bool {
-    target(id).is_some()
+    target(id).is_some() && !RETIRED.contains(&id)
+}
+
+/// Цели 2.9.3, которые Roblox не читает (материалы из облака): не показываем, файлы убираем.
+pub const RETIRED: &[&str] = &["metal", "wood", "concrete", "brick", "rest"];
+
+/// Убрать файлы материалов, которые положила 2.9.3 (у Roblox их не было — просто удаляем).
+pub fn cleanup_retired() {
+    for id in RETIRED {
+        restore(id);
+    }
 }
 
 fn orig_of(p: &Path) -> PathBuf {
@@ -188,7 +197,7 @@ pub fn roots() -> Vec<PathBuf> {
 
 /// Есть ли файлы этой цели хоть в одной версии.
 pub fn available(t: &Target, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|r| can_create(t, r) || t.files.iter().any(|f| r.join(f).is_file()))
+    !RETIRED.contains(&t.id) && roots.iter().any(|r| can_create(t, r) || t.files.iter().any(|f| r.join(f).is_file()))
 }
 
 /// Подпись в заголовке DDS (поле «reserved»), чтобы узнавать свои файлы.
@@ -453,7 +462,7 @@ pub fn diag() -> String {
             for f in t.files.iter().take(1) {
                 let p = r.join(f);
                 if !p.is_file() {
-                    if t.kind == Kind::Mat {
+                    if t.kind == Kind::Mat && !RETIRED.contains(&t.id) {
                         let _ = writeln!(o, "    {}: файла нет (Roblox качает с сервера), можно положить: {}\r", t.name, can_create(t, r));
                     }
                     continue;
