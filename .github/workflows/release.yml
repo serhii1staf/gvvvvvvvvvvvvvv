@@ -691,14 +691,14 @@ jobs:
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-editor.png"
               ClickApp 609 462                             # «▶ Смотреть» — встроенный плеер
-              Start-Sleep -Milliseconds 1500
+              Start-Sleep -Milliseconds 2500
               Alive "плеер"
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-player.png"
               $tr = Join-Path $env:TEMP 'autoclicker-trace.txt'
               if (Test-Path $tr) {
                 $pl = (Get-Content $tr | Where-Object { $_ -like 'player:*' }) -join ' | '
-                if ($pl) { Write-Host "::notice::Плеер: $pl" } else { Write-Host "::warning::Плеер ничего не написал" }
+                Write-Host "::warning::Плеер (диагностика): $pl"
               }
               ClickApp 609 462                             # пауза
               Start-Sleep -Milliseconds 400

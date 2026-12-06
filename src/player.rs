@@ -107,6 +107,12 @@ pub fn take_error() -> Option<String> {
 }
 
 pub fn send(c: Cmd) {
+    // кнопка сразу показывает новое состояние, не дожидаясь плеера
+    match c {
+        Cmd::Play => PLAYING.store(true, Relaxed),
+        Cmd::Pause => PLAYING.store(false, Relaxed),
+        _ => {}
+    }
     if let Cmd::Open(_) | Cmd::Close = c {
         READY.store(false, Relaxed);
         BROKEN.store(false, Relaxed);
@@ -161,6 +167,9 @@ struct Engine {
     /// текстуры под кадр (w, h, рисуемая, для чтения)
     tex: Option<(u32, u32, ID3D11Texture2D, ID3D11Texture2D)>,
     last_pts: i64,
+    /// когда открыли — чтобы подтолкнуть/сдаться, если видео не грузится
+    opened: std::time::Instant,
+    kicked: bool,
 }
 
 unsafe fn create(path: &std::path::Path) -> windows::core::Result<Engine> {
@@ -196,7 +205,7 @@ unsafe fn create(path: &std::path::Path) -> windows::core::Result<Engine> {
     let url = BSTR::from(path.to_string_lossy().as_ref());
     eng.SetSource(&url)?;
     let _ = eng.SetVolume(1.0);
-    Ok(Engine { eng, dev, ctx, ev, _mgr: mgr, vw: 0, vh: 0, tex: None, last_pts: -1 })
+    Ok(Engine { eng, dev, ctx, ev, _mgr: mgr, vw: 0, vh: 0, tex: None, last_pts: -1, opened: std::time::Instant::now(), kicked: false })
 }
 
 impl Engine {
@@ -304,7 +313,12 @@ fn worker(rx: Receiver<Cmd>) {
                         }
                     }
                     Cmd::Play => {
+                        if cur.is_none() {
+                            PLAYING.store(false, Relaxed);
+                            post();
+                        }
                         if let Some(e) = cur.as_ref() {
+                            crate::trace(&format!("player: play (готовность {}, {}x{})", e.eng.GetReadyState(), e.vw, e.vh));
                             if e.eng.IsEnded().as_bool() {
                                 let _ = e.eng.SetCurrentTime(0.0);
                             }
@@ -356,7 +370,22 @@ fn worker(rx: Receiver<Cmd>) {
                 cur = None;
                 continue;
             }
-            if e.ev.meta.load(Relaxed) && e.vw == 0 {
+            if e.vw == 0 && !e.ev.meta.load(Relaxed) && e.eng.GetReadyState() < 1 {
+                let waited = e.opened.elapsed().as_millis();
+                if waited > 1500 && !e.kicked {
+                    e.kicked = true;
+                    crate::trace(&format!("player: долго грузится (сеть {}), Load()", e.eng.GetNetworkState()));
+                    let _ = e.eng.Load();
+                }
+                if waited > 10000 {
+                    let code = e.eng.GetError().ok().map(|er| er.GetErrorCode()).unwrap_or(0);
+                    fail(format!("Плеер не открыл видео за 10 с (код {code})"));
+                    let _ = e.eng.Shutdown();
+                    cur = None;
+                }
+                continue;
+            }
+            if e.vw == 0 {
                 let (mut w, mut h) = (0u32, 0u32);
                 let _ = e.eng.GetNativeVideoSize(Some(&mut w), Some(&mut h));
                 e.vw = w.max(2);
