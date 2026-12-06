@@ -137,6 +137,8 @@ const KB_ADD: u32 = 473;
 const KB_KEY0: u32 = 474; // 474..=479 — сменить клавишу
 const KB_BTN0: u32 = 480; // 480..=497 — кнопка мыши (ряд*3 + 0 левая / 1 правая / 2 средняя)
 const KB_DEL0: u32 = 500; // 500..=505 — убрать
+const KB_TRIG0: u32 = 510; // 510 — нет, 511 — ПКМ, 512 — своя кнопка (общий запуск всех клавиш)
+const KB_GRP0: u32 = 515; // 515 — все разом, 516 — по очереди
 /// кнопки ряда → действие: «Клавиша» (повтор), ЛКМ, ПКМ
 const KB_ACTS: [u8; 3] = [keyclick::KEY, 0, 1];
 const KB_DEL_END: u32 = KB_DEL0 + keyclick::MAX as u32 - 1;
@@ -652,7 +654,19 @@ impl App {
         self.r(CX, 126, self.cw(), 24)
     }
     fn kb_y(&self, i: usize) -> i32 {
-        204 + i as i32 * 44
+        252 + i as i32 * 44
+    }
+    /// общий запуск: 0 — «Ничего», 1 — «ПКМ», 2 — своя кнопка
+    fn kb_trig_rect(&self, i: usize) -> RECT {
+        match i {
+            0 => self.r(CX + 172, 206, 78, 34),
+            1 => self.r(CX + 256, 206, 64, 34),
+            _ => self.r(CX + 326, 206, 146, 34),
+        }
+    }
+    fn kb_grp_rect(&self, j: usize) -> RECT {
+        let w = (self.cw() - 484 - 6) / 2;
+        self.r(CX + 484 + j as i32 * (w + 6), 206, w, 34)
     }
     fn kb_key_rect(&self, i: usize) -> RECT {
         self.r(CX, self.kb_y(i), 150, 38)
@@ -949,6 +963,14 @@ impl App {
             TAB_CLICKER if self.click_view == 1 => {
                 v.push((KB_BACK, self.kb_back_rect()));
                 v.push((KB_ON, self.kb_on_rect()));
+                for i in 0..3 {
+                    v.push((KB_TRIG0 + i as u32, self.kb_trig_rect(i)));
+                }
+                if keyclick::TRIGGER.load(Relaxed) != 0 {
+                    for j in 0..2 {
+                        v.push((KB_GRP0 + j as u32, self.kb_grp_rect(j)));
+                    }
+                }
                 for i in 0..self.kb.len() {
                     v.push((KB_KEY0 + i as u32, self.kb_key_rect(i)));
                     for b in 0..3 {
@@ -1385,6 +1407,33 @@ impl App {
                 self.settings.set_x("kb_on", if on { "1" } else { "" });
                 self.kb_msg.clear();
                 self.save();
+            }
+            KB_TRIG0 => {
+                keyclick::TRIGGER.store(0, Relaxed);
+                self.settings.set_x("kb_trig", "");
+                self.kb_msg.clear();
+            }
+            511 => {
+                keyclick::TRIGGER.store(2, Relaxed);
+                self.settings.set_x("kb_trig", "2");
+                self.kb_msg = "✓ Держишь ПКМ — работают все клавиши из списка (ПКМ при этом прицеливается как обычно)".into();
+            }
+            512 => {
+                if self.capturing && self.cap_target == 20 {
+                    self.stop_capture();
+                } else {
+                    if self.capturing {
+                        self.stop_capture();
+                    }
+                    self.kb_msg.clear();
+                    self.start_capture();
+                    self.cap_target = 20;
+                }
+            }
+            515 | 516 => {
+                let g = (id - KB_GRP0) as u8;
+                keyclick::GROUP.store(g, Relaxed);
+                self.settings.set_x("kb_group", if g == 1 { "1" } else { "" });
             }
             KB_ADD => {
                 if self.kb.len() < keyclick::MAX {
@@ -3256,6 +3305,24 @@ impl App {
                     self.stop_capture(); // Esc — отмена
                     return;
                 }
+                if self.cap_target == 20 {
+                    // общий запуск: клавиша или боковая кнопка мыши (ЛКМ нельзя, ПКМ — отдельной кнопкой)
+                    if !keys::allowed(vk) {
+                        continue;
+                    }
+                    if self.kb.iter().any(|b| b.vk == vk) {
+                        self.kb_msg = format!("{} уже в списке клавиш — для запуска выбери другую", keys::name(vk));
+                    } else if vk == SHARED.hotkey.load(Relaxed) || vk == self.rec_vk(0) || vk == self.rec_vk(1) {
+                        self.kb_msg = format!("{} — уже клавиша кликера или записи, выбери другую", keys::name(vk));
+                    } else {
+                        keyclick::TRIGGER.store(vk, Relaxed);
+                        self.settings.set_x("kb_trig", &vk.to_string());
+                        self.kb_msg = format!("✓ Держишь {} — работают все клавиши из списка", keys::name(vk));
+                        self.save();
+                    }
+                    self.stop_capture();
+                    return;
+                }
                 if self.cap_target >= 10 {
                     // клики на клавишах: клавиатура и боковые кнопки мыши (ЛКМ / ПКМ нельзя)
                     let i = (self.cap_target - 10) as usize;
@@ -3265,6 +3332,8 @@ impl App {
                     if i < self.kb.len() {
                         if self.kb.iter().enumerate().any(|(j, b)| j != i && b.vk == vk) {
                             self.kb_msg = format!("{} уже назначена — выбери другую клавишу", keys::name(vk));
+                        } else if vk == keyclick::TRIGGER.load(Relaxed) {
+                            self.kb_msg = format!("{} — это кнопка запуска всех клавиш, выбери другую", keys::name(vk));
                         } else if vk == SHARED.hotkey.load(Relaxed) || vk == self.rec_vk(0) || vk == self.rec_vk(1) {
                             self.kb_msg = format!("{} — уже клавиша кликера или записи, выбери другую", keys::name(vk));
                         } else {
@@ -3799,7 +3868,12 @@ impl App {
                 .map(|b| format!("{} → {} {} мс", keys::name(b.vk), keyclick::button_name(b.button), b.ms))
                 .collect::<Vec<_>>()
                 .join(",  ");
-            format!("{} · {list}", if on { "вкл" } else { "выкл" })
+            let trig = match keyclick::TRIGGER.load(Relaxed) {
+                0 => String::new(),
+                2 => " · ПКМ — все".to_string(),
+                t => format!(" · {} — все", keys::name(t)),
+            };
+            format!("{} · {list}{trig}", if on { "вкл" } else { "выкл" })
         };
         let t2 = rect(dx + self.s(196), kr.top, kr.right - self.s(120), kr.bottom);
         text(hdc, &sum, &t2, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -3821,6 +3895,31 @@ impl App {
             156,
             40,
         );
+        // общий запуск: держишь ПКМ (или свою кнопку) — работают ВСЕ клавиши из списка
+        let tvk = keyclick::TRIGGER.load(Relaxed);
+        let lr = self.r(CX, 206, 168, 34);
+        text(hdc, "Все клавиши, пока держу:", &lr, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        self.option(hdc, KB_TRIG0, &self.kb_trig_rect(0), "Ничего", tvk == 0, f.small);
+        self.option(hdc, KB_TRIG0 + 1, &self.kb_trig_rect(1), "ПКМ", tvk == 2, f.small);
+        let ct = if self.capturing && self.cap_target == 20 {
+            "Нажми кнопку…".to_string()
+        } else if tvk != 0 && tvk != 2 {
+            format!("Держу: {}", keys::name(tvk))
+        } else {
+            "Своя кнопка…".to_string()
+        };
+        self.option(hdc, KB_TRIG0 + 2, &self.kb_trig_rect(2), &ct, tvk != 0 && tvk != 2, f.small);
+        if tvk != 0 {
+            let g = keyclick::GROUP.load(Relaxed);
+            self.option(hdc, KB_GRP0, &self.kb_grp_rect(0), "Все разом", g == 0, f.small);
+            self.option(hdc, KB_GRP0 + 1, &self.kb_grp_rect(1), "По очереди", g == 1, f.small);
+        } else {
+            let a = self.kb_grp_rect(0);
+            let b = self.kb_grp_rect(1);
+            let r = rect(a.left, a.top, b.right, a.bottom);
+            dashed(hdc, &r, LINE());
+            text(hdc, "каждая — от своей клавиши", &r, f.small, INK3(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
         let active = keyclick::ACTIVE.load(Relaxed);
         let gc = SHARED.game_clicks.load(Relaxed);
         let cap = if SHARED.turbo.load(Relaxed) { 60.0 } else { 25.0 };
@@ -3878,9 +3977,13 @@ impl App {
             let c = keyclick::CLICKS.load(Relaxed);
             format!("Работает: держишь {} · всего {} {}", keys::name(active), group(c), plural(c, "нажатие", "нажатия", "нажатий"))
         } else {
-            "Готово: держи назначенную клавишу в игре.".to_string()
+            match keyclick::TRIGGER.load(Relaxed) {
+                0 => "Готово: держи назначенную клавишу в игре.".to_string(),
+                2 => "Готово: держи клавишу — или ПКМ, тогда работают все сразу.".to_string(),
+                t => format!("Готово: держи клавишу — или {}, тогда работают все сразу.", keys::name(t)),
+            }
         };
-        let sr = self.row(474, 20);
+        let sr = self.row(518, 20);
         let sc = if active != 0 && on { RED } else { INK() };
         text(hdc, &status, &sr, f.body_b, sc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         self.note(
@@ -3888,8 +3991,8 @@ impl App {
             "Отпустил клавишу — сразу стоп. Пока пишешь в чат (открыл «/»), повтор на паузе — буквы не задвоятся. Работает, \
              даже когда кликер выключен, но не в окне автокликера; «Только в игре» и пауза при видимом курсоре (вкладка «Где») \
              действуют и здесь. Игра видит нажатие, если оно длится хотя бы кадр: обычно до ~25 в секунду («Турбо» — до ~60).",
-            502,
-            60,
+            544,
+            50,
         );
     }
 
@@ -6374,7 +6477,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SHARED.picking.store(false, Relaxed);
                 a.invalidate();
             }
-            if a.capturing && id != KEYBOX && !(REC_HK0..=REC_HK0 + 1).contains(&id) && !(KB_KEY0..=KB_KEY_END).contains(&id) {
+            if a.capturing && id != KEYBOX && !(REC_HK0..=REC_HK0 + 1).contains(&id) && !(KB_KEY0..=KB_KEY_END).contains(&id) && id != KB_TRIG0 + 2 {
                 a.stop_capture();
             }
             if id == ED_BAR {
@@ -6961,6 +7064,11 @@ fn main() {
         a.place_edit();
         a.set_edit_value(SHARED.interval_ms.load(Relaxed));
         keyclick::ON.store(a.settings.xon("kb_on"), Relaxed);
+        keyclick::TRIGGER.store(
+            a.settings.x("kb_trig").parse::<u32>().ok().filter(|v| *v == 2 || keys::allowed(*v)).unwrap_or(0),
+            Relaxed,
+        );
+        keyclick::GROUP.store(if a.settings.x("kb_group") == "1" { 1 } else { 0 }, Relaxed);
         keyclick::set(&a.kb);
         a.kb_fill();
         a.refresh_indicator();

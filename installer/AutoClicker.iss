@@ -1,6 +1,6 @@
 ﻿; Установщик «Автокликер» (Inno Setup 6)
 #ifndef AppVersion
-  #define AppVersion "2.16.1"
+  #define AppVersion "2.17.0"
 #endif
 
 [Setup]

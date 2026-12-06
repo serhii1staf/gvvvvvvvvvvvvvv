@@ -45,6 +45,10 @@ pub static HOOK_OK: AtomicBool = AtomicBool::new(false);
 /// Открыт чат игры («/» в Roblox) — пока пишешь, ничего не повторяем и не кликаем.
 /// Закрывается Enter, Esc или кликом мышью.
 static CHAT: AtomicBool = AtomicBool::new(false);
+/// Общая кнопка-запуск: держишь её — работают ВСЕ назначенные клавиши (0 — нет, 2 — ПКМ, иначе vk).
+pub static TRIGGER: AtomicU32 = AtomicU32::new(0);
+/// Как работают от общей кнопки: 0 — все разом (каждая со своей задержкой), 1 — по очереди.
+pub static GROUP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 pub fn chat_open() -> bool {
     CHAT.load(Relaxed)
@@ -234,6 +238,52 @@ struct Slot {
     due: Instant,
 }
 
+/// Общая кнопка-запуск зажата? 2 — ПКМ (по хуку мыши), 4–6 — кнопки мыши, остальное — клавиатура (по хуку).
+fn trigger_down(vk: u32) -> bool {
+    match vk {
+        0 => false,
+        2 if SHARED.hook_ok.load(Relaxed) => SHARED.phys_rmb.load(Relaxed),
+        v if is_mouse(v) => clicker::key_down(v),
+        v if HOOK_OK.load(Relaxed) => PHYS[(v & 0xFF) as usize].load(Relaxed),
+        v => clicker::key_down(v),
+    }
+}
+
+/// Нажать (и запланировать отпускание): клавишу в режиме «Клавиша» или кнопку мыши.
+/// Возвращает, что нажато (для отпускания), и паузу.
+fn tap(b: &Bind, game: bool, min_gap: u64) -> (Option<u8>, Duration) {
+    let ms = b.ms.max(1) as u64;
+    let key_mode = b.button == KEY && !is_mouse(b.vk);
+    // игра смотрит на клавиши и кнопки раз в кадр: нажатие держим хотя бы кадр с запасом
+    // (клавиши — всегда; мышь — в режиме «Игровые клики», как у кликера)
+    let gap = if game || key_mode {
+        Duration::from_millis((ms / 2).clamp(min_gap, clicker::GAME_GAP_MAX_MS))
+    } else {
+        Duration::ZERO
+    };
+    CLICKS.fetch_add(1, Relaxed);
+    if key_mode {
+        key_send(b.vk, true);
+        (Some(KEY), gap)
+    } else if gap.is_zero() {
+        clicker::click(b.button);
+        (None, gap)
+    } else {
+        clicker::nudge(1); // Roblox засчитывает клик по интерфейсу только после движения мыши
+        clicker::press(b.button, true);
+        clicker::nudge(-1);
+        (Some(b.button), gap)
+    }
+}
+
+/// Следующее время после нажатия: через задержку, но отпущенным побыть не меньше паузы;
+/// долг не копим (если поток задержался — считаем от «сейчас», без очереди нажатий).
+fn next_due(due: Instant, now: Instant, ms: u32, gap: Duration) -> Instant {
+    let ms = Duration::from_millis(ms.max(1) as u64);
+    let base = if now.saturating_duration_since(due) > ms { now } else { due };
+    (base + ms).max(now + gap * 2)
+}
+
 fn worker() {
     unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -241,6 +291,14 @@ fn worker() {
     let t0 = Instant::now();
     let mut lmb_seen = SHARED.lmb_presses.load(Relaxed);
     let mut st = [Slot { vk: 0, armed: false, active: false, was_down: false, held: None, release_at: t0, due: t0 }; MAX];
+    // общая кнопка-запуск: отпускали ли её после включения, по очереди — чья очередь и что нажато
+    let mut trig_armed = false;
+    let mut trig_was = false;
+    let mut turn = 0usize;
+    let mut turn_due = t0;
+    let mut turn_held: Option<(u8, u32)> = None;
+    let mut turn_release = t0;
+    let mut turn_on = false;
 
     loop {
         if SHARED.quit.load(Relaxed) {
@@ -256,6 +314,10 @@ fn worker() {
                 s.armed = false;
                 s.active = false;
             }
+            if let Some((w, vk)) = turn_held.take() {
+                release(w, vk);
+            }
+            trig_armed = false;
             ACTIVE.store(0, Relaxed);
             std::thread::sleep(Duration::from_millis(15));
             continue;
@@ -275,6 +337,19 @@ fn worker() {
         let now = Instant::now();
         let mut wake = now + Duration::from_millis(4);
         let mut active_vk = 0u32;
+
+        // общая кнопка-запуск (например, ПКМ): держишь — работают все назначенные клавиши
+        let tvk = TRIGGER.load(Relaxed);
+        let tdown = trigger_down(tvk);
+        if !tdown {
+            trig_armed = true;
+        }
+        if tdown != trig_was {
+            trig_was = tdown;
+            crate::trace(&format!("kb: запуск {:#x} {} allowed={allowed}", tvk, if tdown { "зажат" } else { "отпущен" }));
+        }
+        let trig = tdown && trig_armed && allowed;
+        let in_turn = GROUP.load(Relaxed) == 1;
 
         for (s, b) in st.iter_mut().zip(binds.iter()) {
             if s.vk != b.vk {
@@ -301,85 +376,91 @@ fn worker() {
             let key_mode = b.button == KEY && !is_mouse(b.vk);
             let vk = (b.vk & 0xFF) as usize;
             // в режиме «Клавиша» GetAsyncKeyState видит и наши нажатия — берём настоящее состояние из хука
-            let down = if key_mode { hook && PHYS[vk].load(Relaxed) } else { clicker::key_down(b.vk) };
-            if !down {
+            let own = if key_mode { hook && PHYS[vk].load(Relaxed) } else { clicker::key_down(b.vk) };
+            if !own {
                 if s.was_down {
                     crate::trace(&format!("kb: отпущена vk={:#x}", b.vk));
                 }
                 s.was_down = false;
                 s.armed = true;
-                s.active = false;
-                continue;
             }
-            let ok = if key_mode {
-                // нажатие не перехвачено (было не в игре / в окне автокликера) — клавиша работает как обычно
-                SWALLOW[vk].load(Relaxed) && allowed
-            } else {
-                // сам держишь эту же кнопку мыши — не мешаем
-                let phys = match b.button {
-                    0 => SHARED.phys_lmb.load(Relaxed),
-                    1 => SHARED.phys_rmb.load(Relaxed),
-                    _ => false,
-                };
-                allowed && !phys
+            // сам держишь эту же кнопку мыши — не мешаем
+            let phys = match (key_mode, b.button) {
+                (false, 0) => SHARED.phys_lmb.load(Relaxed),
+                (false, 1) => SHARED.phys_rmb.load(Relaxed),
+                _ => false,
             };
-            if !s.was_down {
+            let own_ok = own
+                && s.armed
+                && allowed
+                && !phys
+                // нажатие клавиши не перехвачено (было не в игре / в чате) — клавиша работает как обычно
+                && (!key_mode || SWALLOW[vk].load(Relaxed));
+            if own && !s.was_down {
                 s.was_down = true;
                 crate::trace(&format!(
-                    "kb: нажата vk={:#x} действие={} armed={} ok={} allowed={} swallow={} lmb={}",
+                    "kb: нажата vk={:#x} действие={} armed={} ok={own_ok} allowed={allowed} swallow={} lmb={}",
                     b.vk,
                     b.button,
                     s.armed,
-                    ok,
-                    allowed,
                     SWALLOW[vk].load(Relaxed),
                     SHARED.phys_lmb.load(Relaxed)
                 ));
             }
-            if !s.armed || !ok {
+            // от общей кнопки «все разом» — каждая клавиша со своей задержкой
+            let go = own_ok || (trig && !in_turn && !phys);
+            if !go {
                 s.active = false;
                 continue;
             }
             if !s.active {
-                // только что нажал — первое нажатие сразу
+                // только что начали — первое нажатие сразу
                 s.active = true;
                 s.due = now;
             }
             active_vk = b.vk;
             if s.held.is_none() && now >= s.due {
-                let ms = b.ms.max(1) as u64;
-                // игра смотрит на клавиши и кнопки раз в кадр: нажатие держим хотя бы кадр с запасом
-                // (клавиши — всегда; мышь — в режиме «Игровые клики», как у кликера)
-                let gap = if game || key_mode {
-                    Duration::from_millis((ms / 2).clamp(min_gap, clicker::GAME_GAP_MAX_MS))
-                } else {
-                    Duration::ZERO
-                };
-                if key_mode {
-                    key_send(b.vk, true);
-                    s.held = Some(KEY);
-                    s.release_at = now + gap;
-                    wake = wake.min(s.release_at);
-                } else if gap.is_zero() {
-                    clicker::click(b.button);
-                } else {
-                    clicker::nudge(1); // Roblox засчитывает клик по интерфейсу только после движения мыши
-                    clicker::press(b.button, true);
-                    clicker::nudge(-1);
-                    s.held = Some(b.button);
-                    s.release_at = now + gap;
+                let (held, gap) = tap(b, game, min_gap);
+                s.held = held;
+                s.release_at = now + gap;
+                if held.is_some() {
                     wake = wake.min(s.release_at);
                 }
-                CLICKS.fetch_add(1, Relaxed);
-                // следующее — через задержку; отпущенной клавиша / кнопка побудет не меньше паузы
-                // (долг не копим: если поток задержался — считаем от «сейчас», без очереди нажатий)
-                let base = if now.saturating_duration_since(s.due) > Duration::from_millis(ms) { now } else { s.due };
-                s.due = base + Duration::from_millis(ms);
-                if s.due < now + gap * 2 {
-                    s.due = now + gap * 2;
-                }
+                s.due = next_due(s.due, now, b.ms, gap);
             }
             wake = wake.min(s.due);
+        }
+
+        // общая кнопка «по очереди»: Q → E → пробел → Q…, после каждой — её задержка
+        if let Some((w, vk)) = turn_held {
+            if now >= turn_release {
+                release(w, vk);
+                turn_held = None;
+            } else {
+                wake = wake.min(turn_release);
+            }
+        }
+        if trig && in_turn {
+            let list: Vec<&Bind> = binds.iter().filter(|b| b.vk != 0).collect();
+            if !list.is_empty() {
+                if !turn_on {
+                    turn_on = true;
+                    turn_due = now; // только что зажал — первое сразу
+                }
+                if turn_held.is_none() && now >= turn_due {
+                    let b = list[turn % list.len()];
+                    turn += 1;
+                    let (held, gap) = tap(b, game, min_gap);
+                    turn_held = held.map(|w| (w, b.vk));
+                    turn_release = now + gap;
+                    turn_due = next_due(turn_due, now, b.ms, gap);
+                }
+                active_vk = list[turn.saturating_sub(1) % list.len()].vk;
+                wake = wake.min(turn_due);
+            }
+        } else if turn_on {
+            turn_on = false;
+            turn = 0;
         }
         ACTIVE.store(active_vk, Relaxed);
 
@@ -392,6 +473,9 @@ fn worker() {
         if let Some(w) = s.held {
             release(w, s.vk);
         }
+    }
+    if let Some((w, vk)) = turn_held {
+        release(w, vk);
     }
 }
 
