@@ -89,14 +89,30 @@ struct Plan {
     outro: String,
 }
 
+/// Отпечаток кадра: 48×27 оттенков серого.
+fn signature(img: &Img) -> Vec<u8> {
+    let (w, h) = (48i32, 27i32);
+    let mut v = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let sx = (x * img.w / w).min(img.w - 1);
+            let sy = (y * img.h / h).min(img.h - 1);
+            let p = img.px[(sy * img.w + sx) as usize];
+            let l = ((p & 0xFF) * 3 + ((p >> 8) & 0xFF) * 6 + ((p >> 16) & 0xFF)) / 10;
+            v.push(l as u8);
+        }
+    }
+    v
+}
+
 fn fmt_t(s: f64) -> String {
     let s = s.max(0.0);
     format!("{}:{:04.1}", (s / 60.0) as i64, s % 60.0)
 }
 
 /// Img → JPEG (для отправки ИИ).
-fn jpeg(img: &Img) -> Option<Vec<u8>> {
-    let small = if img.w > 512 { img.fit(512, 512) } else { img.clone() };
+fn jpeg(img: &Img, maxw: i32) -> Option<Vec<u8>> {
+    let small = if img.w > maxw { img.fit(maxw, maxw) } else { img.clone() };
     let mut rgb = Vec::with_capacity((small.w * small.h * 3) as usize);
     for p in &small.px {
         rgb.extend_from_slice(&[(p & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, ((p >> 16) & 0xFF) as u8]);
@@ -189,58 +205,105 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
         shots.len()
     ));
 
-    // 3. ИИ смотрит кадры пачками по 8
-    let mut frames: Vec<Frame> = Vec::new();
-    let mut seen_any = false;
-    for (bi, chunk) in shots.chunks(8).enumerate() {
-        let mut imgs = Vec::new();
-        let mut list = String::new();
-        let mut meta = Vec::new();
-        for &(fi, t) in chunk {
-            let Ok(img) = clipedit::thumb(&opened[fi], (t * TICKS as f64) as i64) else { continue };
-            let Some(j) = jpeg(&img) else { continue };
-            imgs.push(j);
-            meta.push((fi, t));
-            list += &format!("Кадр {}: запись {}, время {}\n", meta.len(), fi + 1, fmt_t(t));
+    // 3. достать кадры; у каждого — маленький «отпечаток» для оценки движения
+    let vision = cfg.provider != 0 && !cfg.key.trim().is_empty();
+    let mut grabbed: Vec<(usize, f64, Img, Vec<u8>)> = Vec::new();
+    for &(fi, t) in &shots {
+        if let Ok(img) = clipedit::thumb(&opened[fi], (t * TICKS as f64) as i64) {
+            let sig = signature(&img);
+            grabbed.push((fi, t, img, sig));
         }
-        if imgs.is_empty() {
-            continue;
+    }
+    if grabbed.is_empty() {
+        return Err("не получилось достать кадры из видео".into());
+    }
+    // движение: насколько кадр отличается от предыдущего в той же записи (бой, взрывы, повороты камеры)
+    let mut motion = vec![0f64; grabbed.len()];
+    for i in 1..grabbed.len() {
+        if grabbed[i].0 == grabbed[i - 1].0 {
+            let (a, b) = (&grabbed[i].3, &grabbed[i - 1].3);
+            let d: u64 = a.iter().zip(b).map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64).sum();
+            motion[i] = d as f64 / a.len().max(1) as f64;
         }
-        let from = bi * 8 + 1;
-        note(format!("Смотрю кадры {}–{} из {}…", from, from + imgs.len() - 1, shots.len()));
-        let user = format!("Кадры по порядку (картинки ниже в том же порядке):\n{list}");
-        match ask(cfg, SEE, &user, &imgs, 900) {
-            Ok(ans) => {
-                let arr = json_part(&ans, '[', ']').and_then(|v| v.as_array().cloned()).unwrap_or_default();
-                for (k, &(fi, t)) in meta.iter().enumerate() {
-                    let item = arr
-                        .iter()
-                        .find(|v| v.get("i").and_then(|x| x.as_u64()) == Some(k as u64 + 1))
-                        .or_else(|| arr.get(k));
-                    let (event, score, nt) = match item {
-                        Some(v) => (
-                            v.get("event").and_then(|x| x.as_str()).unwrap_or("other").to_lowercase(),
-                            v.get("score").and_then(|x| x.as_f64()).unwrap_or(3.0).round() as i32,
-                            v.get("note").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                        ),
-                        None => ("other".into(), 3, String::new()),
-                    };
-                    if item.is_some() {
-                        seen_any = true;
-                    }
-                    frames.push(Frame { file: fi, t, event, score: score.clamp(0, 10), note: nt });
-                }
+    }
+    if grabbed.len() > 1 && grabbed[1].0 == grabbed[0].0 {
+        motion[0] = motion[1];
+    }
+    let mut sorted = motion.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let rank = |m: f64| -> i32 {
+        let pos = sorted.iter().filter(|x| **x < m).count() as f64 / sorted.len().max(1) as f64;
+        (pos * 10.0).round() as i32
+    };
+    let mut frames: Vec<Frame> = grabbed
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let sc = rank(motion[i]);
+            Frame {
+                file: g.0,
+                t: g.1,
+                event: if sc >= 7 { "fight".into() } else { "other".into() },
+                score: sc,
+                note: if sc >= 8 { "много движения".into() } else if sc <= 2 { "спокойно".into() } else { String::new() },
             }
-            Err(e) => {
-                if !seen_any && bi == 0 {
-                    return Err(format!(
-                        "ИИ не смог посмотреть кадры ({e}). Если без ключа не выходит — во вкладке «ИИ-помощник» нажми \
-                         «⚙ Ключ и модель» и возьми бесплатный ключ Gemini или Groq: они видят картинки."
-                    ));
+        })
+        .collect();
+
+    if !vision {
+        note(
+            "Без ключа ИИ не может смотреть кадры (бесплатный сервер не принимает картинки), поэтому лучшие моменты \
+             ищу сам — по движению и смене картинки. Чтобы ИИ видел убийства и смерти, возьми бесплатный ключ Gemini \
+             или Groq во вкладке «ИИ-помощник» → «⚙ Ключ и модель».",
+        );
+    } else {
+        // 4. ИИ смотрит кадры пачками по 8
+        let mut seen_any = false;
+        let mut maxw = 512;
+        let mut per = 8usize;
+        let mut i0 = 0usize;
+        while i0 < grabbed.len() {
+            let chunk = &grabbed[i0..(i0 + per).min(grabbed.len())];
+            let mut imgs = Vec::new();
+            let mut list = String::new();
+            for (k, g) in chunk.iter().enumerate() {
+                if let Some(j) = jpeg(&g.2, maxw) {
+                    imgs.push(j);
                 }
-                note(format!("Часть кадров ИИ не посмотрел ({e}) — продолжаю с остальными."));
-                for &(fi, t) in &meta {
-                    frames.push(Frame { file: fi, t, event: "other".into(), score: 3, note: String::new() });
+                list += &format!("Кадр {}: запись {}, время {}\n", k + 1, g.0 + 1, fmt_t(g.1));
+            }
+            note(format!("ИИ смотрит кадры {}–{} из {}…", i0 + 1, i0 + chunk.len(), grabbed.len()));
+            let user = format!("Кадры по порядку (картинки ниже в том же порядке):\n{list}");
+            match ask(cfg, SEE, &user, &imgs, 900) {
+                Ok(ans) => {
+                    let arr = json_part(&ans, '[', ']').and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                    for k in 0..chunk.len() {
+                        let item = arr
+                            .iter()
+                            .find(|v| v.get("i").and_then(|x| x.as_u64()) == Some(k as u64 + 1))
+                            .or_else(|| arr.get(k));
+                        if let Some(v) = item {
+                            seen_any = true;
+                            let f = &mut frames[i0 + k];
+                            f.event = v.get("event").and_then(|x| x.as_str()).unwrap_or("other").to_lowercase();
+                            f.score = (v.get("score").and_then(|x| x.as_f64()).unwrap_or(3.0).round() as i32).clamp(0, 10);
+                            f.note = v.get("note").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        }
+                    }
+                    i0 += chunk.len();
+                }
+                Err(e) if (e.contains("413") || e.contains("too long") || e.contains("too large")) && maxw > 256 => {
+                    // слишком большой запрос — кадры поменьше и по 4
+                    maxw = 256;
+                    per = 4;
+                }
+                Err(e) => {
+                    if !seen_any && i0 == 0 {
+                        note(format!("ИИ не смог посмотреть кадры ({e}) — ищу лучшие моменты сам, по движению."));
+                        break;
+                    }
+                    note(format!("Часть кадров ИИ не посмотрел ({e}) — для них оцениваю по движению."));
+                    i0 += chunk.len();
                 }
             }
         }
@@ -250,10 +313,12 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
     }
     let kills = frames.iter().filter(|f| f.event == "kill").count();
     let deaths = frames.iter().filter(|f| f.event == "death").count();
-    note(format!(
-        "Посмотрел. Нашёл: убийств — {kills}, смертей — {deaths}, ярких моментов — {}. Придумываю монтаж по твоей идее…",
-        frames.iter().filter(|f| f.score >= 7).count()
-    ));
+    let bright = frames.iter().filter(|f| f.score >= 7).count();
+    note(if vision {
+        format!("Посмотрел. Нашёл: убийств — {kills}, смертей — {deaths}, ярких моментов — {bright}. Придумываю монтаж по твоей идее…")
+    } else {
+        format!("Оценил {} кадров: самых динамичных моментов — {bright}. ИИ придумывает монтаж по твоей идее…", frames.len())
+    });
 
     // 4. план монтажа
     let mut desc = String::new();
