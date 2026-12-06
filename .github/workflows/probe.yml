@@ -7,36 +7,20 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: Рабочий пакет текстур (Rivals dark) и игры пользователя
-        shell: bash
-        run: |
-          echo "::notice::игры: $(curl -s 'https://games.roblox.com/v1/games?universeIds=5129207730,6583326485' | jq -c '[.data[] | {name, rootPlaceId}]')"
-          curl -sL -o d.zip https://github.com/shourya-fx/Rivals-dark-texture/releases/download/texture/Dark-textures.zip
-          ls -la d.zip
-          python3 - <<'EOF'
-          import zipfile, struct
-          z = zipfile.ZipFile('d.zip')
-          names = [(i.filename, i.file_size) for i in z.infolist() if not i.is_dir()]
-          print('::notice::файлов %d: %s' % (len(names), ' '.join('%s=%d' % n for n in names)[:3800]))
-          out = []
-          for n, sz in names:
-              if not n.lower().endswith(('.dds', '.tex')):
-                  continue
-              b = z.read(n)[:128]
-              if b[:4] == b'DDS ':
-                  h, w, mips = struct.unpack_from('<I', b, 12)[0], struct.unpack_from('<I', b, 16)[0], struct.unpack_from('<I', b, 28)[0]
-                  out.append('%s %dx%d m%d %s' % (n.split('/')[-2] + '/' + n.split('/')[-1], w, h, mips, b[84:88].decode('latin1')))
-              else:
-                  out.append('%s head=%s' % (n, b[:8].hex()))
-          print('::notice::заголовки: ' + ' | '.join(out)[:3900])
-          EOF
-          true
-      - name: Небо в content\textures и skybox
+      - name: Как новый Roblox грузит свои файлы
         shell: bash
         run: |
           v=$(curl -s https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer | jq -r .clientVersionUpload)
-          for p in content-textures2.zip content-sky.zip content-textures3.zip; do
-            curl -s -o $p "https://setup.rbxcdn.com/$v-$p" || true
-            echo "::notice::$p: $(unzip -l $p 2>/dev/null | awk 'NR>3 {print $4}' | grep -i 'sky\|plastic\|material\|stud' | tr '\n' ' ' | cut -c1-3500)"
+          curl -s "https://setup.rbxcdn.com/$v-rbxPkgManifest.txt" > m.txt
+          echo "::notice::манифест ($(wc -l < m.txt) строк): $(tr '\r\n' '  ' < m.txt | cut -c1-3000)"
+          curl -s -o app.zip "https://setup.rbxcdn.com/$v-RobloxApp.zip"
+          echo "::notice::RobloxApp.zip: $(unzip -l app.zip | awk 'NR>3 {print $4"="$1}' | grep -v '^=' | tr '\n' ' ' | cut -c1-3500)"
+          unzip -q -o app.zip RobloxPlayerBeta.exe -d app || unzip -q -o app.zip -d app
+          exe=$(find app -iname 'RobloxPlayerBeta.exe' | head -1)
+          ls -la "$exe"
+          strings -n 6 "$exe" > s.txt
+          strings -n 6 -el "$exe" >> s.txt
+          for pat in 'PlatformContent' 'sky512' 'studs.dds' 'textures/plastic' 'rbxasset://' 'content-' '\.pak' 'ContentArchive' 'LocalContent' 'contentFolder' 'ContentFolder' 'ExtraContent' 'asset_overlay' 'rbxassetcache' 'mountContent' 'OverlayContent'; do
+            echo "::notice::[$pat] $(grep -i -- "$pat" s.txt | sort -u | head -25 | tr '\n' '|' | cut -c1-900)"
           done
           true
