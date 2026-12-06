@@ -54,6 +54,8 @@ pub struct Settings {
     pub ai_auto: bool,
     /// своя картинка прицела — курсором в Roblox
     pub rbx_cursor: bool,
+    /// свои текстуры материалов Roblox: (папка материала, узор или путь к картинке)
+    pub tex: Vec<(String, String)>,
 }
 
 fn path() -> Option<PathBuf> {
@@ -85,6 +87,7 @@ pub fn load() -> Settings {
         ai_long: false,
         ai_auto: true,
         rbx_cursor: false,
+        tex: Vec::new(),
     };
     let Some(p) = path() else { return s };
     let Ok(text) = std::fs::read_to_string(p) else { return s };
@@ -119,6 +122,12 @@ pub fn load() -> Settings {
         if let Some(i) = k.strip_prefix("ai_key").and_then(|n| n.parse::<usize>().ok()) {
             if i < 5 {
                 s.ai_keys[i] = v.to_string();
+            }
+            continue;
+        }
+        if let Some(m) = k.strip_prefix("tex_") {
+            if !v.is_empty() && crate::rbxtex::MATS.iter().any(|(x, _)| *x == m) {
+                s.tex.push((m.to_string(), v.to_string()));
             }
             continue;
         }
@@ -256,6 +265,9 @@ pub fn save(s: &Settings) {
         if !k.trim().is_empty() {
             text += &format!("ai_key{i}={}\r\n", k.trim());
         }
+    }
+    for (m, src) in &s.tex {
+        text += &format!("tex_{m}={src}\r\n");
     }
     let _ = std::fs::write(p, text);
 }

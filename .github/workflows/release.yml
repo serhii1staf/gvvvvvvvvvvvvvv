@@ -91,6 +91,18 @@ jobs:
           New-Item -ItemType Directory -Force (Join-Path $rbv 'ClientSettings') | Out-Null
           Copy-Item C:\Windows\System32\PING.EXE (Join-Path $rbv 'RobloxPlayerBeta.exe')
           $rbjson = Join-Path $rbv 'ClientSettings\ClientAppSettings.json'
+          # текстура материала «Металл», как у Roblox: DDS DXT1 512×512, 10 мип-уровней
+          $texd = Join-Path $rbv 'PlatformContent\pc\textures\metal'
+          New-Item -ItemType Directory -Force $texd | Out-Null
+          $dds = Join-Path $texd 'diffuse.dds'
+          $db = New-Object byte[] (128 + 174776)
+          [Text.Encoding]::ASCII.GetBytes('DDS ').CopyTo($db, 0)
+          foreach ($kv in @(@(4, 124), @(8, 0xA1007), @(12, 512), @(16, 512), @(20, 131072), @(28, 10), @(76, 32), @(80, 4), @(108, 0x401008))) {
+            [BitConverter]::GetBytes([int]$kv[1]).CopyTo($db, $kv[0])
+          }
+          [Text.Encoding]::ASCII.GetBytes('DXT1').CopyTo($db, 84)
+          for ($q = 128; $q -lt $db.Length; $q += 7) { $db[$q] = 0x5A }
+          [IO.File]::WriteAllBytes($dds, $db)
           [IO.File]::WriteAllText($rbjson, '{ "FFlagUserOwnFlag": "True" }')
           # лог Roblox (как его пишет сам Roblox): официальный аккаунт Roblox (id 1) зашёл в Crossroads (place 1818)
           $rblogs = Join-Path $env:LOCALAPPDATA 'Roblox\logs'
@@ -396,6 +408,19 @@ jobs:
               Write-Host "::error::«Максимум FPS» записал не те флаги: $($j -replace '\s+', ' ')"; exit 1
             }
             Write-Host "::notice::«Максимум FPS»: $($j -replace '\s+', ' ')"
+            # текстуры материалов: «Металл» → «Золото»
+            ClickApp 302 530                               # материал «Металл»
+            ClickApp 389 564                               # узор «Золото»
+            Start-Sleep -Seconds 3
+            $d = [IO.File]::ReadAllBytes($dds)
+            $sig = [Text.Encoding]::ASCII.GetString($d, 32, 4)
+            if ($sig -ne 'ACLK' -or $d.Length -ne 174904 -or -not (Test-Path "$dds.autoclicker-orig")) {
+              Write-Host "::error::Текстура не заменена: подпись=$sig размер=$($d.Length) оригинал=$(Test-Path "$dds.autoclicker-orig")"; exit 1
+            }
+            Write-Host "::notice::Текстура «Металл» заменена (DXT1 512×512, 10 мипов, $($d.Length) байт), оригинал сохранён"
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Start-Sleep -Milliseconds 300
+            AppShot "docs/screenshot-textures.png"
 
             # ---- 6б. вкладка «Прицел» и тёмная тема (Roblox ещё «запущен» — видна карточка с аватаркой) ----
             Tab 5
@@ -504,6 +529,11 @@ jobs:
             $j = Get-Content $rbjson -Raw
             if ($j -match 'DFIntDebugFRMQualityLevelOverride' -or $j -notmatch 'FFlagUserOwnFlag') { Write-Host "::error::«Вернуть всё» не убрал флаги"; exit 1 }
             Write-Host "::notice::«Вернуть всё как было»: лимит FPS и флаги Roblox возвращены, чужой флаг цел"
+            $d = [IO.File]::ReadAllBytes($dds)
+            if ([Text.Encoding]::ASCII.GetString($d, 32, 4) -eq 'ACLK' -or $d.Length -ne 174904 -or (Test-Path "$dds.autoclicker-orig")) {
+              Write-Host "::error::«Вернуть всё» не вернул родную текстуру"; exit 1
+            }
+            Write-Host "::notice::«Вернуть всё как было»: родная текстура материала на месте"
             # выход из игры в меню Roblox: программа должна понять, что ты уже не в игре
             $cilog = Join-Path $rblogs '0.650.0.6500000_20261205T100000Z_Player_CI000_last.log'
             [IO.File]::AppendAllLines($cilog, [string[]]@("$(Ts 400),0.000000,1a2b,6 [FLog::SingleSurfaceApp] returnToLuaApp: returning to home"))

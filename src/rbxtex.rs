@@ -1,0 +1,452 @@
+//! Свои текстуры материалов Roblox (металл, дерево, пластик…).
+//!
+//! Как это работает: в папке установленного Roblox лежат текстуры встроенных материалов —
+//! `PlatformContent\pc\textures\<материал>\diffuse.dds`. Это обычные файлы картинок на твоём ПК
+//! (так же их меняют Bloxstrap-моды и паки вроде «Rivals Dark»): видишь только ты, в игру и её
+//! память ничего не встраивается, клиент Roblox не меняется. Меняется вид ВСЕХ деталей из этого
+//! материала во всех играх — в том числе оружия, если оно сделано из встроенного материала.
+//! Оружие со своей текстурой (у разработчика игры) так не поменять.
+//!
+//! Безопасность: перед первой заменой оригинал копируется рядом (`.autoclicker-orig`),
+//! «Вернуть» кладёт его обратно. Пишем DDS того же размера и с тем же числом мип-уровней.
+
+use std::path::{Path, PathBuf};
+
+use crate::gfx::Img;
+
+const ORIG: &str = ".autoclicker-orig";
+/// Метка в папке Modifications лаунчеров (Bloxstrap и т.п.), что файл положили мы.
+const MARK: &str = ".autoclicker";
+
+/// Материалы: (папка, как назвать по-русски). Порядок — как показывать.
+pub const MATS: [(&str, &str); 18] = [
+    ("metal", "Металл"),
+    ("plastic", "Пластик"),
+    ("wood", "Дерево"),
+    ("woodplanks", "Доски"),
+    ("diamondplate", "Рифлёный"),
+    ("rust", "Ржавый"),
+    ("aluminum", "Фольга"),
+    ("concrete", "Бетон"),
+    ("brick", "Кирпич"),
+    ("cobblestone", "Булыжник"),
+    ("granite", "Гранит"),
+    ("marble", "Мрамор"),
+    ("slate", "Сланец"),
+    ("pebble", "Галька"),
+    ("fabric", "Ткань"),
+    ("grass", "Трава"),
+    ("sand", "Песок"),
+    ("ice", "Лёд"),
+];
+
+/// Готовые узоры (id, название).
+pub const PRESETS: [(&str, &str); 6] = [
+    ("gold", "Золото"),
+    ("carbon", "Карбон"),
+    ("camo", "Камуфляж"),
+    ("neon", "Неон"),
+    ("dark", "Тёмная"),
+    ("clean", "Гладкая"),
+];
+
+pub fn ru_name(mat: &str) -> String {
+    MATS.iter().find(|(m, _)| *m == mat).map(|(_, r)| r.to_string()).unwrap_or_else(|| mat.to_string())
+}
+
+fn orig_of(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_os_string();
+    s.push(ORIG);
+    PathBuf::from(s)
+}
+
+/// Папки текстур во всех установленных версиях Roblox (у самого Roblox и у Bloxstrap/Fishstrap).
+pub fn roots() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = crate::game::roblox_exes(None)
+        .into_iter()
+        .filter_map(|e| Some(e.parent()?.join("PlatformContent").join("pc").join("textures")))
+        .filter(|d| d.is_dir())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Подпись в заголовке DDS (поле «reserved»), чтобы узнавать свои файлы.
+const SIG: &[u8; 4] = b"ACLK";
+
+/// Это наш файл (а не родной Roblox)?
+fn is_ours(p: &Path) -> bool {
+    use std::io::Read;
+    let mut b = [0u8; 36];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b[32..36] == SIG
+}
+
+/// Наша текстура пропала (Roblox обновился и поставил новую версию) — надо поставить снова.
+pub fn missing(mat: &str) -> bool {
+    roots().iter().any(|r| {
+        let p = r.join(mat).join("diffuse.dds");
+        p.is_file() && !is_ours(&p)
+    })
+}
+
+// ---------------- DDS ----------------
+
+struct Dds {
+    w: u32,
+    h: u32,
+    mips: u32,
+    /// true — DXT1 (BC1), false — DXT5 (BC3)
+    bc1: bool,
+}
+
+fn u32_at(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
+}
+
+/// Прочитать из оригинального DDS размер, мип-уровни и формат.
+fn read_dds(b: &[u8]) -> Result<Dds, String> {
+    if b.len() < 128 || &b[0..4] != b"DDS " {
+        return Err("это не DDS-файл".into());
+    }
+    let h = u32_at(b, 12);
+    let w = u32_at(b, 16);
+    let mips = u32_at(b, 28).max(1);
+    let four: [u8; 4] = [b[84], b[85], b[86], b[87]];
+    let bc1 = match &four {
+        b"DXT1" => true,
+        b"DX10" if b.len() >= 148 => matches!(u32_at(b, 128), 70 | 71 | 72),
+        _ => false,
+    };
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return Err("странный размер текстуры".into());
+    }
+    Ok(Dds { w, h, mips: mips.min(13), bc1 })
+}
+
+fn rgb565(r: u32, g: u32, b: u32) -> u16 {
+    (((r * 31 + 127) / 255) << 11 | ((g * 63 + 127) / 255) << 5 | ((b * 31 + 127) / 255)) as u16
+}
+
+fn unpack565(c: u16) -> [i32; 3] {
+    let r = ((c >> 11) & 31) as i32;
+    let g = ((c >> 5) & 63) as i32;
+    let b = (c & 31) as i32;
+    [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]
+}
+
+/// Сжать блок 4×4 (RGB) в BC1: 8 байт. Всегда 4-цветный режим.
+fn bc1_block(px: &[[u8; 4]; 16], out: &mut Vec<u8>) {
+    let (mut lo, mut hi) = ([255u32; 3], [0u32; 3]);
+    for p in px {
+        for c in 0..3 {
+            lo[c] = lo[c].min(p[c] as u32);
+            hi[c] = hi[c].max(p[c] as u32);
+        }
+    }
+    // чуть сжать диапазон внутрь — меньше «ступенек»
+    for c in 0..3 {
+        let inset = (hi[c] - lo[c]) / 16;
+        lo[c] += inset;
+        hi[c] -= inset;
+    }
+    let mut c0 = rgb565(hi[0], hi[1], hi[2]);
+    let mut c1 = rgb565(lo[0], lo[1], lo[2]);
+    if c0 < c1 {
+        std::mem::swap(&mut c0, &mut c1);
+    }
+    let mut idx = 0u32;
+    if c0 != c1 {
+        let a = unpack565(c0);
+        let b = unpack565(c1);
+        let pal = [
+            a,
+            b,
+            [(2 * a[0] + b[0]) / 3, (2 * a[1] + b[1]) / 3, (2 * a[2] + b[2]) / 3],
+            [(a[0] + 2 * b[0]) / 3, (a[1] + 2 * b[1]) / 3, (a[2] + 2 * b[2]) / 3],
+        ];
+        for (i, p) in px.iter().enumerate() {
+            let mut best = 0;
+            let mut bd = i32::MAX;
+            for (k, q) in pal.iter().enumerate() {
+                let d = (p[0] as i32 - q[0]).pow(2) + (p[1] as i32 - q[1]).pow(2) + (p[2] as i32 - q[2]).pow(2);
+                if d < bd {
+                    bd = d;
+                    best = k as u32;
+                }
+            }
+            idx |= best << (i * 2);
+        }
+    }
+    out.extend_from_slice(&c0.to_le_bytes());
+    out.extend_from_slice(&c1.to_le_bytes());
+    out.extend_from_slice(&idx.to_le_bytes());
+}
+
+/// Один мип-уровень → блоки BC1/BC3.
+fn compress(img: &Img, bc1: bool, out: &mut Vec<u8>) {
+    let (w, h) = (img.w.max(1), img.h.max(1));
+    let bw = (w + 3) / 4;
+    let bh = (h + 3) / 4;
+    for by in 0..bh {
+        for bx in 0..bw {
+            let mut px = [[0u8; 4]; 16];
+            for y in 0..4 {
+                for x in 0..4 {
+                    let sx = (bx * 4 + x).min(w - 1);
+                    let sy = (by * 4 + y).min(h - 1);
+                    let p = img.px[(sy * w + sx) as usize];
+                    px[(y * 4 + x) as usize] = [(p & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, ((p >> 16) & 0xFF) as u8, 255];
+                }
+            }
+            if !bc1 {
+                // альфа-блок BC3: везде 255
+                out.extend_from_slice(&[255, 255, 0, 0, 0, 0, 0, 0]);
+            }
+            bc1_block(&px, out);
+        }
+    }
+}
+
+/// Картинка нужного размера: обрезать по центру до пропорций и растянуть.
+fn cover(src: &Img, w: i32, h: i32) -> Img {
+    if src.w <= 0 || src.h <= 0 {
+        return Img { w, h, px: vec![0xFF80_8080; (w * h) as usize] };
+    }
+    let k = (w as f32 / src.w as f32).max(h as f32 / src.h as f32);
+    let (cw, ch) = ((w as f32 / k).round() as i32, (h as f32 / k).round() as i32);
+    let (ox, oy) = ((src.w - cw).max(0) / 2, (src.h - ch).max(0) / 2);
+    let mut crop = Img { w: cw.max(1), h: ch.max(1), px: vec![0; (cw.max(1) * ch.max(1)) as usize] };
+    for y in 0..crop.h {
+        for x in 0..crop.w {
+            let sx = (x + ox).min(src.w - 1);
+            let sy = (y + oy).min(src.h - 1);
+            crop.px[(y * crop.w + x) as usize] = src.px[(sy * src.w + sx) as usize] | 0xFF00_0000;
+        }
+    }
+    let f = crop.fit(w, h);
+    if f.w == w && f.h == h {
+        return f;
+    }
+    // fit мог дать на пиксель меньше — дорисуем краем
+    let mut o = Img { w, h, px: vec![0; (w * h) as usize] };
+    for y in 0..h {
+        for x in 0..w {
+            o.px[(y * w + x) as usize] = f.px[((y.min(f.h - 1)) * f.w + x.min(f.w - 1)) as usize];
+        }
+    }
+    o
+}
+
+/// Собрать новый DDS по образцу оригинала.
+fn build_dds(orig: &[u8], img: &Img) -> Result<Vec<u8>, String> {
+    let d = read_dds(orig)?;
+    let mut out = Vec::with_capacity(orig.len());
+    // свой стандартный заголовок (DXT1 или DXT5), размеры и мипы — как у оригинала
+    let mut hdr = [0u8; 128];
+    hdr[0..4].copy_from_slice(b"DDS ");
+    hdr[32..36].copy_from_slice(SIG);
+    let put = |h: &mut [u8; 128], i: usize, v: u32| h[i..i + 4].copy_from_slice(&v.to_le_bytes());
+    put(&mut hdr, 4, 124);
+    put(&mut hdr, 8, 0x1 | 0x2 | 0x4 | 0x1000 | 0x80000 | if d.mips > 1 { 0x20000 } else { 0 });
+    put(&mut hdr, 12, d.h);
+    put(&mut hdr, 16, d.w);
+    let block = if d.bc1 { 8 } else { 16 };
+    put(&mut hdr, 20, ((d.w + 3) / 4) * ((d.h + 3) / 4) * block);
+    put(&mut hdr, 28, d.mips);
+    put(&mut hdr, 76, 32);
+    put(&mut hdr, 80, 0x4); // DDPF_FOURCC
+    hdr[84..88].copy_from_slice(if d.bc1 { b"DXT1" } else { b"DXT5" });
+    put(&mut hdr, 108, 0x1000 | if d.mips > 1 { 0x400008 } else { 0 });
+    out.extend_from_slice(&hdr);
+    let base = cover(img, d.w as i32, d.h as i32);
+    for m in 0..d.mips {
+        let (mw, mh) = ((d.w >> m).max(1) as i32, (d.h >> m).max(1) as i32);
+        let lvl = if m == 0 { base.clone() } else { cover(&base, mw, mh) };
+        compress(&lvl, d.bc1, &mut out);
+    }
+    Ok(out)
+}
+
+/// Поставить картинку текстурой материала во всех версиях Roblox. Возвращает число версий.
+pub fn apply(mat: &str, img: &Img) -> Result<usize, String> {
+    let mut n = 0;
+    let mut last = String::from("Roblox (с сайта или через Bloxstrap) не найден на этом ПК");
+    for r in roots() {
+        let p = r.join(mat).join("diffuse.dds");
+        if !p.is_file() {
+            continue;
+        }
+        let o = orig_of(&p);
+        // Родной файл сохраняем один раз. Если там уже наш (лаунчер сам положил его из папки
+        // модов в новую версию) — оригиналом его не считаем, берём как образец размера.
+        let src = if o.exists() {
+            o.clone()
+        } else if is_ours(&p) {
+            p.clone()
+        } else {
+            if let Err(e) = std::fs::copy(&p, &o) {
+                last = format!("не получилось сохранить оригинал: {e}");
+                continue;
+            }
+            o.clone()
+        };
+        let orig = match std::fs::read(&src) {
+            Ok(b) => b,
+            Err(e) => {
+                last = e.to_string();
+                continue;
+            }
+        };
+        match build_dds(&orig, img) {
+            Ok(bytes) => match std::fs::write(&p, &bytes) {
+                Ok(()) => {
+                    n += 1;
+                    // для Bloxstrap/Fishstrap — ещё и в их папку модов, чтобы не стёрли при запуске
+                    for md in crate::game::mod_dirs() {
+                        let q = md.join("PlatformContent").join("pc").join("textures").join(mat);
+                        if std::fs::create_dir_all(&q).is_ok() && std::fs::write(q.join("diffuse.dds"), &bytes).is_ok() {
+                            let _ = std::fs::write(q.join(format!("diffuse.dds{MARK}")), b"AutoClicker");
+                        }
+                    }
+                }
+                Err(e) => last = format!("Windows не дала записать файл ({e}). Закрой Roblox и попробуй снова"),
+            },
+            Err(e) => last = e,
+        }
+    }
+    if n == 0 {
+        Err(last)
+    } else {
+        Ok(n)
+    }
+}
+
+/// Вернуть родную текстуру материала.
+pub fn restore(mat: &str) {
+    for r in roots() {
+        let p = r.join(mat).join("diffuse.dds");
+        let o = orig_of(&p);
+        if o.exists() && std::fs::copy(&o, &p).is_ok() {
+            let _ = std::fs::remove_file(&o);
+        }
+    }
+    for md in crate::game::mod_dirs() {
+        let q = md.join("PlatformContent").join("pc").join("textures").join(mat);
+        let mark = q.join(format!("diffuse.dds{MARK}"));
+        if mark.exists() {
+            let _ = std::fs::remove_file(q.join("diffuse.dds"));
+            let _ = std::fs::remove_file(mark);
+            let _ = std::fs::remove_dir(&q);
+        }
+    }
+}
+
+/// Вернуть все материалы.
+pub fn restore_all() {
+    for (m, _) in MATS {
+        restore(m);
+    }
+}
+
+// ---------------- готовые узоры ----------------
+
+fn hash(x: i32, y: i32, s: u32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263) ^ s.wrapping_mul(2_246_822_519);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    ((h ^ (h >> 16)) & 0xFFFF) as f32 / 65535.0
+}
+
+/// Плавный шум (бесшовный с периодом `p` клеток).
+fn noise(x: f32, y: f32, p: i32, s: u32) -> f32 {
+    let (xi, yi) = (x.floor() as i32, y.floor() as i32);
+    let (fx, fy) = (x - xi as f32, y - yi as f32);
+    let sm = |t: f32| t * t * (3.0 - 2.0 * t);
+    let g = |a: i32, b: i32| hash(a.rem_euclid(p), b.rem_euclid(p), s);
+    let a = g(xi, yi) + (g(xi + 1, yi) - g(xi, yi)) * sm(fx);
+    let b = g(xi, yi + 1) + (g(xi + 1, yi + 1) - g(xi, yi + 1)) * sm(fx);
+    a + (b - a) * sm(fy)
+}
+
+fn rgb(r: f32, g: f32, b: f32) -> u32 {
+    let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    0xFF00_0000 | c(b) << 16 | c(g) << 8 | c(r)
+}
+
+/// Готовый узор 256×256 (бесшовный — текстуры материалов повторяются плиткой).
+pub fn preset(id: &str) -> Img {
+    let n = 256;
+    let mut px = vec![0u32; (n * n) as usize];
+    for y in 0..n {
+        for x in 0..n {
+            let (fx, fy) = (x as f32 / n as f32, y as f32 / n as f32);
+            let c = match id {
+                "gold" => {
+                    // шлифованное золото: продольные штрихи + мягкий шум
+                    let brush = noise(fx * 4.0, fy * 64.0, 64, 3) * 0.18;
+                    let soft = noise(fx * 6.0, fy * 6.0, 6, 7) * 0.2;
+                    let v = 0.72 + brush + soft;
+                    rgb(1.0 * v, 0.78 * v, 0.34 * v)
+                }
+                "carbon" => {
+                    // плетение карбона: клетки 16 px, нити по диагонали
+                    let (cx, cy) = (x / 16, y / 16);
+                    let horiz = (cx + cy) % 2 == 0;
+                    let t = if horiz { (y % 16) as f32 / 16.0 } else { (x % 16) as f32 / 16.0 };
+                    let shade = 0.10 + 0.16 * (std::f32::consts::PI * t).sin();
+                    let v = shade + hash(x, y, 9) * 0.03;
+                    rgb(v, v, v * 1.08)
+                }
+                "camo" => {
+                    let a = noise(fx * 4.0, fy * 4.0, 4, 11) * 0.6 + noise(fx * 8.0, fy * 8.0, 8, 12) * 0.4;
+                    let b = noise(fx * 4.0, fy * 4.0, 4, 21) * 0.6 + noise(fx * 8.0, fy * 8.0, 8, 22) * 0.4;
+                    if a > 0.62 {
+                        rgb(0.20, 0.17, 0.12)
+                    } else if b > 0.58 {
+                        rgb(0.45, 0.40, 0.26)
+                    } else if a < 0.38 {
+                        rgb(0.23, 0.31, 0.17)
+                    } else {
+                        rgb(0.36, 0.44, 0.25)
+                    }
+                }
+                "neon" => {
+                    let gx = (x % 32) as i32;
+                    let gy = (y % 32) as i32;
+                    let d = gx.min(32 - gx).min(gy).min(32 - gy) as f32;
+                    let glow = (1.0 - d / 5.0).max(0.0);
+                    rgb(0.05 + 0.15 * glow, 0.06 + 0.9 * glow, 0.10 + 0.95 * glow)
+                }
+                "dark" => {
+                    let v = 0.13 + noise(fx * 16.0, fy * 16.0, 16, 5) * 0.06;
+                    rgb(v, v, v)
+                }
+                _ => rgb(0.82, 0.82, 0.82),
+            };
+            px[(y * n + x) as usize] = c;
+        }
+    }
+    Img { w: n, h: n, px }
+}
+
+/// Картинка для материала: готовый узор по id или файл PNG/JPG (прозрачное — на сером).
+pub fn source_image(src: &str) -> Option<Img> {
+    if PRESETS.iter().any(|(id, _)| *id == src) {
+        return Some(preset(src));
+    }
+    let mut img = crate::xhair::load_image(src)?;
+    for p in img.px.iter_mut() {
+        let a = *p >> 24;
+        let mix = |c: u32| (c * a + 128 * (255 - a)) / 255;
+        *p = 0xFF00_0000 | mix((*p >> 16) & 0xFF) << 16 | mix((*p >> 8) & 0xFF) << 8 | mix(*p & 0xFF);
+    }
+    Some(img)
+}
+
+/// Подпись источника: название узора или имя файла.
+pub fn source_name(src: &str) -> String {
+    if let Some((_, n)) = PRESETS.iter().find(|(id, _)| *id == src) {
+        return n.to_string();
+    }
+    Path::new(src).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "картинка".into())
+}

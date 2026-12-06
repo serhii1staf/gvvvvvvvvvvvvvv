@@ -348,6 +348,21 @@ fn env_dir(var: &str) -> Option<PathBuf> {
 
 const STRAPS: [&str; 4] = ["Bloxstrap", "Fishstrap", "Voidstrap", "Froststrap"];
 
+/// Папки модов лаунчеров (Bloxstrap\Modifications и т.п.), которые есть на ПК.
+/// Лаунчер при запуске сверяет файлы игры и кладёт поверх них свои моды — туда же кладём текстуры.
+pub fn mod_dirs() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(la) = env_dir("LOCALAPPDATA") {
+        for s in STRAPS {
+            let d = la.join(s);
+            if d.is_dir() {
+                v.push(d.join("Modifications"));
+            }
+        }
+    }
+    v
+}
+
 /// Все ClientAppSettings.json, которые читает Roblox на этом ПК:
 /// <Versions>\<версия>\ClientSettings\ — у самого Roblox и у Bloxstrap/Fishstrap,
 /// плюс Modifications\ClientSettings у бутстрапперов (они копируют его при запуске).
