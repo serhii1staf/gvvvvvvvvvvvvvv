@@ -118,6 +118,13 @@ jobs:
             "$(Ts 1),0.000000,1a2b,6 [FLog::Network] UDMUX Address = 128.116.44.100, Port = 55001 | RCC Server Address = 10.1.1.1, Port = 1234",
             "$(Ts 5),0.000000,1a2b,6 [FLog::GameJoinLoadTime] Report game_join_loadtime: placeid:1818, universeid:0, userid:1"
           ))
+          # логи обработчика вылетов (как у пользователя): тоже «_Player_», новее настоящего — их надо пропустить
+          foreach ($c in 'CR001', 'CR002', 'CR003', 'CR004') {
+            [IO.File]::WriteAllLines((Join-Path $rblogs "0.650.0.6500000_20261205T100000Z_Player_${c}_CrashHandler_last.log"), [string[]]@(
+              "$(Ts 2),0.000000,1a2b,6 [FLog::CrashReportLog] Crash handler started",
+              "$(Ts 3),0.000000,1a2b,6 [FLog::CrashReportLog] Waiting"
+            ))
+          }
           # настройки самого Roblox (Esc → Настройки) — для проверки «Снять лимит FPS»
           $gbs = Join-Path $env:LOCALAPPDATA 'Roblox\GlobalBasicSettings_13.xml'
           [IO.File]::WriteAllText($gbs, '<roblox version="4"><Item class="UserGameSettings" referent="RBX0"><Properties><int name="FramerateCap">-1</int><token name="SavedQualityLevel">0</token></Properties></Item></roblox>')
@@ -208,8 +215,12 @@ jobs:
             $cnt = Join-Path $env:TEMP 'game_clicks.txt'
             $gw = 520; $gh = 420; $gx = [int](($sw - $gw) / 2); $gy = [int](($sh - $gh) / 2)
             $game = Start-Process pwsh -ArgumentList '-NoProfile', '-File', '.github\ci\game.ps1', $gx, $gy, $gw, $gh, $cnt -PassThru
-            Start-Sleep -Seconds 4
-            $script:gameWnd = [W]::FindWindow([NullString]::Value, 'Game')
+            # окно «игры» иногда открывается дольше (медленный раннер) — ждём до 20 с
+            for ($k = 0; $k -lt 20; $k++) {
+              Start-Sleep -Seconds 1
+              $script:gameWnd = [W]::FindWindow([NullString]::Value, 'Game')
+              if ($script:gameWnd -ne [IntPtr]::Zero -and $k -ge 3) { break }
+            }
             if ($script:gameWnd -eq [IntPtr]::Zero) { Write-Host "::warning::Окно «игры» не найдено по заголовку" }
             GameBack
             $gcx = [int]($sw / 2); $gcy = [int]($sh / 2)   # центр экрана — там же и круг зума
@@ -460,6 +471,12 @@ jobs:
             Start-Sleep -Milliseconds 300
 
             Alive "прицел «Выкл»"
+            Start-Process target\release\AutoClicker.exe -ArgumentList '--rbx-report', 'rbx-report.txt' -Wait
+            if (Test-Path rbx-report.txt) {
+              $rr = Get-Content rbx-report.txt -Raw
+              Write-Host "::notice::Отчёт Roblox: $(($rr -replace '\s+', ' ').Substring(0, [Math]::Min(900, ($rr -replace '\s+', ' ').Length)))"
+              if ($rr -notmatch 'Joining game: [1-9]') { Write-Host "::error::Отчёт не нашёл вход в игру в тестовом логе"; exit 1 }
+            } else { Write-Host "::error::Отчёт Roblox не записан"; exit 1 }
             # ---- 7. вкладка «FPS»: ускорение и перезапуск Roblox ----
             Tab 4
             Start-Sleep -Milliseconds 2500                 # ускорение пересчитывается раз в 2 с

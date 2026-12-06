@@ -136,6 +136,7 @@ const AI_MNEXT: u32 = 302;
 const AI_MREFRESH: u32 = 303;
 const AI_LONG: u32 = 304;
 const AI_BACK: u32 = 305;
+const RBXREPORT: u32 = 306;
 
 const TAB_CLICKER: u8 = 0;
 const TAB_ZOOM: u8 = 1;
@@ -572,6 +573,11 @@ impl App {
         let c = self.rbx_prof_card();
         rect(c.right - self.s(250), c.bottom - self.s(40), c.right - self.s(10), c.bottom - self.s(8))
     }
+    fn rbx_report_rect(&self) -> RECT {
+        let c = self.rbx_game_card();
+        let m = (c.left + c.right) / 2;
+        rect(m - self.s(190), c.bottom - self.s(58), m + self.s(190), c.bottom - self.s(16))
+    }
     fn rbx_openg_rect(&self) -> RECT {
         let c = self.rbx_game_card();
         rect(c.right - self.s(250), c.bottom - self.s(40), c.right - self.s(10), c.bottom - self.s(8))
@@ -646,6 +652,8 @@ impl App {
                 }
                 if self.rbx.in_game && self.rbx.place_id != 0 {
                     v.push((RBXOPENG, self.rbx_openg_rect()));
+                } else if !self.rbx.in_game {
+                    v.push((RBXREPORT, self.rbx_report_rect()));
                 }
             }
             TAB_XHAIR => {
@@ -936,6 +944,20 @@ impl App {
             RBXOPENP => {
                 if self.rbx.user_id != 0 {
                     open_url(&rbxinfo::profile_url(self.rbx.user_id));
+                }
+                return;
+            }
+            RBXREPORT => {
+                // отчёт — в текстовый файл и открыть (можно скопировать и прислать)
+                if let Some(d) = std::env::var_os("APPDATA").map(std::path::PathBuf::from) {
+                    let dir = d.join("AutoClicker");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let f = dir.join("roblox-report.txt");
+                    let mut t = vec![0xEFu8, 0xBB, 0xBF];
+                    t.extend_from_slice(rbxinfo::report().as_bytes());
+                    if std::fs::write(&f, t).is_ok() {
+                        open_url(&f.to_string_lossy());
+                    }
                 }
                 return;
             }
@@ -2737,7 +2759,9 @@ impl App {
             } else {
                 "Сейчас ты не в игре — зайди в любую игру Roblox, и здесь появится её страница.".to_string()
             };
-            text(hdc, &why, &gc, f.body, INK2(), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let wr = rect(gc.left + self.s(12), gc.top + self.s(16), gc.right - self.s(12), gc.bottom - self.s(70));
+            text(hdc, &why, &wr, f.body, INK2(), DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+            self.action_btn(hdc, RBXREPORT, &self.rbx_report_rect(), "Я в игре, а её нет? — отчёт для проверки", false);
             dashed(hdc, &sc, LINE());
             text(hdc, "Здесь будет сервер: город, пинг, игроки.", &sc, f.body, INK2(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             return;
@@ -3608,6 +3632,10 @@ fn main() {
 
     // проверка ИИ в CI: AutoClicker.exe --ai-test out.txt
     let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "--rbx-report" {
+        let _ = std::fs::write(&args[2], rbxinfo::report());
+        return;
+    }
     if args.len() >= 3 && args[1] == "--ai-test" {
         ai::self_test(&args[2]);
         return;

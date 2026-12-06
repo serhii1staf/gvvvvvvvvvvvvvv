@@ -247,6 +247,25 @@ fn file_time(p: &PathBuf) -> std::time::SystemTime {
     a.max(b).unwrap_or(std::time::UNIX_EPOCH)
 }
 
+/// Время запуска из имени лога: "2.749.0.1425_20261206T012845Z_Player_1FE7A_last.log" → 20261206T012845Z.
+fn name_time(name: &str) -> std::time::SystemTime {
+    for part in name.split('_') {
+        let b = part.as_bytes();
+        if b.len() == 16 && b[8] == b'T' && b[15] == b'Z' && part[..8].bytes().all(|c| c.is_ascii_digit()) {
+            let iso = format!("{}-{}-{}T{}:{}:{}Z", &part[0..4], &part[4..6], &part[6..8], &part[9..11], &part[11..13], &part[13..15]);
+            if let Some(e) = epoch_of(&iso) {
+                return std::time::UNIX_EPOCH + Duration::from_secs(e);
+            }
+        }
+    }
+    std::time::UNIX_EPOCH
+}
+
+/// Лог обработчика вылетов (…_Player_XXXX_CrashHandler_last.log) — в нём игры нет, пропускаем.
+fn is_crash_log(name: &str) -> bool {
+    name.contains("crashhandler") || name.contains("crash_handler")
+}
+
 /// Логи игрока, новые первыми.
 fn player_logs() -> Vec<PathBuf> {
     let mut v: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
@@ -254,11 +273,12 @@ fn player_logs() -> Vec<PathBuf> {
         let Ok(rd) = std::fs::read_dir(dir) else { continue };
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_lowercase();
-            if !n.ends_with(".log") || !(store || n.contains("player")) {
+            if !n.ends_with(".log") || !(store || n.contains("player")) || is_crash_log(&n) {
                 continue;
             }
             let p = e.path();
-            v.push((file_time(&p), p));
+            // Windows обновляет время изменения открытого лога с опозданием — учитываем и время из имени
+            v.push((file_time(&p).max(name_time(&n)), p));
         }
     }
     v.sort_by(|a, b| b.0.cmp(&a.0));
@@ -454,6 +474,103 @@ impl Logs {
     }
 }
 
+/// Отчёт «что программа видит» — чтобы понять, почему игра не определилась. Без личных данных:
+/// только имена файлов логов, найденные служебные строки (вход/выход/сервер) и имена процессов.
+pub fn report() -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    let now = std::time::SystemTime::now();
+    let _ = writeln!(o, "Отчёт Автокликера {} о Roblox\r", env!("CARGO_PKG_VERSION"));
+    if let Some(i) = snapshot() {
+        let _ = writeln!(
+            o,
+            "Сейчас: user_id={} in_game={} place={} universe={} сервер={} лог={}\r",
+            i.user_id,
+            i.in_game,
+            i.place_id,
+            i.universe_id,
+            if i.job_id.is_empty() { "нет" } else { "есть" },
+            i.log_file
+        );
+    }
+    let _ = writeln!(o, "\r\nПроцессы Roblox / лаунчеров:\r");
+    let procs = crate::boost::roblox_launches();
+    if procs.is_empty() {
+        let _ = writeln!(o, "  (нет)\r");
+    }
+    for (n, p, j) in procs {
+        let _ = writeln!(o, "  {n} placeId={} сервер_в_команде={}\r", p.map_or("-".into(), |p| p.to_string()), j.is_some());
+    }
+    let _ = writeln!(o, "\r\nПапки логов:\r");
+    for (d, store) in logs_dirs() {
+        let n = std::fs::read_dir(&d).map(|r| r.count()).ok();
+        let _ = writeln!(o, "  {} (Store: {store}) файлов: {}\r", d.display(), n.map_or("папки нет".into(), |n| n.to_string()));
+    }
+    let logs = player_logs();
+    let crash = logs_dirs()
+        .iter()
+        .filter_map(|(d, _)| std::fs::read_dir(d).ok())
+        .flat_map(|r| r.flatten())
+        .filter(|e| is_crash_log(&e.file_name().to_string_lossy().to_lowercase()))
+        .count();
+    let _ = writeln!(o, "\r\nСвежие логи игрока (всего {}, логи вылетов CrashHandler пропущены: {crash}):\r", logs.len());
+    for (k, p) in logs.iter().take(6).enumerate() {
+        let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let age = now.duration_since(file_time(p)).map(|d| d.as_secs()).unwrap_or(0);
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let _ = writeln!(o, "  {name} — {} КБ, изменён {age} с назад\r", size / 1024);
+        if k >= 3 {
+            continue;
+        }
+        let Ok(mut f) = std::fs::File::open(p) else {
+            let _ = writeln!(o, "    не открывается\r");
+            continue;
+        };
+        let start = size.saturating_sub(16 << 20);
+        let mut buf = Vec::new();
+        if f.seek(SeekFrom::Start(start)).is_ok() {
+            let _ = f.read_to_end(&mut buf);
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let mut st = LogState::default();
+        let mut marks: Vec<String> = Vec::new();
+        let keys = [
+            "! Joining game",
+            "game_join_loadtime",
+            "UDMUX Address",
+            "serverId:",
+            "Replicator created",
+            "leaveUGCGameInternal",
+            "Time to disconnect replication data",
+            "doTeleport",
+        ];
+        let mut counts = [0usize; 8];
+        for l in text.lines() {
+            parse_line(&mut st, l);
+            if let Some(i) = keys.iter().position(|k| l.contains(k)) {
+                counts[i] += 1;
+                // строку целиком не берём — только время и событие
+                marks.push(format!("{} {}", stamp(l), keys[i]));
+            }
+        }
+        let c: Vec<String> = keys.iter().zip(counts).map(|(k, n)| format!("{k}: {n}")).collect();
+        let _ = writeln!(o, "    строк: {} · {}\r", text.lines().count(), c.join(" · "));
+        let _ = writeln!(
+            o,
+            "    понял: place={} universe={} в_игре={} последнее_событие={} user={}\r",
+            st.place_id,
+            st.universe_id,
+            st.in_game,
+            st.last_event,
+            st.user_id != 0
+        );
+        for m in marks.iter().rev().take(6).rev() {
+            let _ = writeln!(o, "    · {m}\r");
+        }
+    }
+    o
+}
+
 /// "2025-01-05T12:00:00.123Z" → секунды с 1970 (UTC)
 fn epoch_of(iso: &str) -> Option<u64> {
     let n = |a: usize, b: usize| iso.get(a..b)?.parse::<i64>().ok();
@@ -635,6 +752,20 @@ pub fn spawn(hwnd: isize) {
             // Roblox закрыт — значит, точно не в игре (лог мог оборваться без строки выхода)
             if !crate::boost::roblox_running() {
                 st.in_game = false;
+            } else if st.place_id == 0 {
+                // в логе входа не нашли — запасной вариант: номер игры из командной строки Roblox
+                // (так бывает при запуске с сайта или через лаунчер)
+                let found = crate::boost::roblox_launches()
+                    .into_iter()
+                    .filter(|(n, _, _)| n == "robloxplayerbeta.exe" || n == "windows10universal.exe")
+                    .find_map(|(_, p, j)| p.map(|p| (p, j)));
+                if let Some((p, j)) = found {
+                    st.place_id = p;
+                    st.in_game = true;
+                    if st.job_id.is_empty() {
+                        st.job_id = j.unwrap_or_default();
+                    }
+                }
             }
             let mut changed = first;
             first = false;
