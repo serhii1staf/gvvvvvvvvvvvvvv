@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::path::Path;
-use std::sync::atomic::{self, AtomicBool, AtomicUsize};
+use std::sync::atomic::{self, AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -235,6 +235,10 @@ pub enum VideoEncoderSource {
     DirectX(SendDirectX<IDirect3DSurface>),
     /// A raw BGRA sample buffer.
     Buffer(Vec<u8>),
+    /// AutoClicker patch: a surface from the ring + "busy" flag that is cleared when the pipeline
+    /// has finished with the sample (so the surface is never overwritten while being encoded),
+    /// + "the Processed event works" flag.
+    DirectXTracked(SendDirectX<IDirect3DSurface>, Arc<AtomicU64>, Arc<AtomicBool>),
 }
 
 /// Audio sources used by [`VideoEncoder`]. The encoder takes ownership of the bytes.
@@ -247,6 +251,8 @@ struct CachedSurface {
     width: u32,
     height: u32,
     format: ColorFormat,
+    /// AutoClicker patch: 0 = free, otherwise ms (encoder clock + 1) when it was handed to the pipeline
+    busy: Arc<AtomicU64>,
     texture: SendDirectX<ID3D11Texture2D>,
     surface: SendDirectX<IDirect3DSurface>,
     render_target_view: Option<SendDirectX<ID3D11RenderTargetView>>,
@@ -775,6 +781,11 @@ pub struct VideoEncoder {
     started: Arc<AtomicBool>,
     /// frames sent but not yet taken by the transcoder
     queued: Arc<AtomicUsize>,
+    /// the pipeline reports when it is done with a sample (MediaStreamSample.Processed)
+    processed_seen: Arc<AtomicBool>,
+    clock: std::time::Instant,
+    /// frames skipped because every surface was still being encoded
+    dropped: u64,
 }
 
 impl VideoEncoder {
@@ -820,6 +831,7 @@ impl VideoEncoder {
             texture: SendDirectX::new(texture),
             surface: SendDirectX::new(surface),
             render_target_view,
+            busy: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -906,6 +918,17 @@ impl VideoEncoder {
                                 let sample = match source {
                                     VideoEncoderSource::DirectX(surface) => {
                                         MediaStreamSample::CreateFromDirect3D11Surface(&surface.0, timestamp)?
+                                    }
+                                    VideoEncoderSource::DirectXTracked(surface, busy, seen) => {
+                                        let s = MediaStreamSample::CreateFromDirect3D11Surface(&surface.0, timestamp)?;
+                                        let _ = s.Processed(&TypedEventHandler::<MediaStreamSample, windows::core::IInspectable>::new(
+                                            move |_, _| {
+                                                busy.store(0, atomic::Ordering::Release);
+                                                seen.store(true, atomic::Ordering::Relaxed);
+                                                Ok(())
+                                            },
+                                        ));
+                                        s
                                     }
                                     VideoEncoderSource::Buffer(bytes) => {
                                         let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
@@ -1064,6 +1087,9 @@ impl VideoEncoder {
             crop_y: 0,
             ring: Vec::new(),
             ring_pos: 0,
+            processed_seen: Arc::new(AtomicBool::new(false)),
+            clock: std::time::Instant::now(),
+            dropped: 0,
             started,
             queued,
         })
@@ -1211,6 +1237,9 @@ impl VideoEncoder {
             crop_y: 0,
             ring: Vec::new(),
             ring_pos: 0,
+            processed_seen: Arc::new(AtomicBool::new(false)),
+            clock: std::time::Instant::now(),
+            dropped: 0,
             started,
             queued,
         })
@@ -1234,8 +1263,18 @@ impl VideoEncoder {
         self.queued.load(atomic::Ordering::Relaxed)
     }
 
-    fn build_padded_surface(&mut self, frame: &Frame) -> Result<SendDirectX<IDirect3DSurface>, VideoEncoderError> {
-        const RING: usize = 10;
+    /// AutoClicker patch: frames skipped because the encoder still held every surface.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    fn build_padded_surface(
+        &mut self,
+        frame: &Frame,
+    ) -> Result<Option<(SendDirectX<IDirect3DSurface>, Arc<AtomicU64>)>, VideoEncoderError> {
+        // A surface is reused only after the pipeline is done with it — otherwise a frame that is
+        // still waiting inside the hardware encoder would get a newer picture (the video "jerks").
+        const RING_MAX: usize = 16;
         let frame_format = frame.color_format();
         let stale = self.ring.first().is_some_and(|c| {
             c.format != frame_format || c.width != self.target_width || c.height != self.target_height
@@ -1244,14 +1283,32 @@ impl VideoEncoder {
             self.ring.clear();
             self.ring_pos = 0;
         }
-        if self.ring.len() < RING {
-            let surface =
-                Self::create_cached_surface(frame.device(), self.target_width, self.target_height, frame_format)?;
-            self.ring.push(surface);
-            self.target_color_format = frame_format;
-        }
-        let idx = self.ring_pos % self.ring.len();
-        self.ring_pos = self.ring_pos.wrapping_add(1);
+        let now = self.clock.elapsed().as_millis() as u64 + 1;
+        let seen = self.processed_seen.load(atomic::Ordering::Relaxed);
+        // if the Processed event never comes, assume a surface is free after a while
+        let hold = if seen { 1500 } else { 250 };
+        let n = self.ring.len();
+        let free = (0..n).map(|k| (self.ring_pos + k) % n).find(|&i| {
+            let b = self.ring[i].busy.load(atomic::Ordering::Acquire);
+            b == 0 || now.saturating_sub(b) > hold
+        });
+        let idx = match free {
+            Some(i) => i,
+            None if n < RING_MAX => {
+                let surface =
+                    Self::create_cached_surface(frame.device(), self.target_width, self.target_height, frame_format)?;
+                self.ring.push(surface);
+                self.target_color_format = frame_format;
+                n
+            }
+            None if seen => {
+                self.dropped += 1;
+                return Ok(None);
+            }
+            None => self.ring_pos % n,
+        };
+        self.ring_pos = idx + 1;
+        self.ring[idx].busy.store(now, atomic::Ordering::Release);
         let (ox, oy) = (self.crop_x, self.crop_y);
         let (tw, th) = (self.target_width, self.target_height);
         let cache = &self.ring[idx];
@@ -1290,7 +1347,7 @@ impl VideoEncoder {
             context.Flush();
         }
 
-        Ok(SendDirectX::new(cache.surface.0.clone()))
+        Ok(Some((SendDirectX::new(cache.surface.0.clone()), cache.busy.clone())))
     }
 
     /// Sends a video frame (DirectX). Returns immediately.
@@ -1309,10 +1366,15 @@ impl VideoEncoder {
             }
         };
 
-        let surface = self.build_padded_surface(frame)?;
+        let Some((surface, busy)) = self.build_padded_surface(frame)? else {
+            return Ok(());
+        };
 
         self.queued.fetch_add(1, atomic::Ordering::Relaxed);
-        self.frame_sender.send(Some((VideoEncoderSource::DirectX(surface), timestamp)))?;
+        self.frame_sender.send(Some((
+            VideoEncoderSource::DirectXTracked(surface, busy, self.processed_seen.clone()),
+            timestamp,
+        )))?;
 
         if self.error_notify.load(atomic::Ordering::Relaxed)
             && let Some(t) = self.transcode_thread.take()
@@ -1344,9 +1406,12 @@ impl VideoEncoder {
             }
         };
 
-        let surface = self.build_padded_surface(frame)?;
-
-        self.frame_sender.send(Some((VideoEncoderSource::DirectX(surface), video_ts)))?;
+        if let Some((surface, busy)) = self.build_padded_surface(frame)? {
+            self.frame_sender.send(Some((
+                VideoEncoderSource::DirectXTracked(surface, busy, self.processed_seen.clone()),
+                video_ts,
+            )))?;
+        }
 
         // Audio timestamp from running sample count
         let frames_in_buf = (audio_buffer.len() as u32) / self.audio_block_align;

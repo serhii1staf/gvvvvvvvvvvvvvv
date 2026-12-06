@@ -205,6 +205,8 @@ struct Shared {
     /// сделать скриншот со следующего кадра
     shot: AtomicBool,
     frames: AtomicU64,
+    /// кадры, пропущенные потому, что кодировщик не успевал (для диагностики)
+    skipped: AtomicU64,
     stop_audio: AtomicBool,
     err: Mutex<Option<String>>,
 }
@@ -255,6 +257,9 @@ impl GraphicsCaptureApiHandler for Handler {
             // кодировщик ещё разгоняется или не успевает — кадр пропускаем, а не копим
             // (иначе начало видео «тупит»: кадры перезаписывались, пока он стартовал)
             if !enc.ready() || enc.queued() >= 4 {
+                if enc.ready() {
+                    self.sh.skipped.fetch_add(1, Relaxed);
+                }
                 return Ok(());
             }
             // ровный темп: лишние кадры (игра быстрее, чем нужно) пропускаем
@@ -476,6 +481,7 @@ fn begin(hwnd: isize, opts: Opts) -> Result<Session, String> {
         enc: Mutex::new(Some(enc)),
         shot: AtomicBool::new(false),
         frames: AtomicU64::new(0),
+        skipped: AtomicU64::new(0),
         stop_audio: AtomicBool::new(false),
         err: Mutex::new(None),
     });
@@ -510,8 +516,14 @@ pub fn stop() {
         }
         let cap_err = s.control.take().and_then(|c| c.stop().err().map(|e| e.to_string()));
         let enc = s.sh.enc.lock().ok().and_then(|mut g| g.take());
+        let dropped = enc.as_ref().map_or(0, |e| e.dropped());
         let fin = enc.map(|e| e.finish().map_err(|e| e.to_string())).unwrap_or(Ok(()));
         let frames = s.sh.frames.load(Relaxed);
+        crate::trace(&format!(
+            "rec: {secs} с, кадров {frames} (~{:.1}/с), пропущено — кодировщик занят: {}, все кадры в работе: {dropped}",
+            frames as f64 / s.started.elapsed().as_secs_f64().max(0.1),
+            s.sh.skipped.load(Relaxed)
+        ));
         let ev = if frames == 0 {
             let _ = std::fs::remove_file(&s.path);
             let why = s.sh.err.lock().ok().and_then(|g| g.clone()).or(cap_err).unwrap_or_else(|| {
@@ -555,6 +567,7 @@ pub fn screenshot(hwnd: isize, opts: Opts) -> Result<(), String> {
         enc: Mutex::new(None),
         shot: AtomicBool::new(true),
         frames: AtomicU64::new(0),
+        skipped: AtomicU64::new(0),
         stop_audio: AtomicBool::new(true),
         err: Mutex::new(None),
     });

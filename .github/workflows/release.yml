@@ -686,7 +686,7 @@ jobs:
             Press 0x77                                     # F8 — скриншот окна «игры»
             Start-Sleep -Seconds 2
             Press 0x76                                     # F7 — начать запись
-            Start-Sleep -Seconds 4
+            Start-Sleep -Seconds 16
             Press 0x76                                     # F7 — остановить
             Start-Sleep -Seconds 5
             Alive "запись F7"
@@ -697,6 +697,53 @@ jobs:
             if ($png) { Copy-Item $png.FullName docs/record-shot.png; Write-Host "::notice::Скриншот F8: $($png.Name) $($png.Length) байт" } else { Write-Host "::warning::Скриншот F8 не появился" }
             if ($mp4 -and $mp4.Length -gt 1000) {
               Write-Host "::notice::Запись F7: $($mp4.Name) $($mp4.Length) байт"
+              $tr = Join-Path $env:TEMP 'autoclicker-trace.txt'
+              if (Test-Path $tr) { Write-Host "::notice::Запись (счётчики): $((Get-Content $tr | Where-Object { $_ -like 'rec:*' }) -join ' | ')" }
+              # ровность записи: время кадров (ffprobe) и порядок кадров по движущейся оранжевой полоске «игры»
+              try {
+                if (-not (Get-Command ffprobe -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress *> $null }
+                $env:Path = "$env:Path;C:\ProgramData\chocolatey\bin"
+                $fr = @(& ffprobe -v error -select_streams v:0 -show_entries frame=best_effort_timestamp_time -of csv=p=0 "$($mp4.FullName)" |
+                  Where-Object { $_ -match '^[0-9.]+' } | ForEach-Object { [double](($_ -split ',')[0]) })
+                if ($fr.Count -gt 2) {
+                  $d = @(for ($i = 1; $i -lt $fr.Count; $i++) { $fr[$i] - $fr[$i - 1] })
+                  $avg = ($d | Measure-Object -Average).Average
+                  $mx = ($d | Measure-Object -Maximum).Maximum
+                  $gaps = @($d | Where-Object { $_ -gt 2.5 * $avg }).Count
+                  Write-Host "::notice::Ровность записи: кадров $($fr.Count) за $([math]::Round($fr[-1], 1)) с, в среднем $([math]::Round(1 / $avg, 1)) к/с, пауз длиннее 2,5 кадра: $gaps, самая длинная $([math]::Round($mx * 1000)) мс"
+                }
+                $rawf = Join-Path $env:TEMP 'rec160.raw'
+                & ffmpeg -v error -y -i "$($mp4.FullName)" -vf "scale=160:90,format=rgb24" -f rawvideo $rawf
+                if (Test-Path $rawf) {
+                  Add-Type -TypeDefinition @"
+          using System; using System.Collections.Generic;
+          public static class BarCheck {
+            public static string Run(byte[] b, int w, int h) {
+              int fs = w * h * 3, n = b.Length / fs; var xs = new List<double>();
+              for (int f = 0; f < n; f++) {
+                double sx = 0; int c = 0;
+                for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+                  int o = f * fs + (y * w + x) * 3;
+                  if (b[o] > 190 && b[o + 1] > 110 && b[o + 1] < 205 && b[o + 2] < 100) { sx += x; c++; }
+                }
+                xs.Add(c > 3 ? sx / c : double.NaN);
+              }
+              int back = 0, same = 0, seen = 0;
+              for (int i = 3; i < xs.Count - 3; i++) {
+                double a = xs[i - 1], m = xs[i], t0 = xs[i - 3], t1 = xs[i + 3];
+                if (double.IsNaN(a) || double.IsNaN(m) || double.IsNaN(t0) || double.IsNaN(t1)) continue;
+                seen++;
+                double trend = t1 - t0, dx = m - a;
+                if (Math.Abs(dx) < 0.01) same++;
+                if (Math.Abs(trend) > 3 && Math.Abs(dx) > 0.8 && Math.Sign(dx) != Math.Sign(trend)) back++;
+              }
+              return "кадров " + n + ", с полоской " + seen + ", рывков назад " + back + ", повторов " + same;
+            }
+          }
+          "@
+                  Write-Host "::notice::Порядок кадров (полоска): $([BarCheck]::Run([IO.File]::ReadAllBytes($rawf), 160, 90))"
+                }
+              } catch { Write-Host "::warning::Проверка ровности записи не удалась: $_" }
               ClickApp 640 415                             # запись в списке → редактор
               Start-Sleep -Seconds 5
               Alive "открыть редактор"
@@ -738,14 +785,48 @@ jobs:
               if ($ed) { Write-Host "::warning::Редактор сохранил: $($ed.Name) $($ed.Length) байт" } else { Write-Host "::warning::Редактор не сохранил файл" }
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-editor-saved.png"
-              # ИИ-монтаж целиком: кадры → ИИ без ключа → план → ролик
-              $mt = Start-Process target\release\AutoClicker.exe -ArgumentList @('--montage-test', ('"' + $mp4.FullName + '"'), 'montage-test.txt') -PassThru
-              if (-not $mt.WaitForExit(420000)) { Stop-Process -Id $mt.Id -Force -ErrorAction SilentlyContinue; Write-Host "::warning::ИИ-монтаж: не уложился в 7 минут" }
-              if (Test-Path montage-test.txt) { Write-Host "::warning::ИИ-монтаж (тест): $((Get-Content montage-test.txt -Raw).Substring(0, [Math]::Min(1500, (Get-Content montage-test.txt -Raw).Length)))" } else { Write-Host "::warning::ИИ-монтаж ничего не записал" }
-              ClickApp 883 104                             # «← К записям» (список обновится)
+              # ИИ-монтаж прямо в программе: отметить исходную запись (вторая в списке — первая теперь обрезка),
+              # «✨ ИИ-монтаж», идея в чат → программа смотрит запись, ИИ — кадры, план, сборка (видно на панели в чате)
+              ClickApp 883 104                             # «← К записям»
+              Start-Sleep -Seconds 2
+              [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+              AppShot "docs/screenshot-record-thumbs.png"
+              ClickApp 281 467                             # квадратик второй записи (исходная)
+              Start-Sleep -Milliseconds 400
+              ClickApp 620 381                             # «✨ ИИ-монтаж (1)»
               Start-Sleep -Seconds 1
+              Set-Clipboard -Value 'Нарезка моих убийств, динамично, заголовок ТЕСТ, короткие подписи, в конце GG'
+              ClickApp 500 542                             # поле ввода чата
+              [W]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero); Press 0x56; [W]::keybd_event(0x11, 0, 2, [UIntPtr]::Zero)
+              Start-Sleep -Milliseconds 300
+              ClickApp 887 542                             # «Отправить»
+              $t0 = Get-Date
+              Start-Sleep -Seconds 12
+              [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+              AppShot "docs/screenshot-montage-scan.png"
+              $shot2 = $false
+              while (((Get-Date) - $t0).TotalSeconds -lt 480 -and -not (Get-ChildItem $vd -Filter 'ИИ-монтаж*.mp4' -ErrorAction SilentlyContinue)) {
+                Start-Sleep -Seconds 3
+                if (-not $shot2 -and (Test-Path $tr) -and ((Get-Content $tr -Raw) -match 'chat: Просмотрел всю запись')) {
+                  Start-Sleep -Seconds 8
+                  [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+                  AppShot "docs/screenshot-montage-live.png"
+                  $shot2 = $true
+                }
+              }
+              Start-Sleep -Seconds 3
+              Alive "ИИ-монтаж"
+              [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+              AppShot "docs/screenshot-montage-done.png"
+              if (Test-Path $tr) {
+                $ch = (Get-Content $tr | Where-Object { $_ -like 'chat: *' } | Select-Object -Last 14) -join ' | '
+                Write-Host "::warning::ИИ-монтаж за $([math]::Round(((Get-Date) - $t0).TotalSeconds)) с: $($ch.Substring(0, [Math]::Min(3500, $ch.Length)))"
+              }
               $mfile = Get-ChildItem $vd -Filter 'ИИ-монтаж*.mp4' -ErrorAction SilentlyContinue | Select-Object -First 1
               if ($mfile) {
+                Write-Host "::notice::ИИ-монтаж: $($mfile.Name) $($mfile.Length) байт"
+                Tab 8
+                Start-Sleep -Seconds 1
                 ClickApp 640 415                           # свежий ИИ-монтаж — первый в списке
                 Start-Sleep -Seconds 4
                 ClickApp 290 579                           # смотреть: заставка
@@ -754,7 +835,7 @@ jobs:
                 AppShot "docs/screenshot-montage.png"
                 ClickApp 290 579
                 ClickApp 883 104
-              }
+              } else { Write-Host "::warning::ИИ-монтаж не создал файл" }
             } else { Write-Host "::warning::Запись F7 не появилась (на раннере может не быть видеокодировщика)" }
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-record.png"

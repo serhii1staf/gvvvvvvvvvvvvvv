@@ -1,6 +1,6 @@
 [package]
 name = "auto_clicker"
-version = "2.12.0"
+version = "2.13.0"
 edition = "2021"
 description = "Автокликер для Windows: клики на ЛКМ, зум на ПКМ, ускорение игр, бумажный стиль"
 license = "MIT"
@@ -48,9 +48,11 @@ windows = { version = "0.62.2", features = [
     "Graphics_Imaging",
     "Media_Core",
     "Media_Editing",
+    "Media_Effects",
     "Media_MediaProperties",
     "Media_Transcoding",
     "Storage",
+    "Storage_FileProperties",
     "Storage_Streams",
     "Win32_Foundation",
     "Win32_Media_Audio",

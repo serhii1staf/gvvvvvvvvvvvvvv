@@ -144,8 +144,10 @@ pub fn init(hwnd: isize) {
 }
 
 pub fn push(role: Role, text: impl Into<String>) {
+    let text = text.into();
+    crate::trace(&format!("chat: {}", text.replace('\n', " / ")));
     if let Ok(mut c) = CHAT.lock() {
-        c.push(Msg { role, text: text.into() });
+        c.push(Msg { role, text });
         let n = c.len();
         if n > 80 {
             c.drain(..n - 80);
@@ -154,7 +156,7 @@ pub fn push(role: Role, text: impl Into<String>) {
     notify();
 }
 
-fn notify() {
+pub fn notify() {
     let h = HWND.load(Relaxed);
     if h != 0 {
         unsafe {

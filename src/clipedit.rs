@@ -115,7 +115,12 @@ pub(crate) fn open(p: &Path) -> windows::core::Result<Opened> {
 
 pub(crate) fn thumb(o: &Opened, t: i64) -> windows::core::Result<Img> {
     // кадр шириной до 640 (для предпросмотра хватает)
-    let tw = o.w.min(640) as i32;
+    thumb_w(o, t, 640)
+}
+
+/// Кадр шириной до `maxw` (маленький — быстрее, для ИИ-монтажа).
+pub(crate) fn thumb_w(o: &Opened, t: i64, maxw: u32) -> windows::core::Result<Img> {
+    let tw = o.w.min(maxw) as i32;
     let th = ((o.h as i64 * tw as i64) / o.w.max(1) as i64).max(2) as i32;
     let t = t.clamp(0, (o.dur - TICKS / 30).max(0));
     let st = o.comp.GetThumbnailAsync(TimeSpan { Duration: t }, tw, th, VideoFramePrecision::NearestFrame)?.join()?;

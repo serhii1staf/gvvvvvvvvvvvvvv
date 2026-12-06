@@ -23,6 +23,7 @@ mod overlay;
 mod player;
 mod settings;
 mod sysinfo;
+mod thumbs;
 mod xhair;
 mod zoom;
 
@@ -700,6 +701,26 @@ impl App {
     fn ai_chat_rect(&self) -> RECT {
         self.row(114, 360)
     }
+    /// панель ИИ-монтажа вверху чата (кадры, шкала, что делает ИИ)
+    fn ai_live_box(&self) -> RECT {
+        let cr = self.ai_chat_rect();
+        rect(cr.left + self.s(10), cr.top + self.s(10), cr.right - self.s(10), cr.top + self.s(136))
+    }
+    fn ai_live_prev(&self) -> RECT {
+        let b = self.ai_live_box();
+        rect(b.left, b.top, b.left + self.s(224), b.bottom)
+    }
+    /// клетка 4×2 в окне кадров: кадры, которые сейчас смотрит ИИ
+    fn ai_live_cell(&self, k: usize) -> RECT {
+        let p = self.ai_live_prev();
+        let g = self.s(4);
+        let cw = (p.right - p.left - g * 3) / 4;
+        let ch = (p.bottom - p.top - g) / 2;
+        let (c, r) = ((k % 4) as i32, (k / 4) as i32);
+        let l = p.left + c * (cw + g);
+        let t = p.top + r * (ch + g);
+        rect(l, t, l + cw, t + ch)
+    }
     fn ai_q_rect(&self, i: usize) -> RECT {
         self.cols(4, i, 482, 30)
     }
@@ -1318,6 +1339,7 @@ impl App {
             }
             AI_CLEAR => {
                 ai::clear();
+                montage::hide_live();
                 self.ai_scroll = 0;
                 self.invalidate();
                 return;
@@ -1817,6 +1839,7 @@ impl App {
         self.ai_scroll = 0;
         // свежие данные для ИИ
         self.meter.sample(self.game.pid, self.spec.threads);
+        montage::hide_live();
         ai::ask(self.ai_cfg(), self.ai_context(), q);
         self.invalidate();
     }
@@ -3098,6 +3121,37 @@ impl App {
         if self.tab == TAB_GFX {
             self.draw_tex_images(px);
         }
+        if self.tab == TAB_AI && self.ai_view == 0 {
+            if let Some(lv) = montage::LIVE.lock().ok().and_then(|g| g.clone()) {
+                if !lv.sheet.is_empty() {
+                    let ins = self.s(2);
+                    for (k, (img, _)) in lv.sheet.iter().enumerate().take(8) {
+                        let c = self.ai_live_cell(k);
+                        let im = img.fit(c.right - c.left - ins * 2, c.bottom - c.top - ins * 2);
+                        if im.w > 0 {
+                            px.image(&im, (c.left + c.right - im.w) / 2, (c.top + c.bottom - im.h) / 2, false);
+                        }
+                    }
+                } else if let Some(img) = &lv.frame {
+                    let pb = self.ai_live_prev();
+                    let im = img.fit(pb.right - pb.left, pb.bottom - pb.top);
+                    if im.w > 0 {
+                        px.image(&im, (pb.left + pb.right - im.w) / 2, (pb.top + pb.bottom - im.h) / 2, false);
+                    }
+                }
+            }
+        }
+        if self.tab == TAB_REC && self.rec_view == 0 {
+            for (i, p) in self.rec_files.iter().take(self.rec_n()).enumerate() {
+                let th = self.rec_thumb_rect(i);
+                if let Some(img) = thumbs::get(p).and_then(|i| i.img) {
+                    let im = img.fit(th.right - th.left, th.bottom - th.top);
+                    if im.w > 0 {
+                        px.image(&im, (th.left + th.right - im.w) / 2, (th.top + th.bottom - im.h) / 2, false);
+                    }
+                }
+            }
+        }
         if self.tab == TAB_REC && self.rec_view == 1 {
             if let Some(img) = &self.ed_img {
                 let pr = self.ed_prev_rect();
@@ -4116,7 +4170,15 @@ impl App {
         self.r(CX + self.cw() - 250, 368, 250, 26)
     }
     fn rec_file_rect(&self, i: usize) -> RECT {
-        self.row(400 + i as i32 * 34, 30)
+        self.row(400 + i as i32 * 46, 42)
+    }
+    /// миниатюра записи (16:9) — справа от квадратика
+    fn rec_thumb_rect(&self, i: usize) -> RECT {
+        let r = self.rec_file_rect(i);
+        let cb = self.rec_sel_rect(i);
+        let h = r.bottom - r.top - self.s(8);
+        let top = r.top + self.s(4);
+        rect(cb.right, top, cb.right + h * 16 / 9, top + h)
     }
     /// квадратик «в склейку» слева на карточке записи
     fn rec_sel_rect(&self, i: usize) -> RECT {
@@ -4125,7 +4187,7 @@ impl App {
     }
     /// сколько записей влезает в окно
     fn rec_n(&self) -> usize {
-        ((self.lh + SHIFT - 30 - 400) / 34).clamp(2, REC_NMAX as i32) as usize
+        ((self.lh + SHIFT - 30 - 400) / 46).clamp(2, REC_NMAX as i32) as usize
     }
     fn rec_aimt_rect(&self) -> RECT {
         self.r(CX + self.cw() - 250 - 8 - 160, 368, 160, 26)
@@ -4462,8 +4524,10 @@ impl App {
             format!(
                 "🎬 ИИ-монтаж. Видео: {}.\nНапиши ниже идею своими словами — что показать, какое настроение, какие надписи, \
                  какой длины. Например: «нарезка моих убийств, динамично, заголовок KILLS, подписи на каждом килле, до 30 \
-                 секунд». Я сам пересмотрю видео по кадрам, найду, где ты убиваешь и где убивают тебя, и соберу ролик \
-                 с заставкой, вспышками-переходами и подписями. Может занять несколько минут.",
+                 секунд». Писать можно на любом языке — подписи будут на нём же. Я просмотрю всё видео (несколько кадров \
+                 в секунду), ИИ внимательно посмотрит самые важные кадры — найдёт, где ты убиваешь и где убивают тебя, — и \
+                 соберу ролик: заставка, вспышки, наезды камеры на убийствах, повтор лучшего момента, подписи. Что я делаю \
+                 и какие кадры смотрю — видно вверху чата.",
                 names.join(", ")
             ),
         );
@@ -4671,8 +4735,31 @@ impl App {
             if let Some(k) = order {
                 text(hdc, &(k + 1).to_string(), &bx, f.small, SEL_TEXT(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
-            let tr = rect(cb.right + self.s(4), r.top, r.right - self.s(190), r.bottom);
-            text(hdc, &rec::file_label(p), &tr, f.body, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            // миниатюра: пока грузится — тёмная рамка
+            let th = self.rec_thumb_rect(i);
+            fill(hdc, &th, rgb(24, 21, 18));
+            let info = thumbs::get(p);
+            let tr = rect(th.right + self.s(10), r.top + self.s(3), r.right - self.s(190), r.top + (r.bottom - r.top) * 11 / 20);
+            text(hdc, &rec::file_label(p), &tr, f.body, INK(), DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let sub = match &info {
+                Some(i) => {
+                    let mut v: Vec<String> = Vec::new();
+                    if i.secs > 0.0 {
+                        let t = i.secs.round() as u64;
+                        v.push(format!("{}:{:02}", t / 60, t % 60));
+                    }
+                    if i.w > 0 {
+                        v.push(format!("{}×{}", i.w, i.h));
+                    }
+                    if i.bytes > 0 {
+                        v.push(format!("{:.1} МБ", i.bytes as f64 / 1_048_576.0));
+                    }
+                    v.join(" · ")
+                }
+                None => "загружаю превью…".to_string(),
+            };
+            let sr = rect(tr.left, tr.bottom + self.s(1), tr.right, r.bottom - self.s(2));
+            text(hdc, &sub, &sr, f.small, INK3(), DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
             let ar = rect(r.right - self.s(190), r.top, r.right - self.s(10), r.bottom);
             text(hdc, "▶ смотреть · ✂ обрезать ›", &ar, f.small, INK2(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
@@ -4953,6 +5040,12 @@ impl App {
         self.label(hdc, &head, 96);
         let cr = self.ai_chat_rect();
         card(hdc, &cr, CARD(), INK3(), self.s(2));
+        // панель ИИ-монтажа: что программа и ИИ делают прямо сейчас
+        let live = montage::LIVE.lock().ok().and_then(|g| g.clone());
+        let ct = match &live {
+            Some(lv) => self.draw_live(hdc, lv),
+            None => cr.top,
+        };
 
         let mut msgs: Vec<ai::Msg> = ai::CHAT.lock().map(|c| c.clone()).unwrap_or_default();
         if busy {
@@ -4975,16 +5068,16 @@ impl App {
             blocks.push((bwid, bh));
             total += bh + gap;
         }
-        let area = cr.bottom - cr.top - pad * 2;
+        let area = cr.bottom - ct - pad * 2;
         let maxs = (total - area).max(0);
         self.ai_max.set(maxs);
         let scroll = self.ai_scroll.min(maxs);
         SaveDC(hdc);
-        IntersectClipRect(hdc, cr.left + 2, cr.top + 2, cr.right - 2, cr.bottom - 2);
+        IntersectClipRect(hdc, cr.left + 2, ct + 2, cr.right - 2, cr.bottom - 2);
         let mut y = cr.bottom - pad + scroll;
         for (m, (w, h)) in msgs.iter().zip(blocks.iter()).rev() {
             y -= h;
-            if y + h < cr.top {
+            if y + h < ct {
                 break;
             }
             if y < cr.bottom {
@@ -5018,7 +5111,7 @@ impl App {
         }
         RestoreDC(hdc, -1);
         if scroll < maxs {
-            let r = rect(cr.right - self.s(170), cr.top + self.s(4), cr.right - self.s(8), cr.top + self.s(20));
+            let r = rect(cr.right - self.s(170), ct + self.s(4), cr.right - self.s(8), ct + self.s(20));
             text(hdc, "▲ колесо мыши — выше", &r, f.small, INK3(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
 
@@ -5035,9 +5128,11 @@ impl App {
         let has_key = pi == 0 || !self.settings.ai_keys[pi].trim().is_empty();
         let sr = self.ai_settings_rect();
         let kr = rect(self.cl(), self.y(570), sr.left - self.s(12), self.y(610));
-        let model = if self.settings.ai_model.is_empty() { "модель: авто" } else { self.settings.ai_model.as_str() };
+        let model = if self.settings.ai_model.is_empty() { "модель: авто".to_string() } else { ai::model_label(&self.settings.ai_model) };
         let kt = if pi == 0 {
-            "Сейчас: без ключа (бесплатный сервер). Чтобы ИИ был умнее и быстрее — нажми «⚙ Ключ и модель» справа и вставь бесплатный ключ.".to_string()
+            format!(
+                "Сейчас: без ключа — сильные бесплатные модели (DeepSeek, GPT-OSS 120B, Qwen…), {model}. Сменить — «⚙ Ключ и модель»."
+            )
         } else if has_key {
             format!("✓ Сейчас: {} · {} · ключ хранится только на этом ПК", ai::PROVIDERS[pi].name, model)
         } else {
@@ -5052,6 +5147,96 @@ impl App {
             "ИИ сам включает функции программы (только безопасные, всё можно вернуть на вкладке «FPS»)",
             self.settings.ai_auto,
         );
+    }
+
+    /// Панель ИИ-монтажа (GDI-часть; кадры рисуются в draw_images). Возвращает, где начинается чат.
+    unsafe fn draw_live(&self, hdc: HDC, lv: &montage::Live) -> i32 {
+        let f = &self.fonts;
+        let b = self.ai_live_box();
+        let pb = self.ai_live_prev();
+        fill(hdc, &pb, rgb(20, 18, 16));
+        let kc = |k: u8| match k {
+            montage::MK_KILL => RED,
+            montage::MK_DEATH => rgb(150, 150, 160),
+            montage::MK_WIN => GREEN,
+            montage::MK_FIGHT => AMBER,
+            montage::MK_HUD => rgb(240, 120, 30),
+            9 => rgb(84, 78, 70),
+            _ => rgb(230, 226, 214),
+        };
+        if !lv.sheet.is_empty() {
+            for (k, (_, kind)) in lv.sheet.iter().enumerate().take(8) {
+                fill(hdc, &self.ai_live_cell(k), kc(*kind));
+            }
+        } else if lv.frame.is_none() {
+            let t = if lv.done { "" } else { "кадры появятся здесь" };
+            text(hdc, t, &pb, f.small, rgb(170, 160, 140), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        let rx = pb.right + self.s(14);
+        let rr = b.right;
+        let sc = if lv.stage.starts_with('✓') {
+            GREEN
+        } else if lv.stage.starts_with('⚠') {
+            RED
+        } else {
+            INK()
+        };
+        text(hdc, &lv.stage, &rect(rx, b.top, rr, b.top + self.s(22)), f.body_b, sc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(
+            hdc,
+            &lv.detail,
+            &rect(rx, b.top + self.s(24), rr, b.top + self.s(70)),
+            f.small,
+            INK2(),
+            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        // прогресс
+        let py = b.top + self.s(76);
+        let pw = rr - rx;
+        fill(hdc, &rect(rx, py, rr, py + self.s(5)), LINE());
+        fill(hdc, &rect(rx, py, rx + (pw as f32 * lv.progress.clamp(0.0, 1.0)) as i32, py + self.s(5)), GREEN);
+        // шкала всей записи: серые столбики — активность, цветные черты — найденные моменты, зелёное — что вошло в ролик
+        let (ty, tb) = (b.top + self.s(90), b.bottom - self.s(14));
+        fill(hdc, &rect(rx, ty, rr, tb), rgb(28, 25, 22));
+        if lv.total > 0.0 {
+            let xof = |t: f64| rx + ((t / lv.total).clamp(0.0, 1.0) * (pw - 1) as f64) as i32;
+            let h = tb - ty - self.s(4);
+            for (t, v) in &lv.activity {
+                let x = xof(*t);
+                let bh = (h * (*v as i32).min(10) / 10).max(1);
+                fill(hdc, &rect(x, tb - bh, x + 1, tb), rgb(120, 112, 100));
+            }
+            for (a, z) in &lv.plan {
+                fill(hdc, &rect(xof(*a), tb - self.s(4), xof(*z).max(xof(*a) + 2), tb), GREEN);
+            }
+            for (t, k) in &lv.marks {
+                let x = xof(*t);
+                fill(hdc, &rect(x, ty, x + self.s(2), tb), kc(*k));
+            }
+        }
+        // подписи цветов
+        let mut lx = rx;
+        let (ly0, ly1) = (tb + self.s(1), b.bottom + self.s(3));
+        for (t, c) in [
+            ("убийство", RED),
+            ("смерть", rgb(150, 150, 160)),
+            ("лента/надпись", rgb(240, 120, 30)),
+            ("бой", AMBER),
+            ("в ролике", GREEN),
+        ] {
+            let q = self.s(7);
+            let my = (ly0 + ly1) / 2;
+            if lx + q + self.s(4) + text_width(hdc, t, f.small) > rr {
+                break;
+            }
+            fill(hdc, &rect(lx, my - q / 2, lx + q, my - q / 2 + q), c);
+            lx += q + self.s(4);
+            text(hdc, t, &rect(lx, ly0, rr, ly1), f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            lx += text_width(hdc, t, f.small) + self.s(12);
+        }
+        let y = b.bottom + self.s(6);
+        hline_dotted(hdc, b.left, b.right, y, LINE(), self.s(3));
+        y + self.s(2)
     }
 
     /// Страница «Ключ и модель»: куда вставить ключ, проверка, выбор модели.
@@ -6198,6 +6383,7 @@ fn main() {
         // запись: события и горячие клавиши F7 (запись) / F8 (скриншот)
         rec::set_notify(hwnd as isize);
         clipedit::set_notify(hwnd as isize);
+        thumbs::set_notify(hwnd as isize);
         player::set_notify(hwnd as isize);
         overlay::init(hinst);
         if let Some(a) = app() {
