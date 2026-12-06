@@ -7,48 +7,18 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: Шрифты и пластик Roblox
+      - name: Небо и земля Roblox
         shell: bash
         run: |
           set +e
           v=$(curl -s https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer | jq -r .clientVersionUpload)
-          for z in content-fonts content-textures3; do curl -s -o $z.zip "https://setup.rbxcdn.com/$v-$z.zip"; done
-          pip install -q --break-system-packages pillow || pip3 install -q pillow || true
-          cat > p.py <<'PY'
-          import zipfile, json, io
-          from PIL import Image
-          BS = chr(92)
-          z = zipfile.ZipFile('content-fonts.zip')
-          names = z.namelist()
-          print("::notice::fontfiles: " + " ".join(n.split(BS)[-1] for n in names if not n.endswith('.json'))[:3000])
-          out = []
-          for n in names:
-              if n.endswith('.json'):
-                  try:
-                      j = json.loads(z.read(n).decode('utf-8-sig'))
-                      faces = j.get('faces', [])
-                      out.append(n.split(BS)[-1] + "=" + ",".join(sorted(set(str(f.get('assetId', '')).replace('rbxasset://fonts/', '') for f in faces)))[:140])
-                  except Exception as e:
-                      out.append(n + " ERR " + str(e))
-          s = " | ".join(out)
-          for i in range(0, len(s), 3000):
-              print("::notice::families%d: %s" % (i // 3000, s[i:i + 3000]))
-          t = zipfile.ZipFile('content-textures3.zip')
-          for n in t.namelist():
-              low = n.lower().replace(BS, '/')
-              if low.endswith('.dds') and ('plastic' in low or 'studs' in low or 'wang' in low):
-                  try:
-                      im = Image.open(io.BytesIO(t.read(n))).convert('RGBA')
-                      px = list(im.getdata())
-                      k = len(px)
-                      avg = [round(sum(p[c] for p in px) / k) for c in range(4)]
-                      mn = [min(p[c] for p in px) for c in range(4)]
-                      mx = [max(p[c] for p in px) for c in range(4)]
-                      print("::notice::tex %s %dx%d avg=%s min=%s max=%s" % (low, im.width, im.height, avg, mn, mx))
-                  except Exception as e:
-                      print("::notice::tex %s ERR %s" % (low, e))
-          PY
-          ls -la *.zip | tr '\n' ' ' | sed 's/^/::notice::zips: /'; echo
-          head -c 300 p.py | tr '\n' '~' | sed 's/^/::notice::py: /'; echo
-          python3 p.py 2>&1 | tail -40 | while read -r l; do echo "::notice::$l"; done
+          for z in content-sky content-terrain RobloxApp extracontent-places; do curl -s -o $z.zip "https://setup.rbxcdn.com/$v-$z.zip"; done
+          for z in content-sky content-terrain extracontent-places; do
+            echo "::notice::$z: $(unzip -l $z.zip | awk 'NR>3 {print $4" "$1}' | head -80 | tr '\n' ' ' | cut -c1-3500)"
+          done
+          unzip -o -q RobloxApp.zip RobloxPlayerBeta.exe
+          echo "::notice::sky8: $(strings -n 5 RobloxPlayerBeta.exe | grep -i 'sky' | grep -iv 'skype' | sort -u | head -60 | tr '\n' '|' | cut -c1-3500)"
+          echo "::notice::sky16: $(strings -el -n 5 RobloxPlayerBeta.exe | grep -i 'sky' | sort -u | head -40 | tr '\n' '|' | cut -c1-2500)"
+          echo "::notice::terrain8: $(strings -n 5 RobloxPlayerBeta.exe | grep -i 'terrain/\|terrain\\\\\|rbxasset://terrain\|textures/terrain' | sort -u | head -40 | tr '\n' '|' | cut -c1-3000)"
+          echo "::notice::plastic8: $(strings -n 5 RobloxPlayerBeta.exe | grep -i 'plastic' | sort -u | head -40 | tr '\n' '|' | cut -c1-3000)"
           true
