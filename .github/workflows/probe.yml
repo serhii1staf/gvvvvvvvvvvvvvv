@@ -12,7 +12,7 @@ jobs:
         run: |
           v=$(curl -s https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer | jq -r .clientVersionUpload)
           for z in content-fonts content-textures3; do curl -s -o $z.zip "https://setup.rbxcdn.com/$v-$z.zip"; done
-          pip install -q pillow
+          pip install -q --break-system-packages pillow || pip3 install -q pillow || true
           cat > p.py <<'PY'
           import zipfile, json, io
           from PIL import Image
