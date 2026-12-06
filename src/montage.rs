@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::Foundation::Collections::IVector;
 use windows::Foundation::{Rect, TimeSpan};
 use windows::Media::Editing::{MediaClip, MediaComposition, MediaOverlay, MediaOverlayLayer};
 use windows::Storage::StorageFile;
@@ -1053,7 +1052,7 @@ fn piece(o: &clipedit::Opened, a: f64, b: f64) -> Result<MediaClip, String> {
 
 /// Наезд камеры: поверх куска [a, b] кладём тот же кусок, увеличенный в 1/k раз и выровненный по центру
 /// (края уходят за кадр). Так не нужны видеоэффекты — они ломаются на части видеокарт.
-fn zoom(overlays: &IVector<MediaOverlay>, o: &clipedit::Opened, a: f64, b: f64, from: f64, vw: i32, vh: i32, k: f32) -> windows::core::Result<()> {
+fn zoom(layer: &MediaOverlayLayer, o: &clipedit::Opened, a: f64, b: f64, from: f64, vw: i32, vh: i32, k: f32) -> windows::core::Result<()> {
     let c = MediaClip::CreateFromFileAsync(&o.file)?.join()?;
     let (ta, tb) = ((a * TICKS as f64) as i64, (b * TICKS as f64) as i64);
     c.SetTrimTimeFromStart(TimeSpan { Duration: ta.clamp(0, o.dur) })?;
@@ -1063,7 +1062,7 @@ fn zoom(overlays: &IVector<MediaOverlay>, o: &clipedit::Opened, a: f64, b: f64, 
     ov.SetPosition(Rect { X: (vw as f32 - w) / 2.0, Y: (vh as f32 - h) / 2.0, Width: w, Height: h })?;
     ov.SetDelay(TimeSpan { Duration: (from * TICKS as f64) as i64 })?;
     let _ = ov.SetAudioEnabled(false);
-    overlays.Append(&ov)?;
+    layer.Overlays()?.Append(&ov)?;
     Ok(())
 }
 
@@ -1143,7 +1142,7 @@ fn build(opened: &[clipedit::Opened], files: &[PathBuf], plan: &Plan, bg: Option
         for (a, b, z) in parts {
             let c = piece(o, a, b)?;
             if z {
-                zoom(&overlays, o, a, b, at, vw, vh, 0.74).map_err(werr)?;
+                zoom(&layer, o, a, b, at, vw, vh, 0.74).map_err(werr)?;
             }
             clips.Append(&c).map_err(werr)?;
             at += b - a;
@@ -1160,7 +1159,7 @@ fn build(opened: &[clipedit::Opened], files: &[PathBuf], plan: &Plan, bg: Option
                     clips.Append(&image_clip(&white, 0.08)?).map_err(werr)?;
                     at += 0.08;
                     let c = piece(o, ra, rb)?;
-                    zoom(&overlays, o, ra, rb, at, vw, vh, 0.8).map_err(werr)?;
+                    zoom(&layer, o, ra, rb, at, vw, vh, 0.8).map_err(werr)?;
                     clips.Append(&c).map_err(werr)?;
                     overlay(&format!("rp{i}.png"), "REPLAY", 0.12, at + 0.05, (rb - ra - 0.1).max(0.3), false)?;
                     at += rb - ra;
