@@ -126,6 +126,7 @@ jobs:
           Start-Process target\release\AutoClicker.exe -ArgumentList '--ai-test', 'ai-test.txt' -Wait
           if (Test-Path ai-test.txt) { Write-Host "::notice::ИИ без ключа: $(Get-Content ai-test.txt -Raw)" } else { Write-Host "::warning::ИИ-тест ничего не записал" }
 
+          $env:AC_TRACE = '1'
           $p = Start-Process target\release\AutoClicker.exe -PassThru
           Start-Sleep -Seconds 4
           $p.Refresh()
@@ -176,6 +177,16 @@ jobs:
           }
           # вкладки — карточки в левой колонке (как tab_rect в main.rs)
           function Tab($i) { ClickApp 122 (117 + $i * 41) }
+          function Alive($what) {
+            if ($p.HasExited) {
+              $ev = (Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1002,1026} -MaxEvents 3 -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.Message -replace '\s+', ' ' }) -join ' ## '
+              Write-Host "::error::Программа закрылась после шага «$what» (код $('{0:X}' -f $p.ExitCode)): $ev"
+              $tr = Join-Path $env:TEMP 'autoclicker-trace.txt'
+              if (Test-Path $tr) { Write-Host "::error::ТРАССА: $((Get-Content $tr -Tail 14) -join ' | ')" }
+              exit 1
+            }
+          }
           # снимок окна через DWM — даже если его частично закрывает «игра»
           function AppShot($file) {
             $bmp = New-Object System.Drawing.Bitmap $ww, $wh
@@ -344,7 +355,7 @@ jobs:
             Stop-Process -Id $game.Id -Force -ErrorAction SilentlyContinue
 
             # ---- 6. вкладка «Графика»: индикатор игры, цвета, флаги Roblox ----
-            $rbp = Start-Process (Join-Path $rbv 'RobloxPlayerBeta.exe') -ArgumentList '-n', '120', '127.0.0.1' -WindowStyle Hidden -PassThru
+            $rbp = Start-Process (Join-Path $rbv 'RobloxPlayerBeta.exe') -ArgumentList '-n', '600', '127.0.0.1' -WindowStyle Hidden -PassThru
             Start-Sleep -Seconds 3                         # автокликер ищет игру раз в 2 с
             Tab 3
             ClickApp 389 129                               # цвета «Сочные»
@@ -426,11 +437,29 @@ jobs:
             ClickApp 346 497                               # «Проанализируй мой ПК»
             for ($k = 0; $k -lt 30; $k++) { Start-Sleep -Seconds 1 }
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Alive "вопрос ИИ"
             AppShot "docs/screenshot-ai.png"
+            ClickApp 833 590                               # «⚙ Ключ и модель»
+            Start-Sleep -Milliseconds 500; Alive "открыть «Ключ и модель»"
+            ClickApp 362 301                               # «Проверить» (без ключа — настоящий запрос)
+            for ($k = 0; $k -lt 25; $k++) { Start-Sleep -Seconds 1 }
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Alive "Проверить"
+            AppShot "docs/screenshot-ai-test.png"
+            ClickApp 469 138                               # провайдер Groq — видно поле для ключа
+            Start-Sleep -Milliseconds 400
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Alive "выбрать Groq"
+            AppShot "docs/screenshot-ai-key.png"
+            ClickApp 329 138                               # обратно «Без ключа»
+            ClickApp 387 547                               # «Готово, к чату»
+            Start-Sleep -Milliseconds 300
+            Alive "назад к чату"
             Tab 5
             ClickApp 329 135                               # прицел «Выкл»
             Start-Sleep -Milliseconds 300
 
+            Alive "прицел «Выкл»"
             # ---- 7. вкладка «FPS»: ускорение и перезапуск Roblox ----
             Tab 4
             Start-Sleep -Milliseconds 2500                 # ускорение пересчитывается раз в 2 с

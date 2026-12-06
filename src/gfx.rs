@@ -301,6 +301,10 @@ pub unsafe fn text(hdc: HDC, s: &str, r: &RECT, font: HFONT, color: u32, flags: 
 
 pub unsafe fn text_ex(hdc: HDC, s: &str, r: &RECT, font: HFONT, color: u32, flags: u32, extra: i32) {
     let w: Vec<u16> = s.encode_utf16().collect();
+    if w.is_empty() {
+        // пустую строку не рисуем: DrawTextW с пустым буфером и DT_END_ELLIPSIS роняет user32
+        return;
+    }
     let of = SelectObject(hdc, font);
     SetTextColor(hdc, color);
     SetBkMode(hdc, TRANSPARENT as _);
@@ -358,6 +362,9 @@ pub unsafe fn text_caps(hdc: HDC, s: &str, r: &RECT, font: HFONT, color: u32, ex
 
 pub unsafe fn text_width(hdc: HDC, s: &str, font: HFONT) -> i32 {
     let w: Vec<u16> = s.encode_utf16().collect();
+    if w.is_empty() {
+        return 0;
+    }
     let of = SelectObject(hdc, font);
     let mut rc = rect(0, 0, 10000, 1000);
     DrawTextW(hdc, w.as_ptr(), w.len() as i32, &mut rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);

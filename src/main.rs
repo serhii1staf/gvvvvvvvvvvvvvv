@@ -61,6 +61,7 @@ const WIN_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
 const ID_EDIT: usize = 100;
 const ID_AI_EDIT: usize = 101;
+const ID_AI_KEY: usize = 102;
 const TIMER_UI: usize = 1;
 const TIMER_CAPTURE: usize = 2;
 const TIMER_ZOOM: usize = 3;
@@ -124,8 +125,17 @@ const RBXOPENG: u32 = 283;
 const AI_SEND: u32 = 284;
 const AI_Q0: u32 = 285; // 285..=287
 const AI_CLEAR: u32 = 288;
-const AI_KEY0: u32 = 289; // 289..=290: ключ Groq / ключ Gemini (или «убрать ключ»)
 const AI_AUTO: u32 = 291;
+const AI_SETTINGS: u32 = 292;
+const AI_PROV0: u32 = 293; // 293..=297
+const AI_PASTE: u32 = 298;
+const AI_GETKEY: u32 = 299;
+const AI_TEST: u32 = 300;
+const AI_MPREV: u32 = 301;
+const AI_MNEXT: u32 = 302;
+const AI_MREFRESH: u32 = 303;
+const AI_LONG: u32 = 304;
+const AI_BACK: u32 = 305;
 
 const TAB_CLICKER: u8 = 0;
 const TAB_ZOOM: u8 = 1;
@@ -150,7 +160,7 @@ const TAB_NAMES: [(&str, &str); 8] = [
 const AI_QUESTIONS: [(&str, &str); 3] = [
     ("Проанализируй мой ПК", "Проанализируй мой компьютер и текущую нагрузку. Что мешает FPS и что включить?"),
     ("Как поднять FPS?", "Как мне поднять FPS в Roblox прямо сейчас? Включи, что нужно."),
-    ("Почему шумят кулеры?", "Почему у меня стали громче работать кулеры? Это опасно? Как сделать тише?"),
+    ("Нарисуй прицел", "Нарисуй мне красивый яркий прицел-картинку (на прозрачном или тёмном фоне) и поставь его."),
 ];
 
 /// Результат перезапуска Roblox из фонового потока.
@@ -263,6 +273,9 @@ struct App {
     ai_edit: HWND,
     ai_scroll: i32,
     ai_max: Cell<i32>,
+    /// 0 — чат, 1 — «Ключ и модель»
+    ai_view: u8,
+    ai_key_edit: HWND,
     /// сообщения вкладок «FPS» и «Прицел»
     boost_msg: String,
     xh_msg: String,
@@ -472,11 +485,49 @@ impl App {
     fn ai_send_rect(&self) -> RECT {
         self.r(CX + self.cw() - 142, 522, 142, 40)
     }
-    fn ai_key_rect(&self, i: usize) -> RECT {
-        self.r(CX + self.cw() - 380 + i as i32 * 192, 572, 188, 28)
+    fn ai_settings_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 250, 572, 250, 36)
     }
     fn ai_auto_rect(&self) -> RECT {
-        self.row(608, 22)
+        if self.ai_view == 1 {
+            self.row(476, 22)
+        } else {
+            self.row(614, 22)
+        }
+    }
+    // «Ключ и модель»
+    fn ai_prov_rect(&self, i: usize) -> RECT {
+        self.cols(5, i, 114, 48)
+    }
+    fn ai_keybox_rect(&self) -> RECT {
+        self.r(CX, 232, self.cw() - 400, 40)
+    }
+    fn ai_paste_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 392, 232, 120, 40)
+    }
+    fn ai_getkey_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 264, 232, 264, 40)
+    }
+    fn ai_test_rect(&self) -> RECT {
+        self.r(CX, 282, 200, 38)
+    }
+    fn ai_mprev_rect(&self) -> RECT {
+        self.r(CX, 352, 44, 40)
+    }
+    fn ai_mbox_rect(&self) -> RECT {
+        self.r(CX + 50, 352, self.cw() - 50 - 230, 40)
+    }
+    fn ai_mnext_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 224, 352, 44, 40)
+    }
+    fn ai_mrefresh_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 174, 352, 174, 40)
+    }
+    fn ai_long_rect(&self) -> RECT {
+        self.row(448, 22)
+    }
+    fn ai_back_rect(&self) -> RECT {
+        self.r(CX, 524, 250, 46)
     }
     // вкладка «Прицел»
     fn xstyle_rect(&self, i: usize) -> RECT {
@@ -629,16 +680,29 @@ impl App {
                 v.push((RRESET, self.rbtn_rect(1)));
                 v.push((RESTART, self.rbtn_rect(2)));
             }
+            TAB_AI if self.ai_view == 1 => {
+                for i in 0..ai::PROVIDERS.len() {
+                    v.push((AI_PROV0 + i as u32, self.ai_prov_rect(i)));
+                }
+                if self.settings.ai_provider != 0 {
+                    v.push((AI_PASTE, self.ai_paste_rect()));
+                    v.push((AI_GETKEY, self.ai_getkey_rect()));
+                    v.push((AI_MPREV, self.ai_mprev_rect()));
+                    v.push((AI_MNEXT, self.ai_mnext_rect()));
+                    v.push((AI_MREFRESH, self.ai_mrefresh_rect()));
+                }
+                v.push((AI_TEST, self.ai_test_rect()));
+                v.push((AI_LONG, self.ai_long_rect()));
+                v.push((AI_AUTO, self.ai_auto_rect()));
+                v.push((AI_BACK, self.ai_back_rect()));
+            }
             TAB_AI => {
                 for i in 0..AI_QUESTIONS.len() {
                     v.push((AI_Q0 + i as u32, self.ai_q_rect(i)));
                 }
                 v.push((AI_CLEAR, self.ai_q_rect(3)));
                 v.push((AI_SEND, self.ai_send_rect()));
-                if self.settings.ai_key.is_empty() {
-                    v.push((AI_KEY0, self.ai_key_rect(0)));
-                }
-                v.push((AI_KEY0 + 1, self.ai_key_rect(1)));
+                v.push((AI_SETTINGS, self.ai_settings_rect()));
                 v.push((AI_AUTO, self.ai_auto_rect()));
             }
             TAB_BOOST => {
@@ -735,7 +799,23 @@ impl App {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             SendMessageW(self.ai_edit, WM_SETFONT, self.fonts.body as usize, 1);
-            ShowWindow(self.ai_edit, if self.tab == TAB_AI { SW_SHOW } else { SW_HIDE });
+            ShowWindow(self.ai_edit, if self.tab == TAB_AI && self.ai_view == 0 { SW_SHOW } else { SW_HIDE });
+        }
+        if !self.ai_key_edit.is_null() {
+            let kb = self.ai_keybox_rect();
+            let eh = self.s(24);
+            SetWindowPos(
+                self.ai_key_edit,
+                null_mut(),
+                kb.left + self.s(12),
+                kb.top + (kb.bottom - kb.top - eh) / 2,
+                kb.right - kb.left - self.s(24),
+                eh,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            SendMessageW(self.ai_key_edit, WM_SETFONT, self.fonts.body as usize, 1);
+            let show = self.tab == TAB_AI && self.ai_view == 1 && self.settings.ai_provider != 0;
+            ShowWindow(self.ai_key_edit, if show { SW_SHOW } else { SW_HIDE });
         }
     }
 
@@ -791,6 +871,7 @@ impl App {
 
     // ---------- действия ----------
     unsafe fn on_click(&mut self, id: u32) {
+        trace(&format!("click {id}"));
         match id {
             TAB0..=9 => {
                 self.tab = (id - TAB0) as u8;
@@ -880,18 +961,59 @@ impl App {
                 self.invalidate();
                 return;
             }
-            AI_KEY0 => {
-                open_url("https://console.groq.com/keys");
+            AI_SETTINGS | AI_BACK => {
+                self.ai_view = if id == AI_SETTINGS { 1 } else { 0 };
+                if self.ai_view == 1 {
+                    self.show_provider();
+                }
+                self.place_edit();
+                self.invalidate();
                 return;
             }
-            290 => {
-                if self.settings.ai_key.is_empty() {
-                    open_url("https://aistudio.google.com/apikey");
+            AI_PROV0..=297 => {
+                self.settings.ai_provider = (id - AI_PROV0) as usize;
+                self.settings.ai_model.clear();
+                self.show_provider();
+                self.place_edit();
+            }
+            AI_PASTE => {
+                SetFocus(self.ai_key_edit);
+                SetWindowTextW(self.ai_key_edit, wide("").as_ptr());
+                SendMessageW(self.ai_key_edit, 0x0302 /* WM_PASTE */, 0, 0);
+                return;
+            }
+            AI_GETKEY => {
+                let u = ai::PROVIDERS[self.settings.ai_provider].key_url;
+                if !u.is_empty() {
+                    open_url(u);
+                }
+                return;
+            }
+            AI_TEST => {
+                ai::test(self.ai_cfg());
+                self.invalidate();
+                return;
+            }
+            AI_MPREV | AI_MNEXT => {
+                let list = self.ai_models();
+                if list.is_empty() {
+                    ai::fetch_models(self.ai_cfg());
                     return;
                 }
-                self.settings.ai_key.clear();
-                ai::push(ai::Role::Note, "Ключ удалён с этого ПК.");
+                // 0 — «Авто», дальше модели
+                let n = list.len() as i32 + 1;
+                let cur = list.iter().position(|m| *m == self.settings.ai_model).map_or(0, |i| i as i32 + 1);
+                let next = (cur + if id == AI_MNEXT { 1 } else { -1 }).rem_euclid(n);
+                self.settings.ai_model = if next == 0 { String::new() } else { list[next as usize - 1].clone() };
+                if let Ok(mut t) = ai::TEST.lock() {
+                    t.clear();
+                }
             }
+            AI_MREFRESH => {
+                ai::fetch_models(self.ai_cfg());
+                return;
+            }
+            AI_LONG => self.settings.ai_long = !self.settings.ai_long,
             AI_AUTO => self.settings.ai_auto = !self.settings.ai_auto,
             UNDO => self.undo_all(),
             BFPS => {
@@ -1028,13 +1150,16 @@ impl App {
         if q.is_empty() {
             return;
         }
-        if ai::looks_like_key(&q) {
-            self.settings.ai_key = q.clone();
+        if let Some(pi) = ai::key_provider(&q) {
+            // ключ вставили прямо в чат — тоже понимаем
+            self.settings.ai_keys[pi] = q.clone();
+            self.settings.ai_provider = pi;
+            self.settings.ai_model.clear();
             self.save();
             SetWindowTextW(self.ai_edit, wide("").as_ptr());
             ai::push(
                 ai::Role::Note,
-                format!("✓ Ключ {} сохранён (только на этом ПК). Теперь спрашивай!", ai::provider_name(&q)),
+                format!("✓ Ключ {} сохранён (только на этом ПК). Теперь спрашивай!", ai::PROVIDERS[pi].name),
             );
             self.invalidate();
             return;
@@ -1048,7 +1173,68 @@ impl App {
         self.ai_scroll = 0;
         // свежие данные для ИИ
         self.meter.sample(self.game.pid, self.spec.threads);
-        ai::ask(self.settings.ai_key.clone(), self.ai_context(), q);
+        ai::ask(self.ai_cfg(), self.ai_context(), q);
+        self.invalidate();
+    }
+
+    fn ai_cfg(&self) -> ai::Cfg {
+        let pi = self.settings.ai_provider.min(ai::PROVIDERS.len() - 1);
+        ai::Cfg {
+            provider: pi,
+            key: self.settings.ai_keys[pi].trim().to_string(),
+            model: self.settings.ai_model.clone(),
+            long: self.settings.ai_long,
+        }
+    }
+
+    fn ai_models(&self) -> Vec<String> {
+        match ai::MODELS.lock() {
+            Ok(m) if m.0 == self.settings.ai_provider => m.1.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Переключили провайдера: показать его ключ, сбросить проверку, загрузить модели.
+    unsafe fn show_provider(&mut self) {
+        let pi = self.settings.ai_provider;
+        let k = wide(self.settings.ai_keys[pi].trim());
+        SetWindowTextW(self.ai_key_edit, k.as_ptr());
+        if let Ok(mut t) = ai::TEST.lock() {
+            t.clear();
+        }
+        if pi != 0 && !self.settings.ai_keys[pi].trim().is_empty() && self.ai_models().is_empty() {
+            ai::fetch_models(self.ai_cfg());
+        }
+    }
+
+    /// Изменился текст в поле ключа.
+    unsafe fn on_key_edit(&mut self) {
+        let mut buf = vec![0u16; 400];
+        let n = GetWindowTextW(self.ai_key_edit, buf.as_mut_ptr(), buf.len() as i32);
+        let k = String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_string();
+        let mut pi = self.settings.ai_provider;
+        // вставили ключ другого провайдера — сами переключимся на него
+        if let Some(kp) = ai::key_provider(&k) {
+            if kp != pi {
+                pi = kp;
+                self.settings.ai_provider = kp;
+                self.settings.ai_model.clear();
+            }
+        }
+        if pi == 0 || self.settings.ai_keys[pi] == k {
+            return;
+        }
+        self.settings.ai_keys[pi] = k.clone();
+        self.save();
+        if let Ok(mut t) = ai::TEST.lock() {
+            *t = if k.is_empty() { String::new() } else { "Ключ сохранён — нажми «Проверить».".into() };
+        }
+        if let Ok(mut m) = ai::MODELS.lock() {
+            *m = (usize::MAX, Vec::new());
+        }
+        if ai::key_provider(&k).is_some() {
+            ai::fetch_models(self.ai_cfg());
+        }
         self.invalidate();
     }
 
@@ -1129,7 +1315,43 @@ impl App {
 
     /// Пришёл ответ ИИ: выполнить его команды (если разрешено).
     unsafe fn on_ai(&mut self) {
-        let acts: Vec<String> = ai::ACTIONS.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
+        // ИИ нарисовал картинку — ставим её прицелом
+        let drawn = ai::DRAWN.lock().ok().and_then(|mut d| d.take());
+        trace(&format!("on_ai drawn={:?} test={:?}", drawn, ai::TEST.lock().map(|t| t.clone()).unwrap_or_default()));
+        if let Some(r) = drawn {
+            match r {
+                Ok(path) => match xhair::load_image(&path) {
+                    Some(img) => {
+                        self.settings.xh_img = path;
+                        self.xh_img = Some(img);
+                        self.settings.xh.img_ver = self.settings.xh.img_ver.wrapping_add(1);
+                        self.settings.xh.style = xhair::STYLE_IMAGE;
+                        if self.settings.rbx_cursor && !boost::roblox_running() {
+                            if let Some(img) = self.cursor_image() {
+                                rbxset::set_cursor(&img, &game::roblox_exes(None));
+                            }
+                        }
+                        trace("drawn: save");
+                        self.save();
+                        trace("drawn: update_xhair");
+                        self.update_xhair();
+                        trace("drawn: done");
+                        ai::push(
+                            ai::Role::Note,
+                            "✓ Нарисовал и поставил прицелом — смотри вкладку «Прицел» (там же можно сделать курсором в Roblox).",
+                        );
+                    }
+                    None => ai::push(ai::Role::Note, "⚠ Картинка пришла битая — попробуй ещё раз."),
+                },
+                Err(e) => ai::push(ai::Role::Note, format!("⚠ Не нарисовалось: {e}")),
+            }
+        }
+        let mut acts: Vec<String> = ai::ACTIONS.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
+        if let Some(i) = acts.iter().position(|a| a.starts_with("draw:")) {
+            let d = acts.remove(i);
+            // рисование безопасно (только картинка для прицела) — делаем сразу
+            ai::draw(d[5..].to_string());
+        }
         if !acts.is_empty() {
             let names: Vec<String> = acts
                 .iter()
@@ -1137,6 +1359,7 @@ impl App {
                 .collect();
             if self.settings.ai_auto {
                 for id in &acts {
+                    trace(&format!("action {id}"));
                     self.run_ai_action(id);
                 }
                 self.save();
@@ -1648,6 +1871,7 @@ impl App {
 
     // ---------- рисование ----------
     unsafe fn paint(&mut self, hdc: HDC) {
+        trace(&format!("paint tab={} view={}", self.tab, self.ai_view));
         let mut cr: RECT = std::mem::zeroed();
         GetClientRect(self.hwnd, &mut cr);
         let (cw, ch) = (cr.right.max(1), cr.bottom.max(1));
@@ -2625,6 +2849,9 @@ impl App {
 
     /// Вкладка «ИИ-помощник»: чат с настоящей языковой моделью.
     unsafe fn draw_ai(&self, hdc: HDC) {
+        if self.ai_view == 1 {
+            return self.draw_ai_settings(hdc);
+        }
         let f = &self.fonts;
         let busy = ai::BUSY.load(Relaxed);
         let model = ai::MODEL.lock().map(|m| m.clone()).unwrap_or_default();
@@ -2710,26 +2937,133 @@ impl App {
         card(hdc, &ir, CARD(), if GetFocus() == self.ai_edit { SEL() } else { INK() }, self.s(2));
         self.action_btn(hdc, AI_SEND, &self.ai_send_rect(), if busy { "Жду ответ…" } else { "Отправить ➜" }, true);
 
-        let key = &self.settings.ai_key;
-        let kr = rect(self.cl(), self.s(570), self.ai_key_rect(0).left - self.s(10), self.s(602));
-        let kt = if key.is_empty() {
-            "Работает без ключа. Если ИИ не отвечает — возьми бесплатный ключ и вставь в поле.".to_string()
+        let pi = self.settings.ai_provider.min(ai::PROVIDERS.len() - 1);
+        let has_key = pi == 0 || !self.settings.ai_keys[pi].trim().is_empty();
+        let sr = self.ai_settings_rect();
+        let kr = rect(self.cl(), self.s(570), sr.left - self.s(12), self.s(610));
+        let model = if self.settings.ai_model.is_empty() { "модель: авто" } else { self.settings.ai_model.as_str() };
+        let kt = if pi == 0 {
+            "Сейчас: без ключа (бесплатный сервер). Чтобы ИИ был умнее и быстрее — нажми «⚙ Ключ и модель» справа и вставь бесплатный ключ.".to_string()
+        } else if has_key {
+            format!("✓ Сейчас: {} · {} · ключ хранится только на этом ПК", ai::PROVIDERS[pi].name, model)
         } else {
-            format!("✓ Ключ {} — хранится только на этом ПК.", ai::provider_name(key))
+            format!("⚠ Выбран {}, но ключ не вставлен — нажми «⚙ Ключ и модель».", ai::PROVIDERS[pi].name)
         };
-        text(hdc, &kt, &kr, f.small, if key.is_empty() { INK2() } else { GREEN }, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-        if key.is_empty() {
-            self.action_btn(hdc, AI_KEY0, &self.ai_key_rect(0), "Ключ Groq ↗", false);
-            self.action_btn(hdc, AI_KEY0 + 1, &self.ai_key_rect(1), "Ключ Gemini ↗", false);
-        } else {
-            self.action_btn(hdc, AI_KEY0 + 1, &self.ai_key_rect(1), "Убрать ключ", false);
-        }
+        text(hdc, &kt, &kr, f.small, if pi != 0 && has_key { GREEN } else { INK2() }, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        self.action_btn(hdc, AI_SETTINGS, &sr, "⚙ Ключ и модель", pi == 0 || !has_key);
         self.checkbox(
             hdc,
             AI_AUTO,
             &self.ai_auto_rect(),
             "ИИ сам включает функции программы (только безопасные, всё можно вернуть на вкладке «FPS»)",
             self.settings.ai_auto,
+        );
+    }
+
+    /// Страница «Ключ и модель»: куда вставить ключ, проверка, выбор модели.
+    unsafe fn draw_ai_settings(&self, hdc: HDC) {
+        let f = &self.fonts;
+        let pi = self.settings.ai_provider.min(ai::PROVIDERS.len() - 1);
+        let p = &ai::PROVIDERS[pi];
+        self.label(hdc, "ИИ · ШАГ 1 — ГДЕ БРАТЬ ОТВЕТЫ (ВСЁ БЕСПЛАТНО)", 96);
+        for (i, pr) in ai::PROVIDERS.iter().enumerate() {
+            let r = self.ai_prov_rect(i);
+            let on = i == pi;
+            let has = i == 0 || !self.settings.ai_keys[i].trim().is_empty();
+            let t = format!("{}{}", if has && i != 0 { "✓ " } else { "" }, pr.name);
+            self.option(hdc, AI_PROV0 + i as u32, &r, " ", on, f.body);
+            let half = (r.bottom - r.top) / 2;
+            let r1 = rect(r.left + self.s(6), r.top + self.s(3), r.right - self.s(6), r.top + half + self.s(3));
+            let r2 = rect(r.left + self.s(6), r.top + half - self.s(1), r.right - self.s(6), r.bottom - self.s(3));
+            let ink = if on { SEL_TEXT() } else { INK() };
+            text(hdc, &t, &r1, f.body, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(hdc, pr.sub, &r2, f.small, if on { SEL_TEXT() } else { INK2() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        let ir = rect(self.cl(), self.s(168), self.cr(), self.s(204));
+        text(hdc, p.info, &ir, f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+
+        if pi == 0 {
+            self.label(hdc, "ШАГ 2 — НИЧЕГО НЕ НУЖНО, ПРОСТО НАЖМИ «ПРОВЕРИТЬ»", 210);
+        } else {
+            self.label(hdc, &format!("ШАГ 2 — ВСТАВЬ КЛЮЧ {} СЮДА (CTRL+V)", p.name.to_uppercase()), 210);
+            let kb = self.ai_keybox_rect();
+            let focus = GetFocus() == self.ai_key_edit;
+            card(hdc, &kb, CARD(), if focus { SEL() } else { INK() }, self.s(2));
+            self.option(hdc, AI_PASTE, &self.ai_paste_rect(), "Вставить", false, f.body);
+            self.action_btn(hdc, AI_GETKEY, &self.ai_getkey_rect(), &format!("Получить ключ {} ↗", p.name), self.settings.ai_keys[pi].trim().is_empty());
+        }
+        let testing = ai::TESTING.load(Relaxed);
+        self.action_btn(hdc, AI_TEST, &self.ai_test_rect(), if testing { "Проверяю…" } else { "✔ Проверить" }, pi != 0 && !self.settings.ai_keys[pi].trim().is_empty());
+        let t = ai::TEST.lock().map(|t| t.clone()).unwrap_or_default();
+        let tr = self.ai_test_rect();
+        let tr = rect(tr.right + self.s(12), tr.top, self.cr(), tr.bottom);
+        let (tt, tc) = if t.is_empty() {
+            ("Проверка задаст ИИ короткий вопрос и покажет, работает ли ключ и как быстро отвечает.".to_string(), INK3())
+        } else if t.starts_with('✓') {
+            (t, GREEN)
+        } else if t.starts_with('✗') {
+            (t, RED)
+        } else {
+            (t, INK2())
+        };
+        text(hdc, &tt, &tr, f.small, tc, DT_LEFT | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+
+        if pi == 0 {
+            self.label(hdc, "ШАГ 3 — МОДЕЛЬ: ВЫБИРАЕТСЯ САМА", 330);
+            let r = rect(self.cl(), self.s(352), self.cr(), self.s(392));
+            text(hdc, "Без ключа модель выбирать нельзя — сервер даёт ту, что свободна.", &r, f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            let list = self.ai_models();
+            self.label(
+                hdc,
+                &if list.is_empty() {
+                    "ШАГ 3 — МОДЕЛЬ (СПИСОК ПОЯВИТСЯ ПОСЛЕ КЛЮЧА)".to_string()
+                } else {
+                    format!("ШАГ 3 — МОДЕЛЬ · ДОСТУПНО БЕСПЛАТНО: {}", list.len())
+                },
+                330,
+            );
+            self.option(hdc, AI_MPREV, &self.ai_mprev_rect(), "◀", false, f.body);
+            self.option(hdc, AI_MNEXT, &self.ai_mnext_rect(), "▶", false, f.body);
+            let mb = self.ai_mbox_rect();
+            card(hdc, &mb, CARD(), INK(), self.s(2));
+            let name = if self.settings.ai_model.is_empty() {
+                "Авто — самая сильная из доступных (советую)".to_string()
+            } else {
+                let n = list.iter().position(|m| *m == self.settings.ai_model).map_or(String::new(), |i| format!("  ({}/{})", i + 1, list.len()));
+                format!("{}{}", self.settings.ai_model, n)
+            };
+            let mr = rect(mb.left + self.s(12), mb.top, mb.right - self.s(12), mb.bottom);
+            text(hdc, &name, &mr, f.body, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            self.option(hdc, AI_MREFRESH, &self.ai_mrefresh_rect(), "Обновить список", false, f.small);
+        }
+        let hr = rect(self.cl(), self.s(398), self.cr(), self.s(424));
+        text(
+            hdc,
+            "Лимит есть даже у бесплатных (обычно сотни запросов в день). Кончился — выбери другого провайдера.",
+            &hr,
+            f.small,
+            INK3(),
+            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
+        );
+        self.label(hdc, "ШАГ 4 — КАК ОТВЕЧАТЬ", 428);
+        self.checkbox(hdc, AI_LONG, &self.ai_long_rect(), "Подробные ответы (длиннее и глубже, но медленнее и тратят лимит быстрее)", self.settings.ai_long);
+        self.checkbox(
+            hdc,
+            AI_AUTO,
+            &self.ai_auto_rect(),
+            "ИИ сам включает функции программы (только безопасные, всё можно вернуть на вкладке «FPS»)",
+            self.settings.ai_auto,
+        );
+        self.action_btn(hdc, AI_BACK, &self.ai_back_rect(), "← Готово, к чату", true);
+        let nr = rect(self.ai_back_rect().right + self.s(14), self.s(524), self.cr(), self.s(570));
+        text(
+            hdc,
+            "Ключ хранится только на этом ПК (в настройках программы) и уходит только выбранному сервису. Можно вставить ключ и прямо в чат — я сам пойму, чей он.",
+            &nr,
+            f.small,
+            INK3(),
+            DT_LEFT | DT_VCENTER | DT_WORDBREAK,
         );
     }
 
@@ -3096,6 +3430,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_COMMAND => {
+            if lo(wp) as usize == ID_AI_KEY && hi(wp) == EN_CHANGE {
+                a.on_key_edit();
+                return 0;
+            }
             if lo(wp) as usize == ID_EDIT {
                 let code = hi(wp);
                 if code == EN_CHANGE {
@@ -3246,6 +3584,19 @@ fn fail(msg: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Трассировка для CI (включается переменной AC_TRACE=1; у пользователей не пишет ничего).
+fn trace(s: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("AC_TRACE").is_some()) {
+        return;
+    }
+    use std::io::Write;
+    let p = std::env::temp_dir().join("autoclicker-trace.txt");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{s}");
+    }
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         let t = wide(&format!("Непредвиденная ошибка:\n{info}"));
@@ -3374,8 +3725,25 @@ fn main() {
             null_mut(),
         );
         SendMessageW(ai_edit, EM_LIMITTEXT, 2000, 0);
-        let cue = wide("Спроси ИИ… (или вставь сюда бесплатный ключ)");
+        let cue = wide("Спроси ИИ о чём угодно… или попроси нарисовать картинку");
         SendMessageW(ai_edit, 0x1501 /* EM_SETCUEBANNER */, 1, cue.as_ptr() as isize);
+        let ai_key_edit = CreateWindowExW(
+            0,
+            edit_cls.as_ptr(),
+            null_mut(),
+            WS_CHILD | ES_AUTOHSCROLL as u32,
+            0,
+            0,
+            10,
+            10,
+            hwnd,
+            ID_AI_KEY as _,
+            hinst,
+            null_mut(),
+        );
+        SendMessageW(ai_key_edit, EM_LIMITTEXT, 300, 0);
+        let kcue = wide("нажми сюда и Ctrl+V — вставь ключ");
+        SendMessageW(ai_key_edit, 0x1501 /* EM_SETCUEBANNER */, 1, kcue.as_ptr() as isize);
 
         let boxed = Box::new(App {
             hwnd,
@@ -3428,6 +3796,8 @@ fn main() {
             ai_edit,
             ai_scroll: 0,
             ai_max: Cell::new(0),
+            ai_view: 0,
+            ai_key_edit,
             boost_msg: String::new(),
             xh_msg: String::new(),
         });
@@ -3464,6 +3834,12 @@ fn main() {
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             // Enter / Esc в поле интервала — просто снять фокус (без системного «дзынь»)
             // Enter в поле ИИ — отправить вопрос
+            if msg.message == WM_KEYDOWN && msg.hwnd == ai_key_edit && msg.wParam == VK_RETURN as usize {
+                if let Some(a) = app() {
+                    ai::test(a.ai_cfg());
+                }
+                continue;
+            }
             if msg.message == WM_KEYDOWN && msg.hwnd == ai_edit && msg.wParam == VK_RETURN as usize {
                 if let Some(a) = app() {
                     a.ai_send(None);

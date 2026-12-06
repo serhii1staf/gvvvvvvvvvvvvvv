@@ -44,8 +44,12 @@ pub struct Settings {
     /// игровой режим Windows и как было до нас ("-" — не задано)
     pub game_mode: bool,
     pub gm_prev: String,
-    /// ключ ИИ (Groq / Gemini / OpenRouter / Cerebras) — хранится только у тебя на ПК
-    pub ai_key: String,
+    /// ИИ: провайдер (индекс ai::PROVIDERS), ключи для каждого (хранятся только у тебя на ПК),
+    /// модель ("" — авто) и подробные ответы
+    pub ai_provider: usize,
+    pub ai_keys: [String; 5],
+    pub ai_model: String,
+    pub ai_long: bool,
     /// ИИ сам включает безопасные функции программы
     pub ai_auto: bool,
     /// своя картинка прицела — курсором в Roblox
@@ -75,7 +79,10 @@ pub fn load() -> Settings {
         fps_cap: false,
         game_mode: false,
         gm_prev: String::new(),
-        ai_key: String::new(),
+        ai_provider: 0,
+        ai_keys: Default::default(),
+        ai_model: String::new(),
+        ai_long: false,
         ai_auto: true,
         rbx_cursor: false,
     };
@@ -102,7 +109,21 @@ pub fn load() -> Settings {
             continue;
         }
         if k == "ai_key" {
-            s.ai_key = v.to_string();
+            // старый формат (v2.7): один ключ — кладём к своему провайдеру
+            if let Some(i) = crate::ai::key_provider(v) {
+                s.ai_keys[i] = v.to_string();
+                s.ai_provider = i;
+            }
+            continue;
+        }
+        if let Some(i) = k.strip_prefix("ai_key").and_then(|n| n.parse::<usize>().ok()) {
+            if i < 5 {
+                s.ai_keys[i] = v.to_string();
+            }
+            continue;
+        }
+        if k == "ai_model" {
+            s.ai_model = v.to_string();
             continue;
         }
         let n = v.parse::<u32>().ok();
@@ -146,6 +167,8 @@ pub fn load() -> Settings {
             ("fps_cap", Some(n)) => s.fps_cap = n != 0,
             ("game_mode", Some(n)) => s.game_mode = n != 0,
             ("ai_auto", Some(n)) => s.ai_auto = n != 0,
+            ("ai_long", Some(n)) => s.ai_long = n != 0,
+            ("ai_provider", Some(n)) if n < 5 => s.ai_provider = n as usize,
             ("rbx_cursor", Some(n)) => s.rbx_cursor = n != 0,
             ("turbo", Some(n)) => SHARED.turbo.store(n != 0, Relaxed),
             ("xh_style", Some(n)) if n <= 4 => s.xh.style = n as u8,
@@ -217,13 +240,22 @@ pub fn save(s: &Settings) {
         filter::target(),
     );
     let text = format!(
-        "{text}fps_cap={}\r\ngame_mode={}\r\ngm_prev={}\r\nai_key={}\r\nai_auto={}\r\nrbx_cursor={}\r\n",
+        "{text}fps_cap={}\r\ngame_mode={}\r\ngm_prev={}\r\nai_auto={}\r\nrbx_cursor={}\r\n\
+         ai_provider={}\r\nai_model={}\r\nai_long={}\r\n",
         s.fps_cap as u8,
         s.game_mode as u8,
         s.gm_prev,
-        s.ai_key.trim(),
         s.ai_auto as u8,
         s.rbx_cursor as u8,
+        s.ai_provider,
+        s.ai_model.trim(),
+        s.ai_long as u8,
     );
+    let mut text = text;
+    for (i, k) in s.ai_keys.iter().enumerate() {
+        if !k.trim().is_empty() {
+            text += &format!("ai_key{i}={}\r\n", k.trim());
+        }
+    }
     let _ = std::fs::write(p, text);
 }
