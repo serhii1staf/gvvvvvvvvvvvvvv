@@ -298,6 +298,7 @@ fn worker(rx: Receiver<Cmd>) {
     let mut want_frame = false;
     // кадр после открытия/перемотки на паузе появляется не сразу — пробуем ~0,5 с
     let mut tries = 0u32;
+    let mut last_post = std::time::Instant::now();
     loop {
         let wait = if PLAYING.load(Relaxed) || want_frame { 8 } else { 40 };
         match rx.recv_timeout(Duration::from_millis(wait)) {
@@ -329,6 +330,7 @@ fn worker(rx: Receiver<Cmd>) {
                     }
                     Cmd::Pause => {
                         if let Some(e) = cur.as_ref() {
+                            crate::trace(&format!("player: пауза ({:.2} с)", e.eng.GetCurrentTime()));
                             let _ = e.eng.Pause();
                         }
                         PLAYING.store(false, Relaxed);
@@ -428,9 +430,15 @@ fn worker(rx: Receiver<Cmd>) {
                 }
             }
             if PLAYING.load(Relaxed) {
-                POS.store((e.eng.GetCurrentTime() * TICKS) as i64, Relaxed);
+                let now = e.eng.GetCurrentTime();
+                POS.store((now * TICKS) as i64, Relaxed);
                 if e.ev.ended.load(Relaxed) || e.eng.IsEnded().as_bool() {
+                    crate::trace(&format!("player: дошло до конца ({now:.2} с)"));
                     PLAYING.store(false, Relaxed);
+                    post();
+                } else if last_post.elapsed().as_millis() >= 100 {
+                    // время и шкала двигаются, даже если кадр не сменился
+                    last_post = std::time::Instant::now();
                     post();
                 }
             }

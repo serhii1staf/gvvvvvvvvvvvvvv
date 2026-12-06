@@ -124,6 +124,25 @@ impl Px<'_> {
 
     /// Нарисовать картинку (RGBA, уже нужного размера) в точке; круглая — с мягким краем.
     pub fn image(&mut self, img: &Img, x: i32, y: i32, round: bool) {
+        // непрозрачная картинка без скругления (кадр видео) — просто копируем, без смешивания
+        if !round && img.px.iter().step_by(97).all(|p| p >> 24 == 0xFF) {
+            let (x0, x1) = (x.max(0), (x + img.w).min(self.w));
+            if x1 <= x0 {
+                return;
+            }
+            for iy in 0..img.h {
+                let ty = y + iy;
+                if ty < 0 || ty >= self.h {
+                    continue;
+                }
+                let src = &img.px[(iy * img.w + (x0 - x)) as usize..(iy * img.w + (x1 - x)) as usize];
+                let dst = &mut self.p[(ty * self.w + x0) as usize..(ty * self.w + x1) as usize];
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d = (s & 0xFF) << 16 | (s & 0xFF00) | ((s >> 16) & 0xFF);
+                }
+            }
+            return;
+        }
         let rad = img.w.min(img.h) as f32 / 2.0;
         let (cx, cy) = (img.w as f32 / 2.0, img.h as f32 / 2.0);
         for iy in 0..img.h {

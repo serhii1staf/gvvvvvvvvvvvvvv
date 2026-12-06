@@ -18,6 +18,7 @@ mod rbxtex;
 mod rbxui;
 mod rec;
 mod clipedit;
+mod montage;
 mod overlay;
 mod player;
 mod settings;
@@ -63,8 +64,6 @@ const WBTN_W: i32 = 46;
 const SB: i32 = 236;
 /// левый край содержимого вкладки
 const CX: i32 = SB + 26;
-/// максимальная ширина содержимого (на широком экране не растягиваем бесконечно)
-const CMAX: i32 = 760;
 const TAB_Y: i32 = 90;
 const TAB_H: i32 = 35;
 const TAB_GAP: i32 = 3;
@@ -187,12 +186,13 @@ const ED_KEEP: u32 = 424;
 const ED_CUT: u32 = 425;
 const ED_SAVE: u32 = 426;
 const ED_PLAY: u32 = 427;
-const ED_STEP0: u32 = 430; // 430..=435 — −5 с, −1 с, −кадр, +кадр, +1 с, +5 с
-const ED_STEPS: [(&str, i64); 6] = [("−5 с", -50), ("−1 с", -10), ("− кадр", -1), ("+ кадр", 1), ("+1 с", 10), ("+5 с", 50)];
 const REC_SEL0: u32 = 440; // 440..=445 — галочки «в склейку»
 const REC_JOIN: u32 = 446;
 const REC_HK0: u32 = 447; // 447..=448 — сменить клавишу записи / скриншота
 const REC_OVL: u32 = 449;
+/// «✨ ИИ-монтаж» в списке записей и в редакторе
+const REC_AIMT: u32 = 450;
+const ED_AIMT: u32 = 428;
 /// сколько последних записей показывать
 const REC_NMAX: usize = 6;
 /// плавное появление окна и экран загрузки
@@ -321,6 +321,8 @@ struct App {
     /// записи, отмеченные для склейки (по порядку отметки)
     rec_sel: Vec<std::path::PathBuf>,
     rec_joining: bool,
+    /// записи, выбранные для ИИ-монтажа (ждём идею в чате)
+    mt_files: Vec<std::path::PathBuf>,
     /// окно, которое пишем / снимаем (для рамки и всплывашки)
     rec_win: isize,
     /// что ждёт нажатия клавиши: 0 — клавиша кликера, 1 — запись, 2 — скриншот
@@ -339,6 +341,10 @@ struct App {
     ed_img: Option<Img>,
     ed_busy: bool,
     ed_drag: bool,
+    /// что тянем на шкале: 0 — перемотка, 1 — левая ручка, 2 — правая
+    ed_grab: u8,
+    /// когда последний раз перерисовывали окно целиком во время просмотра
+    ed_full: std::time::Instant,
     ed_msg: String,
     settings: settings::Settings,
     indicator: indicator::Indicator,
@@ -520,7 +526,7 @@ impl App {
     }
     /// ширина содержимого вкладки (логическая)
     fn cw(&self) -> i32 {
-        (self.lw - M - CX).min(CMAX)
+        self.lw - M - CX
     }
     /// левый/правый край содержимого в пикселях
     fn cl(&self) -> i32 {
@@ -871,15 +877,11 @@ impl App {
                 v.push((ED_BACK, self.ed_back_rect()));
                 if self.ed_dur > 0 {
                     v.push((ED_BAR, self.ed_bar_rect()));
-                    for i in 0..6 {
-                        v.push((ED_STEP0 + i as u32, self.ed_tr_rect(if i < 3 { i } else { i + 1 })));
-                    }
-                    v.push((ED_PLAY, self.ed_tr_rect(3)));
-                    v.push((ED_A, self.ed_mode_rect(0)));
-                    v.push((ED_B, self.ed_mode_rect(1)));
-                    v.push((ED_KEEP, self.ed_mode_rect(2)));
-                    v.push((ED_CUT, self.ed_mode_rect(3)));
-                    v.push((ED_SAVE, self.ed_mode_rect(4)));
+                    v.push((ED_PLAY, self.ed_play_rect()));
+                    v.push((ED_AIMT, self.ed_ai_rect()));
+                    v.push((ED_SAVE, self.ed_save_rect()));
+                    // щелчок по самому видео — пауза/смотреть
+                    v.push((ED_PLAY, self.ed_prev_rect()));
                 }
             }
             TAB_REC => {
@@ -900,6 +902,7 @@ impl App {
                 }
                 v.push((REC_FOLDER, self.rec_folder_rect()));
                 v.push((REC_JOIN, self.rec_join_rect()));
+                v.push((REC_AIMT, self.rec_aimt_rect()));
                 for i in 0..self.rec_files.len().min(self.rec_n()) {
                     v.push((REC_SEL0 + i as u32, self.rec_sel_rect(i)));
                     v.push((REC_FILE0 + i as u32, self.rec_file_rect(i)));
@@ -1671,28 +1674,33 @@ impl App {
                 self.ed_img = None;
                 self.rec_files = rec::recent(REC_NMAX);
             }
-            ED_STEP0..=435 => {
-                let d = ED_STEPS[(id - ED_STEP0) as usize].1;
-                // «кадр» — 1/30 с, остальное — десятые доли секунды
-                let dt = if d.abs() == 1 { d * clipedit::TICKS / 30 } else { d * clipedit::TICKS / 10 };
-                self.ed_seek_to(self.ed_pos + dt);
+            REC_AIMT => {
+                let files = if !self.rec_sel.is_empty() {
+                    self.rec_sel.clone()
+                } else {
+                    self.rec_files.iter().take(1).cloned().collect()
+                };
+                self.arm_montage(files);
+                return;
             }
-            ED_A => {
-                self.ed_a = self.ed_pos.min(self.ed_b - clipedit::TICKS / 10).max(0);
+            ED_AIMT => {
+                if let Some(p) = self.ed_path.clone() {
+                    if player::playing() {
+                        player::send(player::Cmd::Pause);
+                    }
+                    self.arm_montage(vec![p]);
+                }
+                return;
             }
-            ED_B => {
-                self.ed_b = self.ed_pos.max(self.ed_a + clipedit::TICKS / 10).min(self.ed_dur);
-            }
-            ED_KEEP => self.ed_cut = false,
-            ED_CUT => self.ed_cut = true,
             ED_PLAY => {
                 if !player::broken() {
                     if player::playing() {
                         player::send(player::Cmd::Pause);
                     } else {
-                        if self.ed_pos >= self.ed_dur - clipedit::TICKS / 10 {
-                            self.ed_pos = 0;
-                            player::send(player::Cmd::Seek(0));
+                        // в конце — с начала выделенного куска
+                        if self.ed_pos >= self.ed_b - clipedit::TICKS / 10 || self.ed_pos >= self.ed_dur - clipedit::TICKS / 10 {
+                            self.ed_pos = self.ed_a;
+                            player::send(player::Cmd::Seek(self.ed_a));
                         }
                         player::send(player::Cmd::Play);
                     }
@@ -1703,11 +1711,12 @@ impl App {
             }
             ED_SAVE => {
                 if !self.ed_busy && self.ed_dur > 0 {
-                    let keep = if self.ed_cut {
-                        vec![(0, self.ed_a), (self.ed_b, self.ed_dur)]
-                    } else {
-                        vec![(self.ed_a, self.ed_b)]
-                    };
+                    let keep = vec![(self.ed_a, self.ed_b)];
+                    if self.ed_a <= 0 && self.ed_b >= self.ed_dur {
+                        self.ed_msg = "Сначала обрежь: потяни белые ручки по краям полосы.".into();
+                        self.invalidate();
+                        return;
+                    }
                     if player::playing() {
                         player::send(player::Cmd::Pause);
                     }
@@ -1786,6 +1795,16 @@ impl App {
                 ai::Role::Note,
                 format!("✓ Ключ {} сохранён (только на этом ПК). Теперь спрашивай!", ai::PROVIDERS[pi].name),
             );
+            self.invalidate();
+            return;
+        }
+        if !self.mt_files.is_empty() && preset.is_none() {
+            // ждали идею для ИИ-монтажа — это она
+            SetWindowTextW(self.ai_edit, wide("").as_ptr());
+            ai::push(ai::Role::User, q.clone());
+            let files = std::mem::take(&mut self.mt_files);
+            montage::start(self.ai_cfg(), files, q);
+            self.ai_scroll = 0;
             self.invalidate();
             return;
         }
@@ -1971,7 +1990,22 @@ impl App {
                 Err(e) => ai::push(ai::Role::Note, format!("⚠ Не нарисовалось: {e}")),
             }
         }
+        if montage::take_done().is_some() {
+            self.rec_files = rec::recent(REC_NMAX);
+        }
         let mut acts: Vec<String> = ai::ACTIONS.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
+        if let Some(i) = acts.iter().position(|a| a.starts_with("montage:")) {
+            let idea = acts.remove(i)[8..].trim().to_string();
+            // монтаж безопасен (только новый файл рядом с записями) — делаем сразу
+            let files = if !self.mt_files.is_empty() {
+                std::mem::take(&mut self.mt_files)
+            } else if !self.rec_sel.is_empty() {
+                self.rec_sel.clone()
+            } else {
+                rec::recent(1)
+            };
+            montage::start(self.ai_cfg(), files, idea);
+        }
         if let Some(i) = acts.iter().position(|a| a.starts_with("draw:")) {
             let d = acts.remove(i);
             // рисование безопасно (только картинка для прицела) — делаем сразу
@@ -4093,11 +4127,19 @@ impl App {
     fn rec_n(&self) -> usize {
         ((self.lh + SHIFT - 30 - 400) / 34).clamp(2, REC_NMAX as i32) as usize
     }
+    fn rec_aimt_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 250 - 8 - 160, 368, 160, 26)
+    }
+    /// низ области редактора (над строкой состояния), в старых координатах
+    fn ed_bottom(&self) -> i32 {
+        self.lh + SHIFT - 60
+    }
     fn ed_back_rect(&self) -> RECT {
         self.r(CX + self.cw() - 150, 90, 150, 28)
     }
     fn ed_prev_rect(&self) -> RECT {
-        self.row(124, 250)
+        let b = self.ed_bottom();
+        self.row(124, (b - 150 - 124).max(160))
     }
     /// размер превью в пикселях (под него плеер делает кадры)
     fn ed_prev_px(&self) -> (i32, i32) {
@@ -4105,15 +4147,33 @@ impl App {
         (pr.right - pr.left - self.s(4), pr.bottom - pr.top - self.s(4))
     }
     fn ed_bar_rect(&self) -> RECT {
-        self.row(404, 34)
+        self.row(self.ed_bottom() - 140, 48)
     }
-    /// ряд управления: 0–2 — назад, 3 — смотреть/пауза, 4–6 — вперёд
-    fn ed_tr_rect(&self, slot: usize) -> RECT {
-        self.cols(7, slot, 446, 32)
+    fn ed_play_rect(&self) -> RECT {
+        self.r(CX, self.ed_bottom() - 82, 56, 42)
     }
-    /// шаги: 0 — начало, 1 — конец, 2 — оставить, 3 — вырезать, 4 — сохранить
-    fn ed_mode_rect(&self, i: usize) -> RECT {
-        self.cols(5, i, 488, 34)
+    fn ed_time_rect(&self) -> RECT {
+        self.r(CX + 66, self.ed_bottom() - 82, 330, 42)
+    }
+    fn ed_ai_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 210 - 8 - 170, self.ed_bottom() - 82, 170, 42)
+    }
+    fn ed_save_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 210, self.ed_bottom() - 82, 210, 42)
+    }
+    /// x-координаты дорожки шкалы (пиксели): начало и ширина
+    fn ed_track(&self) -> (i32, i32) {
+        let b = self.ed_bar_rect();
+        let pad = self.s(10);
+        (b.left + pad, (b.right - b.left - 2 * pad).max(1))
+    }
+    fn ed_x_of(&self, t: i64) -> i32 {
+        let (x0, w) = self.ed_track();
+        x0 + ((t as f64 / self.ed_dur.max(1) as f64) * w as f64) as i32
+    }
+    fn ed_t_of(&self, x: i32) -> i64 {
+        let (x0, w) = self.ed_track();
+        (((x - x0) as f64 / w as f64).clamp(0.0, 1.0) * self.ed_dur as f64) as i64
     }
 
     fn rec_opts(&self) -> rec::Opts {
@@ -4299,15 +4359,28 @@ impl App {
         if self.tab != TAB_REC || self.rec_view != 1 {
             return;
         }
-        if let Some(img) = frame {
-            self.ed_img = Some(img);
-        }
-        if player::playing() && !self.ed_drag {
+        let playing = player::playing();
+        if playing && !self.ed_drag {
             self.ed_pos = player::pos().clamp(0, self.ed_dur.max(0));
+            // дошли до правой ручки — стоп (смотрим ровно то, что попадёт в ролик)
+            if self.ed_b < self.ed_dur && self.ed_pos >= self.ed_b {
+                player::send(player::Cmd::Pause);
+            }
         }
-        if let Some(e) = player::take_error() {
+        let err = player::take_error();
+        if let Some(e) = &err {
             self.ed_msg = format!("Не вышло включить плеер ({e}). Кадры видно и так, «▶» откроет плеер Windows.");
         }
+        if let Some(img) = frame {
+            self.ed_img = Some(img);
+            // при просмотре кадры идут 30–60 раз в секунду: рисуем только видео,
+            // а шкалу и время обновляем ~6 раз в секунду
+            if playing && err.is_none() && self.ed_full.elapsed().as_millis() < 160 {
+                unsafe { self.blit_preview() };
+                return;
+            }
+        }
+        self.ed_full = std::time::Instant::now();
         self.invalidate();
     }
 
@@ -4324,11 +4397,118 @@ impl App {
         self.invalidate();
     }
 
-    fn ed_seek_x(&mut self, x: i32) {
-        let b = self.ed_bar_rect();
-        let w = (b.right - b.left - self.s(16)).max(1);
-        let k = ((x - b.left - self.s(8)) as f64 / w as f64).clamp(0.0, 1.0);
-        self.ed_seek_to((k * self.ed_dur as f64) as i64);
+    /// Под мышью ручка обрезки? 1 — левая, 2 — правая, 0 — нет (перемотка).
+    fn ed_handle_at(&self, x: i32) -> u8 {
+        let (xa, xb) = (self.ed_x_of(self.ed_a), self.ed_x_of(self.ed_b));
+        let near = self.s(14);
+        let (da, db) = ((x - xa).abs(), (x - xb).abs());
+        if da <= near && (da < db || (da == db && x < xa)) {
+            1
+        } else if db <= near {
+            2
+        } else {
+            0
+        }
+    }
+
+    fn ed_drag_to(&mut self, x: i32) {
+        if self.ed_dur <= 0 {
+            return;
+        }
+        let t = self.ed_t_of(x);
+        let gap = clipedit::TICKS / 2;
+        match self.ed_grab {
+            1 => {
+                self.ed_a = t.min(self.ed_b - gap).max(0);
+                let a = self.ed_a;
+                self.ed_seek_to(a);
+            }
+            2 => {
+                self.ed_b = t.max(self.ed_a + gap).min(self.ed_dur);
+                let b = self.ed_b;
+                self.ed_seek_to(b);
+            }
+            _ => self.ed_seek_to(t),
+        }
+        if !self.ed_msg.starts_with('✓') {
+            self.ed_msg.clear();
+        }
+    }
+
+    /// «✨ ИИ-монтаж»: запомнить записи и открыть чат — там пользователь опишет идею.
+    unsafe fn arm_montage(&mut self, files: Vec<std::path::PathBuf>) {
+        if files.is_empty() {
+            self.rec_msg = "Сначала запиши игру — монтировать пока нечего.".into();
+            self.invalidate();
+            return;
+        }
+        if montage::busy() {
+            self.tab = TAB_AI;
+            self.ai_view = 0;
+            self.place_edit();
+            self.invalidate();
+            return;
+        }
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
+            .collect();
+        self.mt_files = files;
+        self.tab = TAB_AI;
+        self.ai_view = 0;
+        self.ai_scroll = 0;
+        ai::push(
+            ai::Role::Note,
+            format!(
+                "🎬 ИИ-монтаж. Видео: {}.\nНапиши ниже идею своими словами — что показать, какое настроение, какие надписи, \
+                 какой длины. Например: «нарезка моих убийств, динамично, заголовок KILLS, подписи на каждом килле, до 30 \
+                 секунд». Я сам пересмотрю видео по кадрам, найду, где ты убиваешь и где убивают тебя, и соберу ролик \
+                 с заставкой, вспышками-переходами и подписями. Может занять несколько минут.",
+                names.join(", ")
+            ),
+        );
+        self.place_edit();
+        SetFocus(self.ai_edit);
+        self.invalidate();
+    }
+
+    /// Во время просмотра: новый кадр рисуем прямо в окно (только видео), без перерисовки всего окна.
+    unsafe fn blit_preview(&self) {
+        let Some(img) = &self.ed_img else { return };
+        let pr = self.ed_prev_rect();
+        let (bw, bh) = (pr.right - pr.left - self.s(4), pr.bottom - pr.top - self.s(4));
+        if img.w <= 0 || img.h <= 0 || img.w > bw || img.h > bh {
+            self.invalidate();
+            return;
+        }
+        let px: Vec<u32> = img
+            .px
+            .iter()
+            .map(|p| (p & 0xFF) << 16 | (p & 0xFF00) | ((p >> 16) & 0xFF))
+            .collect();
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = img.w;
+        bi.bmiHeader.biHeight = -img.h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        let dc = GetDC(self.hwnd);
+        SetDIBitsToDevice(
+            dc,
+            (pr.left + pr.right - img.w) / 2,
+            (pr.top + pr.bottom - img.h) / 2,
+            img.w as u32,
+            img.h as u32,
+            0,
+            0,
+            0,
+            img.h as u32,
+            px.as_ptr() as *const core::ffi::c_void,
+            &bi,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(self.hwnd, dc);
     }
 
     /// Плавное появление окна, потом экран загрузки уступает место содержимому.
@@ -4449,7 +4629,7 @@ impl App {
         }
         self.option(hdc, REC_FOLDER, &self.rec_folder_rect(), "Открыть папку с записями", false, f.small);
 
-        self.label(hdc, "ЗАПИСИ — НАЖМИ, ЧТОБЫ СМОТРЕТЬ И ОБРЕЗАТЬ", 374);
+        self.label(hdc, "ТВОИ ЗАПИСИ", 374);
         let n = self.rec_sel.len();
         if self.rec_joining {
             self.option(hdc, REC_JOIN, &self.rec_join_rect(), "Склеиваю…", true, f.small);
@@ -4458,6 +4638,14 @@ impl App {
         } else {
             self.option(hdc, REC_JOIN, &self.rec_join_rect(), "Склеить: отметь 2+ квадратика", false, f.small);
         }
+        let mt = if montage::busy() {
+            "✨ Монтирую…".to_string()
+        } else if n >= 1 {
+            format!("✨ ИИ-монтаж ({n})")
+        } else {
+            "✨ ИИ-монтаж".to_string()
+        };
+        self.option(hdc, REC_AIMT, &self.rec_aimt_rect(), &mt, montage::busy(), f.small);
         if self.rec_files.is_empty() {
             text(
                 hdc,
@@ -4507,64 +4695,79 @@ impl App {
             text(hdc, t, &pr, f.body, rgb(200, 190, 170), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         if self.ed_dur <= 0 {
-            let (m, mc) = self.msg_color(&self.ed_msg, "");
-            text(hdc, &m, &self.row(404, 60), f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+            let (m, mc) = self.msg_color(&self.ed_msg, " ");
+            text(hdc, &m, &self.row(self.ed_bottom() - 140, 60), f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
             return;
         }
-        // шкала: зелёное — попадёт в новый ролик, серое/красное — нет; красная черта — где ты сейчас
+        // ---- шкала: зелёное между ручками — то, что останется; красная черта — где ты сейчас ----
         let b = self.ed_bar_rect();
-        card(hdc, &b, CARD(), LINE(), self.s(2));
-        let x0 = b.left + self.s(8);
-        let w = (b.right - b.left - self.s(16)).max(1);
-        let xt = |t: i64| x0 + ((t as f64 / self.ed_dur as f64) * w as f64) as i32;
-        let (ya, yb) = (b.top + self.s(8), b.bottom - self.s(8));
-        let (xa, xb) = (xt(self.ed_a), xt(self.ed_b));
-        if self.ed_cut {
-            fill(hdc, &rect(x0, ya, xa, yb), GREEN);
-            fill(hdc, &rect(xb, ya, x0 + w, yb), GREEN);
-            fill(hdc, &rect(xa, ya, xb, yb), rgb(196, 43, 28));
-        } else {
-            fill(hdc, &rect(x0, ya, x0 + w, yb), INK3());
-            fill(hdc, &rect(xa, ya, xb, yb), GREEN);
+        let (x0, w) = self.ed_track();
+        let (xa, xb) = (self.ed_x_of(self.ed_a), self.ed_x_of(self.ed_b));
+        let (ty0, ty1) = (b.top + self.s(12), b.bottom - self.s(12));
+        card(hdc, &rect(x0, ty0, x0 + w, ty1), LINE(), LINE(), self.s(3));
+        fill(hdc, &rect(xa, ty0, xb, ty1), GREEN);
+        let hw = self.s(12);
+        for (x, id) in [(xa, 1u8), (xb, 2u8)] {
+            let hot = self.ed_drag && self.ed_grab == id;
+            let hr = rect(x - hw / 2, b.top + self.s(2), x + hw - hw / 2, b.bottom - self.s(2));
+            let c = if hot { RED } else { INK() };
+            card(hdc, &hr, c, c, self.s(3));
+            let gx = (hr.left + hr.right) / 2;
+            let gc = if dark() { rgb(30, 26, 22) } else { rgb(250, 244, 232) };
+            for k in [-1, 1] {
+                let lx = gx + k * self.s(2);
+                fill(hdc, &rect(lx - 1, hr.top + self.s(13), lx + 1, hr.bottom - self.s(13)), gc);
+            }
         }
+        let xp = self.ed_x_of(self.ed_pos);
         let k = self.s(2).max(2);
-        for (x, br) in [(xa, "["), (xb, "]")] {
-            fill(hdc, &rect(x - k / 2, b.top + self.s(3), x + k - k / 2, b.bottom - self.s(3)), INK());
-            let lr = if br == "[" { rect(x + k, b.top, x + self.s(14), b.top + self.s(12)) } else { rect(x - self.s(14), b.top, x - k, b.top + self.s(12)) };
-            text(hdc, br, &lr, f.label, INK(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-        let xp = xt(self.ed_pos);
-        fill(hdc, &rect(xp - k, b.top + self.s(1), xp + k, b.bottom - self.s(1)), RED);
+        fill(hdc, &rect(xp - k / 2, b.top - self.s(3), xp + k - k / 2, b.bottom + self.s(3)), RED);
+        card(hdc, &rect(xp - self.s(5), b.top - self.s(9), xp + self.s(5), b.top - self.s(1)), RED, RED, self.s(5));
 
-        let sel = (self.ed_b - self.ed_a).max(0);
-        let left = if self.ed_cut { self.ed_dur - sel } else { sel };
-        let info = format!(
-            "{}  {} / {}     ·     выделено {} – {}     ·     в новом ролике: {}",
-            if player::playing() { "▶" } else { "‖" },
-            clipedit::fmt_time(self.ed_pos),
-            clipedit::fmt_time(self.ed_dur),
-            clipedit::fmt_time(self.ed_a),
-            clipedit::fmt_time(self.ed_b),
-            clipedit::fmt_time(left)
-        );
-        text(hdc, &info, &self.row(380, 22), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        for (i, (t, _)) in ED_STEPS.iter().enumerate() {
-            self.option(hdc, ED_STEP0 + i as u32, &self.ed_tr_rect(if i < 3 { i } else { i + 1 }), t, false, f.small);
+        // ---- управление: ▶ / пауза, время, ИИ-монтаж, сохранить ----
+        let pb = self.ed_play_rect();
+        self.action_btn(hdc, ED_PLAY, &pb, " ", false);
+        let ic = SEL_TEXT();
+        let (cx, cy) = ((pb.left + pb.right) / 2, (pb.top + pb.bottom) / 2);
+        if player::playing() {
+            let (bw, bh) = (self.s(5), self.s(16));
+            fill(hdc, &rect(cx - self.s(7), cy - bh / 2, cx - self.s(7) + bw, cy + bh / 2), ic);
+            fill(hdc, &rect(cx + self.s(2), cy - bh / 2, cx + self.s(2) + bw, cy + bh / 2), ic);
+        } else {
+            text(hdc, "▶", &rect(pb.left + self.s(3), pb.top, pb.right, pb.bottom), f.big, ic, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
-        let play = if player::playing() { "‖ Пауза" } else { "▶ Смотреть" };
-        self.action_btn(hdc, ED_PLAY, &self.ed_tr_rect(3), play, false);
-        self.option(hdc, ED_A, &self.ed_mode_rect(0), "1 · [ Начало здесь", false, f.small);
-        self.option(hdc, ED_B, &self.ed_mode_rect(1), "2 · Конец здесь ]", false, f.small);
-        self.option(hdc, ED_KEEP, &self.ed_mode_rect(2), "3 · Оставить кусок", !self.ed_cut, f.small);
-        self.option(hdc, ED_CUT, &self.ed_mode_rect(3), "…или вырезать его", self.ed_cut, f.small);
-        self.action_btn(hdc, ED_SAVE, &self.ed_mode_rect(4), if self.ed_busy { "Сохраняю…" } else { "4 · Сохранить" }, true);
+        let tr = self.ed_time_rect();
+        let mid = (tr.top + tr.bottom) / 2;
+        text(
+            hdc,
+            &format!("{} / {}", clipedit::fmt_time(self.ed_pos), clipedit::fmt_time(self.ed_dur)),
+            &rect(tr.left, tr.top, tr.right, mid + self.s(2)),
+            f.body_b,
+            INK(),
+            DT_LEFT | DT_BOTTOM | DT_SINGLELINE,
+        );
+        let cut = self.ed_a > 0 || self.ed_b < self.ed_dur;
+        let sel = if cut {
+            format!(
+                "останется {} – {} ({})",
+                clipedit::fmt_time(self.ed_a),
+                clipedit::fmt_time(self.ed_b),
+                clipedit::fmt_time((self.ed_b - self.ed_a).max(0))
+            )
+        } else {
+            "ещё не обрезано".to_string()
+        };
+        text(hdc, &sel, &rect(tr.left, mid + self.s(3), tr.right, tr.bottom), f.small, if cut { GREEN } else { INK3() }, DT_LEFT | DT_TOP | DT_SINGLELINE);
+        let mt = if montage::busy() { "✨ Монтирую…" } else { "✨ ИИ-монтаж" };
+        self.option(hdc, ED_AIMT, &self.ed_ai_rect(), mt, montage::busy(), f.body_b);
+        let sv = if self.ed_busy { "Сохраняю…" } else { "Сохранить обрезку" };
+        self.action_btn(hdc, ED_SAVE, &self.ed_save_rect(), sv, true);
         let (m, mc) = self.msg_color(
             &self.ed_msg,
-            "Как обрезать: «▶ Смотреть» или щёлкни по шкале → на нужном месте «[ Начало здесь», дальше → «Конец здесь ]». \
-             Зелёное попадёт в новый ролик. Оригинал не трогаю — новый файл ляжет рядом. Склеить несколько записей — \
-             квадратики в списке записей.",
+            "Тяни белые ручки по краям полосы — что между ними (зелёное), то и останется. Щёлкни по полосе — перемотка, \
+             по видео — пауза. «✨ ИИ-монтаж» — ИИ сам найдёт лучшие моменты и смонтирует. Оригинал не трогаю.",
         );
-        text(hdc, &m, &self.row(530, 48), f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        text(hdc, &m, &self.row(self.ed_bottom() - 34, 36), f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
     /// Страница Roblox внутри окна: профиль, игра и сервер.
@@ -5351,7 +5554,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if a.ed_drag {
                 a.ed_drag = false;
                 ReleaseCapture();
-                a.ed_seek_x(x_of(lp));
+                a.ed_drag_to(x_of(lp));
+                a.ed_grab = 0;
             }
             0
         }
@@ -5419,7 +5623,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 a.tracking = true;
             }
             if a.ed_drag {
-                a.ed_seek_x(x_of(lp));
+                a.ed_drag_to(x_of(lp));
             }
             let h = a.hit(x_of(lp), y_of(lp));
             if h != a.hover {
@@ -5464,8 +5668,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             if id == ED_BAR {
                 a.ed_drag = true;
+                a.ed_grab = a.ed_handle_at(x_of(lp));
                 SetCapture(hwnd);
-                a.ed_seek_x(x_of(lp));
+                a.ed_drag_to(x_of(lp));
             }
             if id != 0 {
                 a.on_click(id);
@@ -5722,6 +5927,10 @@ fn main() {
         }
         return;
     }
+    if args.len() >= 4 && args[1] == "--montage-test" {
+        montage::self_test(&args[2], &args[3]);
+        return;
+    }
     if args.len() >= 3 && args[1] == "--ai-test" {
         ai::self_test(&args[2]);
         return;
@@ -5881,6 +6090,7 @@ fn main() {
             rec_hk_fail: false,
             rec_sel: Vec::new(),
             rec_joining: false,
+            mt_files: Vec::new(),
             rec_win: 0,
             cap_target: 0,
             boot: std::time::Instant::now(),
@@ -5894,6 +6104,8 @@ fn main() {
             ed_img: None,
             ed_busy: false,
             ed_drag: false,
+            ed_grab: 0,
+            ed_full: std::time::Instant::now(),
             ed_msg: String::new(),
             settings,
             indicator: indicator::Indicator::new(hinst),

@@ -83,21 +83,21 @@ pub fn send(c: Cmd) {
     }
 }
 
-struct Opened {
+pub(crate) struct Opened {
     path: PathBuf,
-    file: StorageFile,
+    pub(crate) file: StorageFile,
     clip: MediaClip,
     comp: MediaComposition,
-    dur: i64,
-    w: u32,
-    h: u32,
+    pub(crate) dur: i64,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
 }
 
-fn hs(p: &Path) -> HSTRING {
+pub(crate) fn hs(p: &Path) -> HSTRING {
     HSTRING::from(p.to_string_lossy().as_ref())
 }
 
-fn open(p: &Path) -> windows::core::Result<Opened> {
+pub(crate) fn open(p: &Path) -> windows::core::Result<Opened> {
     let file = StorageFile::GetFileFromPathAsync(&hs(p))?.join()?;
     let clip = MediaClip::CreateFromFileAsync(&file)?.join()?;
     let dur = clip.OriginalDuration()?.Duration;
@@ -113,7 +113,7 @@ fn open(p: &Path) -> windows::core::Result<Opened> {
     Ok(Opened { path: p.to_path_buf(), file, clip, comp, dur, w, h })
 }
 
-fn thumb(o: &Opened, t: i64) -> windows::core::Result<Img> {
+pub(crate) fn thumb(o: &Opened, t: i64) -> windows::core::Result<Img> {
     // кадр шириной до 640 (для предпросмотра хватает)
     let tw = o.w.min(640) as i32;
     let th = ((o.h as i64 * tw as i64) / o.w.max(1) as i64).max(2) as i32;
@@ -207,7 +207,7 @@ fn join(paths: &[PathBuf]) -> Result<PathBuf, String> {
     render(&comp, out, &first)
 }
 
-fn render(comp: &MediaComposition, out: PathBuf, like: &StorageFile) -> Result<PathBuf, String> {
+pub(crate) fn render(comp: &MediaComposition, out: PathBuf, like: &StorageFile) -> Result<PathBuf, String> {
     std::fs::File::create(&out).map_err(|e| format!("Не получилось создать файл: {e}"))?;
     let res = (|| -> windows::core::Result<TranscodeFailureReason> {
         let of = StorageFile::GetFileFromPathAsync(&hs(&out))?.join()?;

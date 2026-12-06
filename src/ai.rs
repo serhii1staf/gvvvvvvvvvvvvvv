@@ -259,14 +259,18 @@ fn auto_model(p: &Provider, key: &str) -> Option<String> {
 }
 
 fn chat_once(url: &str, key: Option<&str>, model: &str, msgs: &serde_json::Value, long: bool) -> Result<String, String> {
+    chat_n(url, key, model, msgs, if long { 2500 } else { 900 }, 0.6)
+}
+
+fn chat_n(url: &str, key: Option<&str>, model: &str, msgs: &serde_json::Value, max_tokens: u32, temp: f32) -> Result<String, String> {
     let mut h = Vec::new();
     if let Some(k) = key {
         h.push(format!("Authorization: Bearer {}", k.trim()));
     }
     let mut body = serde_json::json!({
         "messages": msgs,
-        "temperature": 0.6,
-        "max_tokens": if long { 2500 } else { 900 },
+        "temperature": temp,
+        "max_tokens": max_tokens,
     });
     if !model.is_empty() {
         body["model"] = serde_json::Value::String(model.to_string());
@@ -370,6 +374,10 @@ fn system_prompt(context: &str, long: bool) -> String {
          - [[draw:описание на английском]] — нарисовать картинку (прицел, курсор, значок, арт) и сразу поставить \
          её своим прицелом; используй, когда просят нарисовать/сделать картинку. Описание — подробное, на \
          английском, для прицела: «centered, isolated on plain black background».\n\
+         - [[montage:идея пользователя своими словами]] — ИИ-монтаж: программа сама пересмотрит записи игры \
+         (вкладка «Запись»; отмеченные квадратиками, иначе последнюю), найдёт убийства, смерти и лучшие моменты \
+         и соберёт ролик с заголовком, переходами и подписями. Используй, когда просят смонтировать, сделать \
+         монтаж, нарезку, хайлайты, клип из записи.\n\
          Данные прямо сейчас (из программы):\n{context}"
     )
 }
@@ -433,6 +441,73 @@ fn keyless(msgs: &serde_json::Value, long: bool) -> Result<(String, String), Str
         }
     }
     Err(last)
+}
+
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut o = String::with_capacity(data.len() * 4 / 3 + 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        o.push(T[(n >> 18) as usize & 63] as char);
+        o.push(T[(n >> 12) as usize & 63] as char);
+        o.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        o.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    o
+}
+
+/// Модели, которые точно видят картинки, — если выбранная не видит.
+fn vision_model(p: &Provider) -> Option<&'static str> {
+    match p.name {
+        "Groq" => Some("meta-llama/llama-4-scout-17b-16e-instruct"),
+        "Gemini" => Some("gemini-2.0-flash"),
+        "OpenRouter" => Some("google/gemini-2.0-flash-exp:free"),
+        _ => None,
+    }
+}
+
+/// Запрос для ИИ-монтажа: своя инструкция, текст и (необязательно) кадры JPEG.
+/// Тот же провайдер/ключ, что в чате; без ключа — бесплатный сервер (с картинками умеет Pollinations).
+pub fn complete(cfg: &Cfg, system: &str, user: &str, images: &[Vec<u8>], max_tokens: u32) -> Result<String, String> {
+    let content = if images.is_empty() {
+        serde_json::Value::String(user.to_string())
+    } else {
+        let mut parts = vec![serde_json::json!({"type": "text", "text": user})];
+        for im in images {
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": {"url": format!("data:image/jpeg;base64,{}", b64(im))}
+            }));
+        }
+        serde_json::Value::Array(parts)
+    };
+    let msgs = serde_json::json!([
+        {"role": "system", "content": system},
+        {"role": "user", "content": content},
+    ]);
+    let pi = cfg.provider.min(PROVIDERS.len() - 1);
+    let p = &PROVIDERS[pi];
+    if pi != 0 && !cfg.key.trim().is_empty() {
+        let key = cfg.key.trim();
+        let model = if cfg.model.is_empty() {
+            auto_model(p, key).unwrap_or_else(|| p.prefer[0].to_string())
+        } else {
+            cfg.model.clone()
+        };
+        let r = chat_n(&format!("{}/chat/completions", p.base), Some(key), &model, &msgs, max_tokens, 0.3);
+        if r.is_err() && !images.is_empty() {
+            // выбранная модель может не понимать картинки — пробуем ту, что точно понимает
+            if let Some(vm) = vision_model(p).filter(|m| *m != model) {
+                return chat_n(&format!("{}/chat/completions", p.base), Some(key), vm, &msgs, max_tokens, 0.3);
+            }
+        }
+        return r;
+    }
+    let mut r = chat_n("https://text.pollinations.ai/openai", None, "openai", &msgs, max_tokens, 0.3);
+    if r.is_err() && images.is_empty() {
+        r = chat_n("https://ai.hackclub.com/chat/completions", None, "", &msgs, max_tokens, 0.3);
+    }
+    r
 }
 
 /// «Проверить»: короткий вопрос — работает ли ключ и модель, и за сколько.
@@ -583,6 +658,11 @@ fn split_actions(t: &str) -> (String, Vec<String>) {
                 let id = id.trim().to_string();
                 if ACTION_LIST.iter().any(|(a, _)| *a == id) && !acts.contains(&id) {
                     acts.push(id);
+                }
+            } else if cmd.starts_with("montage:") {
+                let p = raw[8..].trim();
+                if !acts.iter().any(|a: &String| a.starts_with("montage:")) {
+                    acts.push(format!("montage:{p}"));
                 }
             } else if cmd.starts_with("draw:") {
                 let p = raw[5..].trim();

@@ -688,10 +688,26 @@ jobs:
               ClickApp 640 415                             # запись в списке → редактор
               Start-Sleep -Seconds 5
               Alive "открыть редактор"
+              # обрезка: тянем левую ручку вправо, правую — влево
+              function DragApp($x1, $y1, $x2) {
+                GameBack
+                [W]::SetForegroundWindow($h) | Out-Null; Start-Sleep -Milliseconds 250
+                $a = AppPt $x1 $y1; $b = AppPt $x2 $y1
+                [W]::SetCursorPos($a.X, $a.Y) | Out-Null; Start-Sleep -Milliseconds 120
+                [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 120
+                for ($k = 1; $k -le 12; $k++) {
+                  [W]::SetCursorPos([int]($a.X + ($b.X - $a.X) * $k / 12), $a.Y) | Out-Null; Start-Sleep -Milliseconds 30
+                }
+                [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 400
+              }
+              DragApp 272 524 475
+              DragApp 948 524 850
+              Start-Sleep -Milliseconds 800
+              Alive "ручки обрезки"
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-editor.png"
-              ClickApp 609 462                             # «▶ Смотреть» — встроенный плеер
-              Start-Sleep -Milliseconds 2500
+              ClickApp 290 579                             # «▶» — встроенный плеер
+              Start-Sleep -Milliseconds 1200
               Alive "плеер"
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-player.png"
@@ -700,17 +716,33 @@ jobs:
                 $pl = (Get-Content $tr | Where-Object { $_ -like 'player:*' }) -join ' | '
                 Write-Host "::warning::Плеер (диагностика): $pl"
               }
-              ClickApp 609 462                             # пауза
+              ClickApp 290 579                             # пауза
               Start-Sleep -Milliseconds 400
-              ClickApp 889 505                             # «4 · Сохранить»
+              ClickApp 853 579                             # «Сохранить обрезку»
               for ($k = 0; $k -lt 25 -and -not (Get-ChildItem $vd -Filter '*монтаж*.mp4' -ErrorAction SilentlyContinue); $k++) { Start-Sleep -Seconds 1 }
               Start-Sleep -Seconds 2
               Alive "сохранить монтаж"
               $ed = Get-ChildItem $vd -Filter '*монтаж*.mp4' -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($ed) { Write-Host "::notice::Редактор сохранил: $($ed.Name) $($ed.Length) байт" } else { Write-Host "::warning::Редактор не сохранил файл" }
+              if ($ed) { Write-Host "::warning::Редактор сохранил: $($ed.Name) $($ed.Length) байт" } else { Write-Host "::warning::Редактор не сохранил файл" }
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-editor-saved.png"
-              ClickApp 883 104                             # «← К записям»
+              # ИИ-монтаж целиком: кадры → ИИ без ключа → план → ролик
+              $mt = Start-Process target\release\AutoClicker.exe -ArgumentList @('--montage-test', ('"' + $mp4.FullName + '"'), 'montage-test.txt') -PassThru
+              if (-not $mt.WaitForExit(420000)) { Stop-Process -Id $mt.Id -Force -ErrorAction SilentlyContinue; Write-Host "::warning::ИИ-монтаж: не уложился в 7 минут" }
+              if (Test-Path montage-test.txt) { Write-Host "::warning::ИИ-монтаж (тест): $((Get-Content montage-test.txt -Raw).Substring(0, [Math]::Min(1500, (Get-Content montage-test.txt -Raw).Length)))" } else { Write-Host "::warning::ИИ-монтаж ничего не записал" }
+              ClickApp 883 104                             # «← К записям» (список обновится)
+              Start-Sleep -Seconds 1
+              $mfile = Get-ChildItem $vd -Filter 'ИИ-монтаж*.mp4' -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($mfile) {
+                ClickApp 640 415                           # свежий ИИ-монтаж — первый в списке
+                Start-Sleep -Seconds 4
+                ClickApp 290 579                           # смотреть: заставка
+                Start-Sleep -Milliseconds 900
+                [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+                AppShot "docs/screenshot-montage.png"
+                ClickApp 290 579
+                ClickApp 883 104
+              }
             } else { Write-Host "::warning::Запись F7 не появилась (на раннере может не быть видеокодировщика)" }
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-record.png"

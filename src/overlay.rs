@@ -5,41 +5,38 @@
 //! не попадают: Windows пишет только окно игры.
 
 use std::cell::RefCell;
-use std::ptr::null_mut;
-use std::time::Instant;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, POINT, RECT, SIZE};
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::{self, Img};
 
 const RED: u32 = 0x0028_2BE6; // COLORREF: B<<16 | G<<8 | R  (R=230, G=43, B=40)
-const TIMER_ANIM: usize = 1;
 /// скриншот: появление, показ, уход (мс)
 const T_IN: f32 = 260.0;
 const T_HOLD: f32 = 2100.0;
-const T_OUT: f32 = 380.0;
+const T_OUT: f32 = 420.0;
+
+/// номер последней всплывашки: новая гасит старую
+static TOAST_GEN: AtomicU32 = AtomicU32::new(0);
 
 struct State {
     hinst: HINSTANCE,
     edges: [HWND; 4],
     pill: HWND,
-    toast: HWND,
     /// окно игры, которое пишем (0 — запись не идёт)
     game: isize,
     pill_text: String,
     pill_font: HFONT,
     shown: bool,
     last_rect: RECT,
-    /// карточка скриншота (premultiplied BGRA) и когда начали показ
-    card: Vec<u32>,
-    card_w: i32,
-    card_h: i32,
-    toast_t0: Option<Instant>,
-    /// рабочая область монитора (без панели задач), куда садится карточка
-    work: RECT,
 }
 
 thread_local! {
@@ -49,10 +46,6 @@ thread_local! {
 unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
     match m {
         WM_NCHITTEST => return HTTRANSPARENT as isize,
-        WM_TIMER if w == TIMER_ANIM => {
-            animate();
-            return 0;
-        }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let dc = BeginPaint(h, &mut ps);
@@ -114,23 +107,16 @@ pub unsafe fn init(hinst: HINSTANCE) {
     }
     let pill = make(hinst, &cls, WS_EX_LAYERED);
     SetLayeredWindowAttributes(pill, 0, 235, LWA_ALPHA);
-    let toast = make(hinst, &cls, WS_EX_LAYERED);
     ST.with(|s| {
         *s.borrow_mut() = Some(State {
             hinst,
             edges,
             pill,
-            toast,
             game: 0,
             pill_text: String::new(),
             pill_font: null_mut(),
             shown: false,
             last_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-            card: Vec::new(),
-            card_w: 0,
-            card_h: 0,
-            toast_t0: None,
-            work: RECT { left: 0, top: 0, right: 0, bottom: 0 },
         })
     });
 }
@@ -241,24 +227,26 @@ pub fn tick(enabled: bool, secs: u64, ticks: u32) {
 }
 
 /// Показать всплывашку скриншота. `near` — окно игры (на каком мониторе показывать).
+/// Всплывашка скриншота. Живёт в своём потоке и рисуется в такт экрану (DwmFlush),
+/// поэтому не дёргается, даже когда главное окно или игра заняты.
 pub fn toast(img: &Img, near: isize) {
     if img.w <= 0 || img.h <= 0 {
         return;
     }
-    with(|st| unsafe {
+    let Some(hinst) = with(|st| st.hinst as isize) else { return };
+    unsafe {
         let anchor = if near != 0 { near as HWND } else { GetForegroundWindow() };
         let mon = MonitorFromWindow(anchor, MONITOR_DEFAULTTOPRIMARY);
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(mon, &mut mi);
         // в полноэкранной игре панели задач не видно — садимся к краю монитора
-        st.work = if GetForegroundWindow() == anchor && covers(anchor, &mi.rcMonitor) { mi.rcMonitor } else { mi.rcWork };
+        let work = if GetForegroundWindow() == anchor && covers(anchor, &mi.rcMonitor) { mi.rcMonitor } else { mi.rcWork };
         let k = if anchor.is_null() { 1.0 } else { dpi_k(anchor) };
-        build_card(st, img, k);
-        st.toast_t0 = Some(Instant::now());
-        SetTimer(st.toast, TIMER_ANIM, 15, None);
-    });
-    animate();
+        let Some((card, w, h)) = build_card(img, k) else { return };
+        let gen = TOAST_GEN.fetch_add(1, Relaxed) + 1;
+        std::thread::spawn(move || run_toast(hinst, card, w, h, work, k, gen));
+    }
 }
 
 unsafe fn covers(h: HWND, mon: &RECT) -> bool {
@@ -267,8 +255,8 @@ unsafe fn covers(h: HWND, mon: &RECT) -> bool {
     r.left <= mon.left && r.top <= mon.top && r.right >= mon.right && r.bottom >= mon.bottom
 }
 
-/// Карточка: фото в белой рамке со скруглёнными углами и подписью снизу.
-unsafe fn build_card(st: &mut State, img: &Img, k: f32) {
+/// Карточка: фото в белой рамке со скруглёнными углами и подписью снизу (premultiplied BGRA).
+unsafe fn build_card(img: &Img, k: f32) -> Option<(Vec<u32>, i32, i32)> {
     let tw = (300.0 * k) as i32;
     let small = img.fit(tw, (190.0 * k) as i32);
     let b = (5.0 * k).round() as i32;
@@ -288,7 +276,7 @@ unsafe fn build_card(st: &mut State, img: &Img, k: f32) {
     if bmp.is_null() || bits.is_null() {
         DeleteDC(mem);
         ReleaseDC(null_mut(), screen);
-        return;
+        return None;
     }
     let old = SelectObject(mem, bmp);
     gfx::fill(mem, &RECT { left: 0, top: 0, right: w, bottom: h }, 0x00FF_FFFF);
@@ -307,7 +295,7 @@ unsafe fn build_card(st: &mut State, img: &Img, k: f32) {
         }
     }
     // непрозрачно + скруглённые углы (сглаженные), premultiplied
-    let rad = (10.0 * k) as f32;
+    let rad = 10.0 * k;
     for y in 0..h {
         for x in 0..w {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -322,63 +310,109 @@ unsafe fn build_card(st: &mut State, img: &Img, k: f32) {
             buf[i] = ai << 24 | (r * ai / 255) << 16 | (g * ai / 255) << 8 | (bl * ai / 255);
         }
     }
-    st.card = buf.to_vec();
-    st.card_w = w;
-    st.card_h = h;
+    let out = buf.to_vec();
     SelectObject(mem, old);
     DeleteObject(bmp);
     DeleteDC(mem);
     ReleaseDC(null_mut(), screen);
+    Some((out, w, h))
 }
 
 fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
-fn ease_in(t: f32) -> f32 {
-    t * t * t
+/// плавно разгоняется и плавно доезжает — без рывка в конце
+fn ease_in_out(t: f32) -> f32 {
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
 }
 
-/// Кадр анимации всплывашки (таймер 15 мс).
-fn animate() {
-    with(|st| unsafe {
-        let Some(t0) = st.toast_t0 else { return };
-        let ms = t0.elapsed().as_secs_f32() * 1000.0;
-        let (w, h) = (st.card_w, st.card_h);
-        if w <= 0 || ms > T_IN + T_HOLD + T_OUT {
-            KillTimer(st.toast, TIMER_ANIM);
-            ShowWindow(st.toast, SW_HIDE);
-            st.toast_t0 = None;
-            return;
-        }
-        let m = (18.0 * dpi_k(st.toast)) as i32;
-        // появление: крупнее и прозрачнее → на место; уход: вниз за край экрана
-        let (scale, alpha, dy) = if ms < T_IN {
-            let e = ease_out(ms / T_IN);
-            (1.45 - 0.45 * e, e, 0.0)
-        } else if ms < T_IN + T_HOLD {
-            (1.0, 1.0, 0.0)
-        } else {
-            let e = ease_in((ms - T_IN - T_HOLD) / T_OUT);
-            (1.0, 1.0 - e, e * (h + m + 10) as f32)
-        };
-        let (dw, dh) = (((w as f32) * scale) as i32, ((h as f32) * scale) as i32);
-        let px: Vec<u32> = if dw == w && dh == h {
-            st.card.clone()
-        } else {
-            let mut v = vec![0u32; (dw * dh) as usize];
-            for y in 0..dh {
-                let sy = (y * h / dh.max(1)).min(h - 1);
-                for x in 0..dw {
-                    let sx = (x * w / dw.max(1)).min(w - 1);
-                    v[(y * dw + x) as usize] = st.card[(sy * w + sx) as usize];
-                }
+/// Сглаженное (билинейное) уменьшение/увеличение premultiplied-картинки.
+fn resample(src: &[u32], w: i32, h: i32, dw: i32, dh: i32) -> Vec<u32> {
+    let mut v = vec![0u32; (dw * dh) as usize];
+    let (kx, ky) = (w as f32 / dw as f32, h as f32 / dh as f32);
+    for y in 0..dh {
+        let fy = ((y as f32 + 0.5) * ky - 0.5).clamp(0.0, (h - 1) as f32);
+        let (y0, ty) = (fy as i32, fy.fract());
+        let y1 = (y0 + 1).min(h - 1);
+        for x in 0..dw {
+            let fx = ((x as f32 + 0.5) * kx - 0.5).clamp(0.0, (w - 1) as f32);
+            let (x0, tx) = (fx as i32, fx.fract());
+            let x1 = (x0 + 1).min(w - 1);
+            let p = |xx: i32, yy: i32| src[(yy * w + xx) as usize];
+            let (a, b, c, d) = (p(x0, y0), p(x1, y0), p(x0, y1), p(x1, y1));
+            let mut out = 0u32;
+            for sh in [0u32, 8, 16, 24] {
+                let ch = |q: u32| ((q >> sh) & 0xFF) as f32;
+                let top = ch(a) + (ch(b) - ch(a)) * tx;
+                let bot = ch(c) + (ch(d) - ch(c)) * tx;
+                out |= ((top + (bot - top) * ty).round() as u32).min(255) << sh;
             }
-            v
-        };
-        let x = st.work.right - m - dw;
-        let y = st.work.bottom - m - dh + dy as i32;
-        push(st.toast, &px, dw, dh, x, y, (alpha * 255.0) as u8);
-    });
+            v[(y * dw + x) as usize] = out;
+        }
+    }
+    v
+}
+
+/// Поток всплывашки: своё окно, кадры в такт экрану, потом окно закрывается.
+unsafe fn run_toast(hinst: isize, card: Vec<u32>, w: i32, h: i32, work: RECT, k: f32, gen: u32) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    let cls = gfx::wide("AutoClickerRecOverlay");
+    let hwnd = make(hinst as HINSTANCE, &cls, WS_EX_LAYERED);
+    if hwnd.is_null() {
+        return;
+    }
+    let m = (18.0 * k) as i32;
+    let (x0, y0) = (work.right - m - w, work.bottom - m - h);
+    let t0 = Instant::now();
+    let mut placed = false;
+    loop {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        if ms > T_IN + T_HOLD + T_OUT || TOAST_GEN.load(Relaxed) != gen {
+            break;
+        }
+        if ms < T_IN {
+            // появление: крупнее и прозрачнее → садится в угол
+            let e = ease_out(ms / T_IN);
+            let sc = 1.45 - 0.45 * e;
+            let (dw, dh) = (((w as f32) * sc) as i32, ((h as f32) * sc) as i32);
+            let px = resample(&card, w, h, dw, dh);
+            push(hwnd, &px, dw, dh, work.right - m - dw, work.bottom - m - dh, (e * 255.0) as u8);
+        } else if !placed {
+            push(hwnd, &card, w, h, x0, y0, 255);
+            placed = true;
+        } else if ms < T_IN + T_HOLD {
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        } else {
+            // уход: картинка та же, окно только едет вниз и тает — ничего не перерисовываем
+            let t = ((ms - T_IN - T_HOLD) / T_OUT).clamp(0.0, 1.0);
+            let e = ease_in_out(t);
+            let dy = (e * (h + m + 12) as f32).round() as i32;
+            let alpha = (1.0 - ((t - 0.45) / 0.55).clamp(0.0, 1.0)).powf(1.4);
+            let dst = POINT { x: x0, y: y0 + dy };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: (alpha * 255.0) as u8,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(hwnd, null_mut(), &dst, null(), null_mut(), null(), 0, &blend, ULW_ALPHA);
+        }
+        // ждём следующий кадр экрана (60/144 Гц) — движение ровное
+        if DwmFlush() < 0 {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+    DestroyWindow(hwnd);
 }
 
 unsafe fn push(hwnd: HWND, px: &[u32], w: i32, h: i32, x: i32, y: i32, alpha: u8) {
@@ -411,7 +445,9 @@ unsafe fn push(hwnd: HWND, px: &[u32], w: i32, h: i32, x: i32, y: i32, alpha: u8
     }
     DeleteDC(mem);
     ReleaseDC(null_mut(), screen);
-    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if IsWindowVisible(hwnd) == 0 {
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
 }
 
 #[allow(dead_code)]
