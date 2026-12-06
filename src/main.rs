@@ -1851,7 +1851,7 @@ impl App {
         let msg = match res {
             Ok(_) => {
                 self.settings.tex.retain(|(m, _)| *m != id);
-                self.settings.tex.push((id, src.clone()));
+                self.settings.tex.push((id.clone(), src.clone()));
                 self.save();
                 self.tiles.borrow_mut().retain(|(k, _, _)| !k.starts_with("f:"));
                 let failed = rbxtex::failed_roots(&id);
