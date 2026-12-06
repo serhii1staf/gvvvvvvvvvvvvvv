@@ -606,6 +606,12 @@ pub fn report() -> String {
             i.my_ping, i.server_ping, i.server_players, i.server_max
         );
     }
+    let _ = writeln!(
+        o,
+        "\r\nТекстуры и звуки (графика в самом Roblox: {}):\r{}",
+        crate::rbxset::saved_quality().map_or("не знаю".to_string(), |q| if q == 0 { "авто".into() } else { format!("{q} из 10") }),
+        crate::rbxtex::diag()
+    );
     let _ = writeln!(o, "\r\nПроцессы Roblox / лаунчеров:\r");
     let procs = crate::boost::roblox_launches();
     if procs.is_empty() {

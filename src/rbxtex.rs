@@ -5,10 +5,13 @@
 //!
 //! Что лежит на ПК у нового Roblox: текстура пластика, шипов на блоках, небо по умолчанию и
 //! стандартные звуки персонажа. Металл, дерево и другие материалы новый Roblox скачивает
-//! со своих серверов — их файлов на ПК нет (если в старой версии они есть — тоже покажем).
+//! со своих серверов, но сначала смотрит в свою папку: если там лежит
+//! `PlatformContent\pc\textures\<материал>\diffuse.dds`, берёт его (так работают паки вроде
+//! «Rivals Dark») — такие файлы программа создаёт сама.
 //!
 //! Безопасность: перед первой заменой оригинал копируется рядом (`.autoclicker-orig`),
-//! «Родная»/«Родной» и «Вернуть всё как было» кладут его обратно.
+//! «Родная»/«Родной» и «Вернуть всё как было» кладут его обратно. Файл, которого у Roblox не
+//! было, помечается (`.autoclicker-new`) и при возврате просто удаляется.
 
 use std::path::{Path, PathBuf};
 
@@ -17,11 +20,15 @@ use crate::gfx::Img;
 const ORIG: &str = ".autoclicker-orig";
 /// Метка в папке Modifications лаунчеров (Bloxstrap и т.п.), что файл положили мы.
 const MARK: &str = ".autoclicker";
+/// Метка «этого файла у Roblox не было — его создали мы» (при возврате файл удаляется).
+const NEW: &str = ".autoclicker-new";
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     /// текстура DDS (пишем DDS того же размера)
     Dds,
+    /// материал: файла на ПК может не быть — тогда создаём свой DDS 512×512
+    Mat,
     /// небо: 6 граней (DDS — пишем DDS, иначе PNG — Roblox берёт и его)
     Sky,
     /// звук персонажа (mp3/ogg/wav — Roblox узнаёт формат по содержимому)
@@ -36,15 +43,15 @@ pub struct Target {
     pub kind: Kind,
 }
 
+macro_rules! tex {
+    ($id:literal) => {
+        concat!("PlatformContent\\pc\\textures\\", $id, "\\diffuse.dds")
+    };
+}
+
 macro_rules! mat {
-    ($id:literal, $name:literal) => {
-        Target {
-            id: $id,
-            name: $name,
-            hint: "Старый материал Roblox: меняется везде, где он есть (детали, стены, оружие из него).",
-            files: &[concat!("PlatformContent\\pc\\textures\\", $id, "\\diffuse.dds")],
-            kind: Kind::Dds,
-        }
+    ($id:literal, $name:literal, $hint:literal) => {
+        Target { id: $id, name: $name, hint: $hint, files: &[tex!($id)], kind: Kind::Mat }
     };
 }
 
@@ -53,7 +60,7 @@ pub const TARGETS: &[Target] = &[
     Target {
         id: "plastic",
         name: "Пластик",
-        hint: "Самый частый материал Roblox: блоки, стены, машины и оружие из пластика во всех играх.",
+        hint: "Материал Plastic (зернистый): блоки, стены, оружие из него. SmoothPlastic (гладкий) не меняется — у него нет текстуры.",
         files: &["PlatformContent\\pc\\textures\\plastic\\diffuse.dds"],
         kind: Kind::Dds,
     },
@@ -67,7 +74,7 @@ pub const TARGETS: &[Target] = &[
     Target {
         id: "sky",
         name: "Небо",
-        hint: "Небо по умолчанию — в играх, где автор не поставил своё небо.",
+        hint: "Стандартное небо — только в играх без своего неба (Crossroads, обычный Baseplate). В шутерах вроде MWT небо своё — оно не меняется.",
         files: &[
             "PlatformContent\\pc\\textures\\sky\\sky512_bk.tex",
             "PlatformContent\\pc\\textures\\sky\\sky512_dn.tex",
@@ -78,20 +85,32 @@ pub const TARGETS: &[Target] = &[
         ],
         kind: Kind::Sky,
     },
-    mat!("metal", "Металл"),
-    mat!("wood", "Дерево"),
-    mat!("woodplanks", "Доски"),
-    mat!("diamondplate", "Рифлёный металл"),
-    mat!("rust", "Ржавчина"),
-    mat!("aluminum", "Фольга"),
-    mat!("concrete", "Бетон"),
-    mat!("brick", "Кирпич"),
-    mat!("granite", "Гранит"),
-    mat!("marble", "Мрамор"),
-    mat!("fabric", "Ткань"),
-    mat!("grass", "Трава"),
-    mat!("sand", "Песок"),
-    mat!("ice", "Лёд"),
+    mat!("metal", "Металл", "Материал Metal: машины, оружие, заборы, двери. Работает в любой игре, где автор не поставил свою текстуру."),
+    mat!("wood", "Дерево", "Материал Wood: ящики, мебель, деревья. Работает в любой игре, где автор не поставил свою текстуру."),
+    mat!("concrete", "Бетон", "Материал Concrete: стены, дороги, бункеры. Работает в любой игре, где автор не поставил свою текстуру."),
+    mat!("brick", "Кирпич", "Материал Brick: дома и стены. Работает в любой игре, где автор не поставил свою текстуру."),
+    Target {
+        id: "rest",
+        name: "Остальные",
+        hint: "Сразу все остальные материалы: доски, ржавчина, фольга, рифлёный металл, гранит, мрамор, булыжник, сланец, галька, ткань, трава, песок, лёд, стекло.",
+        files: &[
+            tex!("woodplanks"),
+            tex!("rust"),
+            tex!("aluminum"),
+            tex!("diamondplate"),
+            tex!("granite"),
+            tex!("marble"),
+            tex!("cobblestone"),
+            tex!("slate"),
+            tex!("pebble"),
+            tex!("fabric"),
+            tex!("grass"),
+            tex!("sand"),
+            tex!("ice"),
+            tex!("glass"),
+        ],
+        kind: Kind::Mat,
+    },
     Target {
         id: "s_death",
         name: "Смерть",
@@ -129,9 +148,33 @@ pub fn known(id: &str) -> bool {
 }
 
 fn orig_of(p: &Path) -> PathBuf {
+    with_suffix(p, ORIG)
+}
+
+fn new_of(p: &Path) -> PathBuf {
+    with_suffix(p, NEW)
+}
+
+fn with_suffix(p: &Path, suf: &str) -> PathBuf {
     let mut s = p.as_os_str().to_os_string();
-    s.push(ORIG);
+    s.push(suf);
     PathBuf::from(s)
+}
+
+/// Образец для материала, которого на ПК нет: заголовок DDS DXT1 512×512, 10 мип-уровней.
+fn mat_template() -> Vec<u8> {
+    let mut h = vec![0u8; 128];
+    h[0..4].copy_from_slice(b"DDS ");
+    for (i, v) in [(4usize, 124u32), (12, 512), (16, 512), (28, 10)] {
+        h[i..i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    h[84..88].copy_from_slice(b"DXT1");
+    h
+}
+
+/// Папка с текстурами есть — значит, материал можно положить (даже если его файла нет).
+fn can_create(t: &Target, root: &Path) -> bool {
+    t.kind == Kind::Mat && root.join("PlatformContent").join("pc").join("textures").is_dir()
 }
 
 /// Папки всех установленных версий Roblox (у самого Roblox и у Bloxstrap/Fishstrap).
@@ -145,17 +188,25 @@ pub fn roots() -> Vec<PathBuf> {
 
 /// Есть ли файлы этой цели хоть в одной версии.
 pub fn available(t: &Target, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|r| t.files.iter().any(|f| r.join(f).is_file()))
+    roots.iter().any(|r| can_create(t, r) || t.files.iter().any(|f| r.join(f).is_file()))
 }
 
 /// Подпись в заголовке DDS (поле «reserved»), чтобы узнавать свои файлы.
-const SIG: &[u8; 4] = b"ACLK";
+const SIG: &[u8; 4] = b"ACL2";
+/// Подпись файлов 2.9.0–2.9.1 (картинка растягивалась на весь столбик) — такие ставим заново.
+const OLD_SIG: &[u8; 4] = b"ACLK";
+
+fn has_old_sig(p: &Path) -> bool {
+    use std::io::Read;
+    let mut b = [0u8; 36];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b[0..4] == b"DDS " && &b[32..36] == OLD_SIG
+}
 
 /// Это наш файл (а не родной Roblox)? Наш DDS — по подписи; любой — если совпадает с копией
 /// в папке модов лаунчера (лаунчер сам кладёт её в новую версию Roblox).
 fn is_ours(p: &Path, rel: &str) -> bool {
     let Ok(b) = std::fs::read(p) else { return false };
-    if b.len() >= 36 && &b[0..4] == b"DDS " && &b[32..36] == SIG {
+    if b.len() >= 36 && &b[0..4] == b"DDS " && (&b[32..36] == SIG || &b[32..36] == OLD_SIG) {
         return true;
     }
     crate::game::mod_dirs().iter().any(|md| {
@@ -170,7 +221,10 @@ pub fn missing(id: &str) -> bool {
     roots().iter().any(|r| {
         t.files.iter().any(|f| {
             let p = r.join(f);
-            p.is_file() && !orig_of(&p).exists() && !is_ours(&p, f)
+            if !p.is_file() {
+                return can_create(t, r);
+            }
+            (!orig_of(&p).exists() && !new_of(&p).exists() && !is_ours(&p, f)) || has_old_sig(&p)
         })
     })
 }
@@ -187,26 +241,37 @@ fn replace_all(t: &Target, make: &dyn Fn(&[u8]) -> Result<Vec<u8>, String>) -> R
     for r in &roots {
         for f in t.files {
             let p = r.join(f);
-            if !p.is_file() {
-                continue;
-            }
             let o = orig_of(&p);
-            let sample = if o.exists() {
-                o.clone()
-            } else if is_ours(&p, f) {
-                p.clone()
-            } else {
-                if let Err(e) = std::fs::copy(&p, &o) {
-                    last = format!("не получилось сохранить оригинал: {e}");
+            let created = new_of(&p);
+            let orig = if !p.is_file() || created.exists() {
+                // у Roblox такого файла нет — создаём свой и помечаем, что он наш
+                if !can_create(t, r) {
                     continue;
                 }
-                o.clone()
-            };
-            let orig = match std::fs::read(&sample) {
-                Ok(b) => b,
-                Err(e) => {
-                    last = e.to_string();
+                let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+                if std::fs::create_dir_all(&dir).is_err() || std::fs::write(&created, b"AutoClicker").is_err() {
+                    last = "Windows не дала создать файл в папке Roblox".into();
                     continue;
+                }
+                mat_template()
+            } else {
+                let sample = if o.exists() {
+                    o.clone()
+                } else if is_ours(&p, f) {
+                    p.clone()
+                } else {
+                    if let Err(e) = std::fs::copy(&p, &o) {
+                        last = format!("не получилось сохранить оригинал: {e}");
+                        continue;
+                    }
+                    o.clone()
+                };
+                match std::fs::read(&sample) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        last = e.to_string();
+                        continue;
+                    }
                 }
             };
             let bytes = match make(&orig) {
@@ -301,6 +366,12 @@ fn png_full(img: &Img) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// DDS-файл → PNG (верхний уровень), для проверки в CI.
+pub fn dds_png(path: &str) -> Option<Vec<u8>> {
+    let img = decode_dds(&std::fs::read(path).ok()?)?;
+    png_full(&img)
+}
+
 /// Тишина: WAV 0,2 с (Roblox узнаёт формат по содержимому файла).
 fn silent_wav() -> Vec<u8> {
     let n: u32 = 4410;
@@ -331,6 +402,16 @@ pub fn restore(id: &str) {
             if o.exists() && std::fs::copy(&o, &p).is_ok() {
                 let _ = std::fs::remove_file(&o);
             }
+            let n = new_of(&p);
+            if n.exists() {
+                // файла у Roblox не было — убираем наш (и пустую папку материала)
+                if !p.exists() || std::fs::remove_file(&p).is_ok() {
+                    let _ = std::fs::remove_file(&n);
+                    if let Some(d) = p.parent() {
+                        let _ = std::fs::remove_dir(d);
+                    }
+                }
+            }
         }
     }
     for md in crate::game::mod_dirs() {
@@ -345,6 +426,57 @@ pub fn restore(id: &str) {
             }
         }
     }
+}
+
+/// Для отчёта: что лежит в каждой версии Roblox (родное / наше / сохранён ли оригинал).
+pub fn diag() -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    let roots = roots();
+    if roots.is_empty() {
+        let _ = writeln!(o, "  версий Roblox не найдено\r");
+    }
+    for r in &roots {
+        let _ = writeln!(o, "  {}\r", r.display());
+        if let Ok(j) = std::fs::read_to_string(r.join("ClientSettings").join("ClientAppSettings.json")) {
+            let pick: Vec<String> = ["DFIntDebugFRMQualityLevelOverride", "DFIntTextureQualityOverride"]
+                .iter()
+                .filter_map(|k| {
+                    let i = j.find(k)? + k.len();
+                    let v: String = j[i..].chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+                    Some(format!("{k}={v}"))
+                })
+                .collect();
+            let _ = writeln!(o, "    флаги графики: {}\r", if pick.is_empty() { "нет".to_string() } else { pick.join(", ") });
+        }
+        for t in TARGETS {
+            for f in t.files.iter().take(1) {
+                let p = r.join(f);
+                if !p.is_file() {
+                    if t.kind == Kind::Mat {
+                        let _ = writeln!(o, "    {}: файла нет (Roblox качает с сервера), можно положить: {}\r", t.name, can_create(t, r));
+                    }
+                    continue;
+                }
+                let b = std::fs::read(&p).unwrap_or_default();
+                let head = if b.len() >= 128 && &b[0..4] == b"DDS " {
+                    format!("DDS {}×{} {}", u32_at(&b, 16), u32_at(&b, 12), String::from_utf8_lossy(&b[84..88]))
+                } else {
+                    String::from_utf8_lossy(&b[..b.len().min(4)]).to_string()
+                };
+                let ours = is_ours(&p, f);
+                let _ = writeln!(
+                    o,
+                    "    {}: {} КБ, {head}, {}, оригинал сохранён: {}\r",
+                    t.name,
+                    b.len() / 1024,
+                    if new_of(&p).exists() { "НАШ файл (у Roblox его не было)" } else if ours { "НАШ файл" } else { "родной Roblox" },
+                    orig_of(&p).exists()
+                );
+            }
+        }
+    }
+    o
 }
 
 pub fn restore_all() {
@@ -605,7 +737,24 @@ fn build_dds(orig: &[u8], img: &Img) -> Result<Vec<u8>, String> {
     hdr[84..88].copy_from_slice(if d.bc1 { b"DXT1" } else { b"DXT5" });
     put(&mut hdr, 108, 0x1000 | if d.mips > 1 { 0x400008 } else { 0 });
     out.extend_from_slice(&hdr);
-    let base = cover(img, d.w as i32, d.h as i32);
+    // У нового Roblox текстура пластика — столбик из 16 квадратов 128×128 (для «плитки Ванга»).
+    // Растягивать картинку на весь столбик нельзя — кладём её целиком в каждый квадрат.
+    let (w, h) = (d.w as i32, d.h as i32);
+    let base = if h > w && h % w == 0 {
+        let sq = cover(img, w, w);
+        Img { w, h, px: (0..h / w).flat_map(|_| sq.px.iter().copied()).collect() }
+    } else if w > h && w % h == 0 {
+        let sq = cover(img, h, h);
+        let mut px = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for _ in 0..w / h {
+                px.extend_from_slice(&sq.px[(y * h) as usize..((y + 1) * h) as usize]);
+            }
+        }
+        Img { w, h, px }
+    } else {
+        cover(img, w, h)
+    };
     for m in 0..d.mips {
         let (mw, mh) = ((d.w >> m).max(1) as i32, (d.h >> m).max(1) as i32);
         let lvl = if m == 0 { base.clone() } else { cover(&base, mw, mh) };

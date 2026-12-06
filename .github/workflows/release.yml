@@ -91,13 +91,13 @@ jobs:
           New-Item -ItemType Directory -Force (Join-Path $rbv 'ClientSettings') | Out-Null
           Copy-Item C:\Windows\System32\PING.EXE (Join-Path $rbv 'RobloxPlayerBeta.exe')
           $rbjson = Join-Path $rbv 'ClientSettings\ClientAppSettings.json'
-          # текстура пластика, как у Roblox: DDS DXT1 512×512, 10 мип-уровней; звук смерти
+          # текстура пластика, как у настоящего Roblox: DDS DXT1 128×2048 (столбик из 16 квадратов), 12 мип-уровней; звук смерти
           $texd = Join-Path $rbv 'PlatformContent\pc\textures\plastic'
           New-Item -ItemType Directory -Force $texd | Out-Null
           $dds = Join-Path $texd 'diffuse.dds'
-          $db = New-Object byte[] (128 + 174776)
+          $db = New-Object byte[] (128 + 174856)
           [Text.Encoding]::ASCII.GetBytes('DDS ').CopyTo($db, 0)
-          foreach ($kv in @(@(4, 124), @(8, 0xA1007), @(12, 512), @(16, 512), @(20, 131072), @(28, 10), @(76, 32), @(80, 4), @(108, 0x401008))) {
+          foreach ($kv in @(@(4, 124), @(8, 0xA1007), @(12, 2048), @(16, 128), @(20, 131072), @(28, 12), @(76, 32), @(80, 4), @(108, 0x401008))) {
             [BitConverter]::GetBytes([int]$kv[1]).CopyTo($db, $kv[0])
           }
           [Text.Encoding]::ASCII.GetBytes('DXT1').CopyTo($db, 84)
@@ -107,6 +107,27 @@ jobs:
           New-Item -ItemType Directory -Force $sndd | Out-Null
           $oof = Join-Path $sndd 'oof.ogg'
           [IO.File]::WriteAllBytes($oof, [byte[]](@(0x4F, 0x67, 0x67, 0x53) + (1..400 | ForEach-Object { 7 })))
+          # настоящие файлы текстур и звуков текущей версии Roblox (с сервера Roblox) — поверх тестовых
+          try {
+            $rv = (Invoke-RestMethod 'https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer' -TimeoutSec 20).clientVersionUpload
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            foreach ($pk in @(@('content-textures3.zip', 'PlatformContent\pc\textures'), @('content-sounds.zip', 'content\sounds'))) {
+              $zf = Join-Path $env:TEMP $pk[0]
+              Invoke-WebRequest "https://setup.rbxcdn.com/$rv-$($pk[0])" -OutFile $zf -TimeoutSec 60
+              $za = [IO.Compression.ZipFile]::OpenRead($zf)
+              foreach ($en in $za.Entries) {
+                if ($en.Length -eq 0) { continue }
+                $to = Join-Path (Join-Path $rbv $pk[1]) ($en.FullName -replace '/', '\')
+                New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($en, $to, $true)
+              }
+              $za.Dispose()
+            }
+            Write-Host "::notice::Настоящие файлы Roblox ${rv}: пластик $((Get-Item $dds).Length) байт, oof.ogg $((Get-Item $oof).Length) байт"
+          } catch { Write-Host "::warning::Настоящие файлы Roblox не скачались: $($_.Exception.Message)" }
+          $ddsHash = (Get-FileHash $dds).Hash; $ddsLen = (Get-Item $dds).Length
+          $oofHash = (Get-FileHash $oof).Hash
+          $sky = Join-Path $rbv 'PlatformContent\pc\textures\sky\sky512_bk.tex'
           [IO.File]::WriteAllText($rbjson, '{ "FFlagUserOwnFlag": "True" }')
           # лог Roblox (как его пишет сам Roblox): официальный аккаунт Roblox (id 1) зашёл в Crossroads (place 1818)
           $rblogs = Join-Path $env:LOCALAPPDATA 'Roblox\logs'
@@ -420,10 +441,41 @@ jobs:
             Start-Sleep -Seconds 3
             $d = [IO.File]::ReadAllBytes($dds)
             $sig = [Text.Encoding]::ASCII.GetString($d, 32, 4)
-            if ($sig -ne 'ACLK' -or $d.Length -ne 174904 -or -not (Test-Path "$dds.autoclicker-orig")) {
+            if ($sig -ne 'ACL2' -or $d.Length -ne $ddsLen -or -not (Test-Path "$dds.autoclicker-orig")) {
               Write-Host "::error::Текстура не заменена: подпись=$sig размер=$($d.Length) оригинал=$(Test-Path "$dds.autoclicker-orig")"; exit 1
             }
-            Write-Host "::notice::Текстура «Пластик» заменена (DXT1 512×512, 10 мипов, $($d.Length) байт), оригинал сохранён"
+            Write-Host "::notice::Текстура «Пластик» заменена ($($d.Length) байт, как у оригинала), оригинал сохранён"
+            # как выглядит файл, который увидит Roblox: родной и наш — в картинки
+            Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$dds.autoclicker-orig`"", 'docs/texture-plastic-orig.png' -Wait
+            Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$dds`"", 'docs/texture-plastic-gold.png' -Wait
+            if (Test-Path $sky) {
+              ClickApp 476 141                             # «Небо»
+              ClickApp 649 236                             # плитка «Неон»
+              Start-Sleep -Seconds 4
+              Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$sky.autoclicker-orig`"", 'docs/texture-sky-orig.png' -Wait
+              Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$sky`"", 'docs/texture-sky-neon.png' -Wait
+              $sb = [IO.File]::ReadAllBytes($sky)
+              if ([Text.Encoding]::ASCII.GetString($sb, 32, 4) -ne 'ACL2') { Write-Host "::error::Небо не заменено"; exit 1 }
+              Write-Host "::notice::Небо заменено ($($sb.Length) байт)"
+            }
+            # металл и «Остальные»: у Roblox этих файлов нет — программа создаёт их сама (как паки текстур)
+            $texroot = Join-Path $rbv 'PlatformContent\pc\textures'
+            $metal = Join-Path $texroot 'metal\diffuse.dds'
+            $grass = Join-Path $texroot 'grass\diffuse.dds'
+            ClickApp 563 141                               # «Металл»
+            ClickApp 736 236                               # плитка «Тёмная»
+            Start-Sleep -Seconds 3
+            ClickApp 911 141                               # «Остальные»
+            ClickApp 736 236                               # плитка «Тёмная»
+            Start-Sleep -Seconds 5
+            foreach ($mf in @($metal, $grass)) {
+              if (-not (Test-Path $mf) -or -not (Test-Path "$mf.autoclicker-new")) { Write-Host "::error::Материал не создан: $mf"; exit 1 }
+              $mb = [IO.File]::ReadAllBytes($mf)
+              if ([Text.Encoding]::ASCII.GetString($mb, 32, 4) -ne 'ACL2' -or [BitConverter]::ToInt32($mb, 16) -ne 512) { Write-Host "::error::Материал не тот: $mf"; exit 1 }
+            }
+            Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$metal`"", 'docs/texture-metal-dark.png' -Wait
+            Write-Host "::notice::Металл и остальные материалы созданы: $((Get-ChildItem $texroot -Recurse -Filter diffuse.dds).Count) файлов diffuse.dds, DXT1 512×512"
+            ClickApp 302 141                               # обратно «Пластик» — для скриншота
             ClickApp 480 378                               # «Смерть» → «Без звука»
             Start-Sleep -Seconds 2
             $ob = [IO.File]::ReadAllBytes($oof)
@@ -545,11 +597,14 @@ jobs:
             if ($j -match 'DFIntDebugFRMQualityLevelOverride' -or $j -notmatch 'FFlagUserOwnFlag') { Write-Host "::error::«Вернуть всё» не убрал флаги"; exit 1 }
             Write-Host "::notice::«Вернуть всё как было»: лимит FPS и флаги Roblox возвращены, чужой флаг цел"
             $d = [IO.File]::ReadAllBytes($dds)
-            if ([Text.Encoding]::ASCII.GetString($d, 32, 4) -eq 'ACLK' -or $d.Length -ne 174904 -or (Test-Path "$dds.autoclicker-orig")) {
+            if ((Test-Path $metal) -or (Test-Path "$metal.autoclicker-new") -or (Test-Path (Split-Path $metal)) -or (Test-Path $grass)) {
+              Write-Host "::error::«Вернуть всё» не убрал созданные материалы"; exit 1
+            }
+            if ((Get-FileHash $dds).Hash -ne $ddsHash -or (Test-Path "$dds.autoclicker-orig") -or ((Test-Path $sky) -and (Test-Path "$sky.autoclicker-orig"))) {
               Write-Host "::error::«Вернуть всё» не вернул родную текстуру"; exit 1
             }
             $ob = [IO.File]::ReadAllBytes($oof)
-            if ([Text.Encoding]::ASCII.GetString($ob, 0, 4) -ne 'OggS' -or (Test-Path "$oof.autoclicker-orig")) {
+            if ((Get-FileHash $oof).Hash -ne $oofHash -or (Test-Path "$oof.autoclicker-orig")) {
               Write-Host "::error::«Вернуть всё» не вернул родной звук"; exit 1
             }
             Write-Host "::notice::«Вернуть всё как было»: родная текстура материала на месте"
