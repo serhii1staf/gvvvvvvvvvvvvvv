@@ -1,0 +1,33 @@
+name: Проверка файлов Roblox
+on:
+  push:
+    branches: ["arena/**"]
+    paths: [".github/workflows/probe.yml"]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Настоящий пакет Roblox
+        shell: bash
+        run: |
+          v=$(curl -s https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer | jq -r .clientVersionUpload)
+          curl -s "https://setup.rbxcdn.com/$v-rbxPkgManifest.txt" > m.txt
+          echo "::notice::Версия $v · пакеты: $(grep -i '\.zip' m.txt | tr '\n' ' ')"
+          for p in content-textures3.zip content-sounds.zip content-textures2.zip; do
+            curl -s -o $p "https://setup.rbxcdn.com/$v-$p" || true
+            unzip -l $p | awk 'NR>3 {print $4" "$1}' | grep -v '^ ' > $p.txt || true
+          done
+          echo "::notice::textures3 (PlatformContent\\pc\\textures): $(cat content-textures3.zip.txt | tr '\n' ' ' | cut -c1-4000)"
+          echo "::notice::sounds: $(cat content-sounds.zip.txt | tr '\n' ' ' | cut -c1-3000)"
+          echo "::notice::textures2 dirs: $(cut -d/ -f1 content-textures2.zip.txt | sort | uniq -c | tr '\n' ' ' | cut -c1-3000)"
+          for f in plastic/diffuse.dds plastic/normal.dds studs.dds sky/sky512_bk.tex; do
+            h=$(unzip -p content-textures3.zip "$f" 2>/dev/null | head -c 160 | od -An -tx1 | tr -d ' \n')
+            echo "::notice::$f заголовок: $h"
+          done
+          # все пакеты: где ещё могут быть текстуры материалов
+          for p in $(grep -i '\.zip' m.txt | grep -iv 'textures3\|sounds\|textures2'); do
+            curl -s -o x.zip "https://setup.rbxcdn.com/$v-$p" || continue
+            n=$(unzip -l x.zip 2>/dev/null | grep -ci 'diffuse\|plastic\|metal' || true)
+            [ "$n" != "0" ] && echo "::notice::$p: $(unzip -l x.zip | grep -i 'diffuse\|plastic\|metal\|\.dds' | awk '{print $4}' | tr '\n' ' ' | cut -c1-2500)"
+          done
+          true

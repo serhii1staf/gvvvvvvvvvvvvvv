@@ -4,7 +4,7 @@ on:
   push:
     branches: ["main", "arena/**"]
     tags: ["v*"]
-    paths-ignore: ["index.html", "README.md", "docs/**"]
+    paths-ignore: ["index.html", "README.md", "docs/**", ".github/workflows/probe.yml"]
   workflow_dispatch:
 
 permissions:
