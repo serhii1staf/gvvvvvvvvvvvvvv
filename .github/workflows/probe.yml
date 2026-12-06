@@ -10,6 +10,7 @@ jobs:
       - name: Шрифты и пластик Roblox
         shell: bash
         run: |
+          set +e
           v=$(curl -s https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer | jq -r .clientVersionUpload)
           for z in content-fonts content-textures3; do curl -s -o $z.zip "https://setup.rbxcdn.com/$v-$z.zip"; done
           pip install -q --break-system-packages pillow || pip3 install -q pillow || true
@@ -48,5 +49,7 @@ jobs:
                       print("::notice::tex %s ERR %s" % (low, e))
           PY
           sed -i 's/^          //' p.py
-          python3 p.py
+          ls -la *.zip | tr '\n' ' ' | sed 's/^/::notice::zips: /'; echo
+          head -c 300 p.py | tr '\n' '~' | sed 's/^/::notice::py: /'; echo
+          python3 p.py 2>&1 | tail -40 | while read -r l; do echo "::notice::$l"; done
           true
