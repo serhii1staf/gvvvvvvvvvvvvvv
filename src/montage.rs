@@ -169,7 +169,7 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
     let durs: Vec<f64> = opened.iter().map(|o| o.dur as f64 / TICKS as f64).collect();
     let total: f64 = durs.iter().sum();
     if total < 1.0 {
-        return Err("записи слишком короткие".into());
+        return Err(format!("записи слишком короткие ({total:.2} с)"));
     }
 
     // 2. кадры: примерно раз в 1,5 с, но не больше 64 на всё (иначе бесплатный ИИ будет думать вечность)

@@ -661,7 +661,7 @@ jobs:
             AppShot "docs/screenshot-record-empty.png"
             $vd = if (Test-Path (Join-Path $env:USERPROFILE 'Videos')) { Join-Path $env:USERPROFILE 'Videos\AutoClicker' } else { Join-Path $env:USERPROFILE 'AutoClicker' }
             # окно «игры» закрыли раньше — открываем заново только для записи
-            $game2 = Start-Process pwsh -ArgumentList '-NoProfile', '-File', '.github\ci\game.ps1', $gx, $gy, $gw, $gh, $cnt -PassThru
+            $game2 = Start-Process pwsh -ArgumentList '-NoProfile', '-File', '.github\ci\game.ps1', $gx, $gy, $gw, $gh, $cnt, '-Anim' -PassThru
             $script:gameWnd = [IntPtr]::Zero
             for ($k = 0; $k -lt 20; $k++) {
               Start-Sleep -Seconds 1
