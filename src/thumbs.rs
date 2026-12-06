@@ -132,7 +132,7 @@ fn load(p: &Path) -> Info {
     }
     // миниатюра Проводника (Windows сама кэширует)
     let shell = (|| -> windows::core::Result<Img> {
-        let t = file.GetThumbnailWithSizeAndOptionsAsync(ThumbnailMode::SingleItem, 256, ThumbnailOptions::ResizeThumbnail)?.join()?;
+        let t = file.GetThumbnailAsync(ThumbnailMode::SingleItem, 256, ThumbnailOptions::ResizeThumbnail)?.join()?;
         if t.Type()? != ThumbnailType::Image {
             return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
         }
