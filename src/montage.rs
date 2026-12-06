@@ -10,10 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::core::Interface;
-use windows::Foundation::{Rect, Size, TimeSpan};
+use windows::Foundation::Collections::IVector;
+use windows::Foundation::{Rect, TimeSpan};
 use windows::Media::Editing::{MediaClip, MediaComposition, MediaOverlay, MediaOverlayLayer};
-use windows::Media::Effects::{IVideoEffectDefinition, VideoTransformEffectDefinition};
 use windows::Storage::StorageFile;
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -260,18 +259,24 @@ fn json_part(t: &str, open: char, close: char) -> Option<serde_json::Value> {
 fn ask(cfg: &ai::Cfg, system: &str, user: &str, images: &[Vec<u8>], max_tokens: u32) -> Result<String, String> {
     let mut last = String::new();
     // без ключа модели и так перебираются по кругу — долго ждать незачем
-    let tries = if cfg.provider == 0 && !images.is_empty() { 2 } else { 4 };
+    // без ключа лимит у каждой модели свой (2 в минуту) — если все заняты, ждём и пробуем ещё
+    let keyless_vision = (cfg.provider == 0 || cfg.key.trim().is_empty()) && !images.is_empty();
+    let tries = if keyless_vision { 4 } else { 4 };
     for attempt in 0..tries {
         match ai::complete(cfg, system, user, images, max_tokens) {
             Ok(t) => return Ok(t),
             Err(e) => {
-                let wait = e.contains("45 секунд") || e.contains("лимит") || e.contains("429") || e.contains("ошибка 5");
+                let wait = keyless_vision
+                    || e.contains("45 секунд")
+                    || e.contains("лимит")
+                    || e.contains("429")
+                    || e.contains("ошибка 5");
                 last = e;
                 if !wait || attempt + 1 == tries {
                     break;
                 }
                 live(true, |l| l.detail = "Сервер ИИ просит подождать — жду и продолжаю…".into());
-                std::thread::sleep(Duration::from_secs(if cfg.provider == 0 { 20 } else { 40 }));
+                std::thread::sleep(Duration::from_secs(if cfg.provider == 0 { 25 } else { 40 }));
             }
         }
     }
@@ -466,7 +471,7 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
                 l.progress = 0.35 + 0.45 * i0 as f32 / pick.len() as f32;
             });
             let user = format!("Кадры по порядку (картинки ниже в том же порядке):\n{list}");
-            match ask(cfg, SEE, &user, &imgs, 900) {
+            match ask(cfg, SEE, &user, &imgs, 1600) {
                 Ok(ans) => {
                     let arr = json_part(&ans, '[', ']').and_then(|v| v.as_array().cloned()).unwrap_or_default();
                     let mut said: Vec<String> = Vec::new();
@@ -1046,14 +1051,19 @@ fn piece(o: &clipedit::Opened, a: f64, b: f64) -> Result<MediaClip, String> {
     Ok(c)
 }
 
-/// Наезд камеры: показать центр кадра крупнее (k — какая доля кадра остаётся видна).
-fn zoom(c: &MediaClip, o: &clipedit::Opened, k: f32) -> windows::core::Result<()> {
-    let (w, h) = (o.w as f32, o.h as f32);
-    let (cw, ch) = ((w * k).round(), (h * k).round());
-    let d = VideoTransformEffectDefinition::new()?;
-    d.SetCropRectangle(Rect { X: ((w - cw) / 2.0).round(), Y: ((h - ch) / 2.0).round(), Width: cw, Height: ch })?;
-    d.SetOutputSize(Size { Width: w, Height: h })?;
-    c.VideoEffectDefinitions()?.Append(&d.cast::<IVideoEffectDefinition>()?)?;
+/// Наезд камеры: поверх куска [a, b] кладём тот же кусок, увеличенный в 1/k раз и выровненный по центру
+/// (края уходят за кадр). Так не нужны видеоэффекты — они ломаются на части видеокарт.
+fn zoom(overlays: &IVector<MediaOverlay>, o: &clipedit::Opened, a: f64, b: f64, from: f64, vw: i32, vh: i32, k: f32) -> windows::core::Result<()> {
+    let c = MediaClip::CreateFromFileAsync(&o.file)?.join()?;
+    let (ta, tb) = ((a * TICKS as f64) as i64, (b * TICKS as f64) as i64);
+    c.SetTrimTimeFromStart(TimeSpan { Duration: ta.clamp(0, o.dur) })?;
+    c.SetTrimTimeFromEnd(TimeSpan { Duration: (o.dur - tb).clamp(0, o.dur) })?;
+    let (w, h) = (vw as f32 / k, vh as f32 / k);
+    let ov = MediaOverlay::Create(&c)?;
+    ov.SetPosition(Rect { X: (vw as f32 - w) / 2.0, Y: (vh as f32 - h) / 2.0, Width: w, Height: h })?;
+    ov.SetDelay(TimeSpan { Duration: (from * TICKS as f64) as i64 })?;
+    let _ = ov.SetAudioEnabled(false);
+    overlays.Append(&ov)?;
     Ok(())
 }
 
@@ -1133,7 +1143,7 @@ fn build(opened: &[clipedit::Opened], files: &[PathBuf], plan: &Plan, bg: Option
         for (a, b, z) in parts {
             let c = piece(o, a, b)?;
             if z {
-                zoom(&c, o, 0.74).map_err(werr)?;
+                zoom(&overlays, o, a, b, at, vw, vh, 0.74).map_err(werr)?;
             }
             clips.Append(&c).map_err(werr)?;
             at += b - a;
@@ -1150,7 +1160,7 @@ fn build(opened: &[clipedit::Opened], files: &[PathBuf], plan: &Plan, bg: Option
                     clips.Append(&image_clip(&white, 0.08)?).map_err(werr)?;
                     at += 0.08;
                     let c = piece(o, ra, rb)?;
-                    zoom(&c, o, 0.8).map_err(werr)?;
+                    zoom(&overlays, o, ra, rb, at, vw, vh, 0.8).map_err(werr)?;
                     clips.Append(&c).map_err(werr)?;
                     overlay(&format!("rp{i}.png"), "REPLAY", 0.12, at + 0.05, (rb - ra - 0.1).max(0.3), false)?;
                     at += rb - ra;
@@ -1176,8 +1186,12 @@ fn build(opened: &[clipedit::Opened], files: &[PathBuf], plan: &Plan, bg: Option
         }
         n += 1;
     };
-    let r = clipedit::render(&comp, out, &opened[0].file);
+    let r = clipedit::render(&comp, out.clone(), &opened[0].file);
     let _ = std::fs::remove_dir_all(&tmp);
+    if r.is_err() {
+        // недописанный файл не оставляем — иначе он появится в списке записей и не откроется
+        let _ = std::fs::remove_file(&out);
+    }
     r
 }
 
