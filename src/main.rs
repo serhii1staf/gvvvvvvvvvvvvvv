@@ -16,6 +16,8 @@ mod ai;
 mod rbxset;
 mod rbxtex;
 mod rbxui;
+mod rec;
+mod clipedit;
 mod settings;
 mod sysinfo;
 mod xhair;
@@ -45,20 +47,25 @@ const CLASS: &str = "AutoClickerPaperWindow";
 
 // логические размеры окна (при 100% масштабе). Окно можно растягивать и разворачивать.
 const W0: i32 = 980;
-const H0: i32 = 690;
+const H0: i32 = 660;
 const MIN_W: i32 = 900;
-const MIN_H: i32 = 680;
+const MIN_H: i32 = 650;
 const M: i32 = 22;
-const HEADER: i32 = 74;
+/// верхняя полоса (своя, вместо заголовка Windows): игра, тема, ВКЛ/ВЫКЛ, кнопки окна
+const HEADER: i32 = 40;
+/// содержимое ниже шапки поднято на столько (раньше шапка была 74 + заголовок Windows)
+const SHIFT: i32 = 40;
+/// ширина кнопки окна (свернуть / развернуть / закрыть)
+const WBTN_W: i32 = 46;
 /// ширина боковой панели с вкладками
 const SB: i32 = 236;
 /// левый край содержимого вкладки
 const CX: i32 = SB + 26;
 /// максимальная ширина содержимого (на широком экране не растягиваем бесконечно)
 const CMAX: i32 = 760;
-const TAB_Y: i32 = 98;
-const TAB_H: i32 = 37;
-const TAB_GAP: i32 = 4;
+const TAB_Y: i32 = 90;
+const TAB_H: i32 = 35;
+const TAB_GAP: i32 = 3;
 const WIN_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
 const ID_EDIT: usize = 100;
@@ -72,7 +79,7 @@ const WM_APP_TEX: u32 = 0x8000 + 23;
 const WM_APP_UI: u32 = 0x8000 + 24;
 
 // кликабельные элементы
-const TAB0: u32 = 1; // 1..=9 (9 — страница Roblox, открывается из карточки слева)
+const TAB0: u32 = 1; // 1..=9 (вкладки слева; страница Roblox открывается из карточки)
 const CHIP0: u32 = 10; // 10..=15
 const KEYBOX: u32 = 20;
 const TRIG0: u32 = 30; // 30..=32
@@ -156,6 +163,33 @@ const UISKY: u32 = 388;
 const UICUR: u32 = 389;
 const UITHEME: u32 = 390;
 const UIAUTORS: u32 = 391;
+/// кнопки окна в своей шапке
+const WBTN0: u32 = 395;
+const WMAXB: u32 = 396;
+const WCLOSEB: u32 = 397;
+/// вкладка «Запись»
+const REC_GO: u32 = 400;
+const REC_SHOT: u32 = 401;
+const REC_CUR: u32 = 402;
+const REC_CROP: u32 = 403;
+const REC_AUDIO: u32 = 404;
+const REC_FPS0: u32 = 405; // 405..=406 — 30 / 60
+const REC_Q0: u32 = 407; // 407..=409 — обычное / высокое / максимум
+const REC_FOLDER: u32 = 410;
+const REC_FILE0: u32 = 411; // 411..=414 — последние записи
+const ED_BACK: u32 = 420;
+const ED_BAR: u32 = 421;
+const ED_A: u32 = 422;
+const ED_B: u32 = 423;
+const ED_KEEP: u32 = 424;
+const ED_CUT: u32 = 425;
+const ED_SAVE: u32 = 426;
+const ED_PLAY: u32 = 427;
+const ED_STEP0: u32 = 430; // 430..=435 — −5 с, −1 с, −кадр, +кадр, +1 с, +5 с
+const ED_STEPS: [(&str, i64); 6] = [("−5 с", -50), ("−1 с", -10), ("− кадр", -1), ("+ кадр", 1), ("+1 с", 10), ("+5 с", 50)];
+/// горячие клавиши записи (RegisterHotKey)
+const HK_REC: i32 = 1;
+const HK_SHOT: i32 = 2;
 const RMOTION: u32 = 214;
 const RWINOPT: u32 = 215;
 const RFSO: u32 = 216;
@@ -172,9 +206,11 @@ const TAB_BOOST: u8 = 4;
 const TAB_XHAIR: u8 = 5;
 const TAB_SMART: u8 = 6;
 const TAB_AI: u8 = 7;
+/// запись игры, скриншоты, редактор
+const TAB_REC: u8 = 8;
 /// страница профиля, игры и сервера Roblox (открывается из карточки слева)
-const TAB_RBX: u8 = 8;
-const TAB_NAMES: [(&str, &str); 8] = [
+const TAB_RBX: u8 = 9;
+const TAB_NAMES: [(&str, &str); 9] = [
     ("Кликер", "интервал, кнопка, режим"),
     ("Зум", "приближение на ПКМ"),
     ("Где", "только в игре, индикатор"),
@@ -183,6 +219,7 @@ const TAB_NAMES: [(&str, &str); 8] = [
     ("Прицел", "свой прицел, картинка"),
     ("Умный подбор", "анализ ПК, авто-FPS"),
     ("ИИ-помощник", "настоящий ИИ, советы"),
+    ("Запись", "видео, скриншоты, обрезка"),
 ];
 const AI_QUESTIONS: [(&str, &str); 3] = [
     ("Проанализируй мой ПК", "Проанализируй мой компьютер и текущую нагрузку. Что мешает FPS и что включить?"),
@@ -263,6 +300,24 @@ struct App {
     picking: bool,
     cap_prev: [bool; 256],
     tab: u8,
+    /// вкладка «Запись»: 0 — запись и список, 1 — редактор
+    rec_view: u8,
+    rec_msg: String,
+    rec_files: Vec<std::path::PathBuf>,
+    /// горячие клавиши F7/F8 заняты другой программой
+    rec_hk_fail: bool,
+    ed_path: Option<std::path::PathBuf>,
+    /// длительность, позиция, начало и конец выделения — в 100-нс тиках
+    ed_dur: i64,
+    ed_pos: i64,
+    ed_a: i64,
+    ed_b: i64,
+    /// true — вырезать выделенное, false — оставить только его
+    ed_cut: bool,
+    ed_img: Option<Img>,
+    ed_busy: bool,
+    ed_drag: bool,
+    ed_msg: String,
     settings: settings::Settings,
     indicator: indicator::Indicator,
     zoom: zoom::Zoom,
@@ -426,7 +481,20 @@ impl App {
         (v as f32 * self.scale).round() as i32
     }
     fn r(&self, l: i32, t: i32, w: i32, h: i32) -> RECT {
+        // всё ниже шапки задано в старых координатах (шапка была выше) — поднимаем
+        let t = if t >= 80 { t - SHIFT } else { t };
         rect(self.s(l), self.s(t), self.s(l + w), self.s(t + h))
+    }
+    /// y в пикселях для старой логической координаты (как в `r`)
+    fn y(&self, t: i32) -> i32 {
+        self.s(if t >= 80 { t - SHIFT } else { t })
+    }
+    /// кнопки окна в шапке: 0 — свернуть, 1 — развернуть, 2 — закрыть
+    fn wbtn_rect(&self, i: usize) -> RECT {
+        self.r(self.lw - WBTN_W * (3 - i as i32), 0, WBTN_W, 32)
+    }
+    fn stamp_rect(&self) -> RECT {
+        self.r(self.lw - WBTN_W * 3 - 14 - 70, 6, 70, 28)
     }
     /// ширина содержимого вкладки (логическая)
     fn cw(&self) -> i32 {
@@ -470,10 +538,11 @@ impl App {
         rect(g.left, g.top + self.s(51), g.right, g.bottom)
     }
     fn theme_rect(&self) -> RECT {
-        self.r(self.lw - M - 78 - 14 - 112, 20, 112, 30)
+        self.r(self.lw - WBTN_W * 3 - 14 - 70 - 10 - 104, 6, 104, 28)
     }
     fn start_rect(&self) -> RECT {
-        self.r(M, self.lh - 148, SB - M - 14, 52)
+        // от низа окна: + SHIFT, потому что r() поднимает всё ниже шапки
+        self.r(M, self.lh + SHIFT - 148, SB - M - 14, 52)
     }
     // вкладка «Кликер»
     fn field_rect(&self) -> RECT {
@@ -776,6 +845,38 @@ impl App {
                 v.push((SMART_LIVE, self.smart_live_rect()));
                 v.push((SMART_APPLY, self.smart_apply_rect()));
             }
+            TAB_REC if self.rec_view == 1 => {
+                v.push((ED_BACK, self.ed_back_rect()));
+                if self.ed_dur > 0 {
+                    v.push((ED_BAR, self.ed_bar_rect()));
+                    for i in 0..6 {
+                        v.push((ED_STEP0 + i as u32, self.ed_step_rect(i)));
+                    }
+                    v.push((ED_A, self.ed_step_rect(6)));
+                    v.push((ED_B, self.ed_step_rect(7)));
+                    v.push((ED_KEEP, self.ed_mode_rect(0)));
+                    v.push((ED_CUT, self.ed_mode_rect(1)));
+                    v.push((ED_PLAY, self.ed_mode_rect(2)));
+                    v.push((ED_SAVE, self.ed_mode_rect(3)));
+                }
+            }
+            TAB_REC => {
+                v.push((REC_GO, self.rec_go_rect()));
+                v.push((REC_SHOT, self.rec_shot_rect()));
+                v.push((REC_CUR, self.rec_chk_rect(0)));
+                v.push((REC_CROP, self.rec_chk_rect(1)));
+                v.push((REC_AUDIO, self.rec_chk_rect(2)));
+                for i in 0..2 {
+                    v.push((REC_FPS0 + i as u32, self.rec_opt_rect(i)));
+                }
+                for i in 0..3 {
+                    v.push((REC_Q0 + i as u32, self.rec_opt_rect(2 + i)));
+                }
+                v.push((REC_FOLDER, self.rec_folder_rect()));
+                for i in 0..self.rec_files.len().min(4) {
+                    v.push((REC_FILE0 + i as u32, self.rec_file_rect(i)));
+                }
+            }
             TAB_RBX => {
                 if self.rbx.user_id != 0 {
                     v.push((RBXOPENP, self.rbx_openp_rect()));
@@ -921,6 +1022,9 @@ impl App {
         }
         v.push((START, self.start_rect()));
         v.push((THEME, self.theme_rect()));
+        for i in 0..3 {
+            v.push((WBTN0 + i as u32, self.wbtn_rect(i)));
+        }
         if self.rbx_card() {
             v.push((RBXPROF, self.rbx_prof_rect()));
             if self.rbx.in_game && self.rbx.place_id != 0 {
@@ -1058,6 +1162,9 @@ impl App {
         match id {
             TAB0..=9 => {
                 self.tab = (id - TAB0) as u8;
+                if self.tab == TAB_REC {
+                    self.rec_files = rec::recent(4);
+                }
                 if self.capturing {
                     self.stop_capture();
                 }
@@ -1101,6 +1208,18 @@ impl App {
             }
             TURBO => {
                 SHARED.turbo.fetch_xor(true, Relaxed);
+            }
+            WBTN0 => {
+                ShowWindow(self.hwnd, SW_MINIMIZE);
+                return;
+            }
+            WMAXB => {
+                ShowWindow(self.hwnd, if IsZoomed(self.hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE });
+                return;
+            }
+            WCLOSEB => {
+                PostMessageW(self.hwnd, WM_SYSCOMMAND, SC_CLOSE as usize, 0);
+                return;
             }
             THEME => {
                 self.settings.dark = !self.settings.dark;
@@ -1436,6 +1555,74 @@ impl App {
             START => {
                 SHARED.running.fetch_xor(true, Relaxed);
             }
+            REC_GO => self.rec_toggle(false),
+            REC_SHOT => self.rec_shot(false),
+            REC_CUR => {
+                let on = self.settings.x("rec_cur") == "0";
+                self.settings.set_x("rec_cur", if on { "" } else { "0" });
+            }
+            REC_CROP => {
+                let on = !self.settings.xon("rec_crop");
+                self.settings.set_x("rec_crop", if on { "1" } else { "" });
+            }
+            REC_AUDIO => {
+                let on = self.settings.x("rec_audio") == "0";
+                self.settings.set_x("rec_audio", if on { "" } else { "0" });
+            }
+            REC_FPS0..=406 => {
+                self.settings.set_x("rec_fps", if id == REC_FPS0 { "30" } else { "" });
+            }
+            REC_Q0..=409 => {
+                let q = id - REC_Q0;
+                self.settings.set_x("rec_q", if q == 1 { "" } else if q == 0 { "0" } else { "2" });
+            }
+            REC_FOLDER => {
+                let d = rec::out_dir();
+                let _ = std::fs::create_dir_all(&d);
+                open_url(&d.to_string_lossy());
+            }
+            REC_FILE0..=414 => {
+                if let Some(p) = self.rec_files.get((id - REC_FILE0) as usize).cloned() {
+                    self.open_editor(p);
+                }
+            }
+            ED_BACK => {
+                self.rec_view = 0;
+                self.ed_img = None;
+                self.rec_files = rec::recent(4);
+            }
+            ED_STEP0..=435 => {
+                let d = ED_STEPS[(id - ED_STEP0) as usize].1;
+                // «кадр» — 1/30 с, остальное — десятые доли секунды
+                let dt = if d.abs() == 1 { d * clipedit::TICKS / 30 } else { d * clipedit::TICKS / 10 };
+                self.ed_seek_to(self.ed_pos + dt);
+            }
+            ED_A => {
+                self.ed_a = self.ed_pos.min(self.ed_b - clipedit::TICKS / 10).max(0);
+            }
+            ED_B => {
+                self.ed_b = self.ed_pos.max(self.ed_a + clipedit::TICKS / 10).min(self.ed_dur);
+            }
+            ED_KEEP => self.ed_cut = false,
+            ED_CUT => self.ed_cut = true,
+            ED_PLAY => {
+                if let Some(p) = &self.ed_path {
+                    open_url(&p.to_string_lossy());
+                }
+            }
+            ED_SAVE => {
+                if !self.ed_busy && self.ed_dur > 0 {
+                    let keep = if self.ed_cut {
+                        vec![(0, self.ed_a), (self.ed_b, self.ed_dur)]
+                    } else {
+                        vec![(self.ed_a, self.ed_b)]
+                    };
+                    self.ed_busy = true;
+                    self.ed_msg = "Сохраняю… (видео пересжимается видеокартой, обычно быстрее, чем длится ролик)".into();
+                    clipedit::send(clipedit::Cmd::Save(keep));
+                }
+            }
+            ED_BAR => {}
             _ => return,
         }
         self.save();
@@ -2737,6 +2924,16 @@ impl App {
         if self.tab == TAB_GFX {
             self.draw_tex_images(px);
         }
+        if self.tab == TAB_REC && self.rec_view == 1 {
+            if let Some(img) = &self.ed_img {
+                let pr = self.ed_prev_rect();
+                let (bw, bh) = (pr.right - pr.left - self.s(4), pr.bottom - pr.top - self.s(4));
+                let big = img.fit(bw, bh);
+                if big.w > 0 {
+                    px.image(&big, (pr.left + pr.right - big.w) / 2, (pr.top + pr.bottom - big.h) / 2, false);
+                }
+            }
+        }
         if self.tab == TAB_XHAIR && self.settings.xh.style != 0 {
             let pr = self.xprev_rect();
             let img = xhair::render(&self.settings.xh, self.scale, self.xh_img.as_ref());
@@ -2793,9 +2990,9 @@ impl App {
                 text(hdc, "›", &ar, f.title, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             let pad = self.s(17);
-            let t1 = rect(r.left + pad, r.top + self.s(4), r.right - self.s(26), r.top + self.s(24));
+            let t1 = rect(r.left + pad, r.top + self.s(3), r.right - self.s(26), r.top + self.s(21));
             text(hdc, name, &t1, f.body_b, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            let t2 = rect(r.left + pad, r.top + self.s(22), r.right - self.s(26), r.bottom - self.s(3));
+            let t2 = rect(r.left + pad, r.top + self.s(19), r.right - self.s(26), r.bottom - self.s(2));
             text(hdc, cap, &t2, f.small, fg2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
 
@@ -3411,9 +3608,9 @@ impl App {
         text(hdc, &sm, &self.row(470, 34), f.small, sc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         self.note(
             hdc,
-            "Честно: с ПК Roblox берёт только стандартное небо, пластик (Plastic, не SmoothPlastic), шипы и звуки персонажа; узор смешивается с цветом детали. \
-             Металл, дерево, бетон, своё небо и звуки игры он качает со своих серверов — их не меняет ни эта программа, ни Bloxstrap (в Warfare Tycoon, MWT почти всё своё). \
-             Roblox читает файлы только при запуске — после смены программа сама перезапустит его. Проверяй в Crossroads. Бана нет.",
+            "Честно: с ПК Roblox берёт только пластик, шипы, солнце, луну, стандартное небо и звуки персонажа. У пластика он берёт только светлоту \
+             и умножает её на цвет детали — цветной узор не покажет, а светлее / темнее / гладко — да. Солнце и луна видны почти везде, стандартное небо — \
+             только в играх без своего неба. Остальное (металл, своё небо игры, скины) приходит с серверов — это не меняет никто без читов. Бана нет.",
             512,
             72,
         );
@@ -3718,6 +3915,328 @@ impl App {
     }
 
     /// Страница Roblox внутри окна: профиль, игра и сервер.
+    // ---------- вкладка «Запись» ----------
+    fn rec_go_rect(&self) -> RECT {
+        self.cols(2, 0, 118, 52)
+    }
+    fn rec_shot_rect(&self) -> RECT {
+        self.cols(2, 1, 118, 52)
+    }
+    fn rec_chk_rect(&self, i: usize) -> RECT {
+        self.row(240 + i as i32 * 28, 26)
+    }
+    /// 0–1 — кадры в секунду, 2–4 — качество
+    fn rec_opt_rect(&self, i: usize) -> RECT {
+        self.cols(5, i, 352, 30)
+    }
+    fn rec_folder_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 170, 446, 170, 26)
+    }
+    fn rec_file_rect(&self, i: usize) -> RECT {
+        self.row(478 + i as i32 * 34, 30)
+    }
+    fn ed_back_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 150, 90, 150, 28)
+    }
+    fn ed_prev_rect(&self) -> RECT {
+        self.row(124, 262)
+    }
+    fn ed_bar_rect(&self) -> RECT {
+        self.row(416, 34)
+    }
+    /// 0–5 — шаги, 6 — «[ начало», 7 — «конец ]»
+    fn ed_step_rect(&self, i: usize) -> RECT {
+        self.cols(8, i, 458, 30)
+    }
+    /// 0 — оставить, 1 — вырезать, 2 — плеер, 3 — сохранить
+    fn ed_mode_rect(&self, i: usize) -> RECT {
+        self.cols(4, i, 496, 34)
+    }
+
+    fn rec_opts(&self) -> rec::Opts {
+        let st = &self.settings;
+        rec::Opts {
+            hide_cursor: st.x("rec_cur") != "0",
+            crop_top: st.xon("rec_crop"),
+            fps: if st.x("rec_fps") == "30" { 30 } else { 60 },
+            quality: match st.x("rec_q") {
+                "0" => 0,
+                "2" => 2,
+                _ => 1,
+            },
+            audio: st.x("rec_audio") != "0",
+        }
+    }
+
+    /// Окно, которое пишем: по горячей клавише — то, где ты сейчас (если это не автокликер),
+    /// с кнопки — окно запущенной игры.
+    unsafe fn rec_target(&self, hotkey: bool) -> isize {
+        if hotkey {
+            let fg = GetForegroundWindow();
+            if !fg.is_null() && fg != self.hwnd {
+                return fg as isize;
+            }
+        }
+        rec::window_of(self.game.pid).unwrap_or(0)
+    }
+
+    unsafe fn rec_toggle(&mut self, hotkey: bool) {
+        if rec::recording() {
+            rec::stop();
+            self.rec_msg = "Сохраняю запись…".into();
+            return;
+        }
+        let h = self.rec_target(hotkey);
+        match rec::start(h, self.rec_opts()) {
+            Ok(_) => {
+                self.rec_msg = "● Идёт запись. Остановить — F7 или кнопкой здесь.".into();
+                if !hotkey && h != 0 {
+                    // запись с кнопки — сразу переключаемся в игру
+                    SetForegroundWindow(h as HWND);
+                }
+            }
+            Err(e) => self.rec_msg = format!("Не начал запись: {e}"),
+        }
+        self.invalidate();
+    }
+
+    unsafe fn rec_shot(&mut self, hotkey: bool) {
+        let h = self.rec_target(hotkey);
+        if let Err(e) = rec::screenshot(h, self.rec_opts()) {
+            self.rec_msg = format!("Не сделал скриншот: {e}");
+        }
+        self.invalidate();
+    }
+
+    fn on_rec_events(&mut self) {
+        for e in rec::take_events() {
+            self.rec_msg = match e {
+                rec::Event::Saved(p, secs) => {
+                    self.rec_files = rec::recent(4);
+                    format!(
+                        "✓ Запись сохранена ({}:{:02}): {}. Нажми на неё ниже, чтобы обрезать.",
+                        secs / 60,
+                        secs % 60,
+                        p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+                    )
+                }
+                rec::Event::Shot(p) => format!(
+                    "✓ Скриншот сохранён: {} (папка «Видео\\AutoClicker»)",
+                    p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+                ),
+                rec::Event::Failed(m) => format!("Не вышло: {m}"),
+            };
+        }
+    }
+
+    fn open_editor(&mut self, p: std::path::PathBuf) {
+        self.rec_view = 1;
+        self.ed_dur = 0;
+        self.ed_pos = 0;
+        self.ed_a = 0;
+        self.ed_b = 0;
+        self.ed_cut = false;
+        self.ed_img = None;
+        self.ed_busy = true;
+        self.ed_msg = "Открываю видео…".into();
+        self.ed_path = Some(p.clone());
+        clipedit::send(clipedit::Cmd::Open(p));
+    }
+
+    fn on_edit_replies(&mut self) {
+        for r in clipedit::take() {
+            match r {
+                clipedit::Reply::Opened(d, _, _) => {
+                    self.ed_dur = d.max(1);
+                    self.ed_b = self.ed_dur;
+                    self.ed_busy = false;
+                    self.ed_msg.clear();
+                }
+                clipedit::Reply::Thumb(_, img) => self.ed_img = Some(img),
+                clipedit::Reply::Saved(p) => {
+                    self.ed_busy = false;
+                    self.ed_msg = format!(
+                        "✓ Сохранено рядом с оригиналом: {}",
+                        p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+                    );
+                    self.rec_files = rec::recent(4);
+                }
+                clipedit::Reply::Failed(m) => {
+                    self.ed_busy = false;
+                    self.ed_msg = format!("Не вышло: {m}");
+                }
+            }
+        }
+    }
+
+    fn ed_seek_to(&mut self, t: i64) {
+        if self.ed_dur <= 0 {
+            return;
+        }
+        self.ed_pos = t.clamp(0, self.ed_dur);
+        clipedit::send(clipedit::Cmd::Thumb(self.ed_pos));
+        self.invalidate();
+    }
+
+    fn ed_seek_x(&mut self, x: i32) {
+        let b = self.ed_bar_rect();
+        let w = (b.right - b.left - self.s(16)).max(1);
+        let k = ((x - b.left - self.s(8)) as f64 / w as f64).clamp(0.0, 1.0);
+        self.ed_seek_to((k * self.ed_dur as f64) as i64);
+    }
+
+    unsafe fn draw_rec(&self, hdc: HDC) {
+        if self.rec_view == 1 {
+            self.draw_editor(hdc);
+            return;
+        }
+        let f = &self.fonts;
+        let st = &self.settings;
+        let o = self.rec_opts();
+        self.label(hdc, "ЗАПИСЬ ИГРЫ И СКРИНШОТЫ · КАК ВИДИШЬ ТЫ", 96);
+        let on = rec::recording();
+        let go = if on {
+            let t = rec::elapsed().unwrap_or(0);
+            format!("■ Остановить · {}:{:02}   (F7)", t / 60, t % 60)
+        } else if rec::finishing() {
+            "Сохраняю…".to_string()
+        } else {
+            "● Начать запись   (F7)".to_string()
+        };
+        self.action_btn(hdc, REC_GO, &self.rec_go_rect(), &go, true);
+        self.action_btn(hdc, REC_SHOT, &self.rec_shot_rect(), "Скриншот   (F8)", false);
+        let def = if self.rec_hk_fail {
+            "F7 / F8 заняты другой программой — пользуйся кнопками. Пишется окно игры как есть: скины, текстуры, небо."
+        } else {
+            "F7 и F8 работают прямо в игре. Пишется окно игры как есть: скины, текстуры, небо — в папку «Видео\\AutoClicker»."
+        };
+        let (m, mc) = self.msg_color(&self.rec_msg, def);
+        let mc = if m.starts_with('●') { RED } else { mc };
+        text(hdc, &m, &self.row(176, 40), f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+
+        self.label(hdc, "НАСТРОЙКИ", 222);
+        self.checkbox(hdc, REC_CUR, &self.rec_chk_rect(0), "Без курсора мыши", o.hide_cursor);
+        self.checkbox(
+            hdc,
+            REC_CROP,
+            &self.rec_chk_rect(1),
+            "Обрезать верхнюю панель Roblox (кнопки меню и чата)",
+            o.crop_top,
+        );
+        self.checkbox(hdc, REC_AUDIO, &self.rec_chk_rect(2), "Звук игры (то, что слышно в колонках / наушниках)", o.audio);
+        self.label(hdc, "КАДРЫ И КАЧЕСТВО", 330);
+        let opts = ["30 кадров", "60 кадров", "Обычное", "Высокое", "Максимум"];
+        for (i, t) in opts.iter().enumerate() {
+            let sel = match i {
+                0 => o.fps == 30,
+                1 => o.fps == 60,
+                _ => o.quality as usize == i - 2,
+            };
+            let id = if i < 2 { REC_FPS0 + i as u32 } else { REC_Q0 + (i - 2) as u32 };
+            self.option(hdc, id, &self.rec_opt_rect(i), t, sel, f.small);
+        }
+        let _ = st;
+        self.note(
+            hdc,
+            "Без лагов: картинку отдаёт сама Windows (как Xbox Game Bar), сжимает видеокарта. Честно: спрятать интерфейс Roblox \
+             (чат, кнопки, ники) обычному игроку нельзя — Roblox разрешает это только автору игры; можно срезать верхнюю панель.",
+            388,
+            48,
+        );
+
+        self.label(hdc, "ЗАПИСИ — НАЖМИ, ЧТОБЫ ОБРЕЗАТЬ", 452);
+        self.option(hdc, REC_FOLDER, &self.rec_folder_rect(), "Открыть папку", false, f.small);
+        if self.rec_files.is_empty() {
+            text(
+                hdc,
+                "Пока пусто. Начни запись (F7) в игре, останови (F7) — ролик появится здесь.",
+                &self.row(478, 30),
+                f.small,
+                INK3(),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+        for (i, p) in self.rec_files.iter().take(4).enumerate() {
+            let r = self.rec_file_rect(i);
+            let id = REC_FILE0 + i as u32;
+            card(hdc, &r, if self.hover == id { CARD_HOVER() } else { CARD() }, LINE(), self.s(2));
+            let tr = rect(r.left + self.s(12), r.top, r.right - self.s(110), r.bottom);
+            text(hdc, &rec::file_label(p), &tr, f.body, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let ar = rect(r.right - self.s(110), r.top, r.right - self.s(10), r.bottom);
+            text(hdc, "✂ обрезать ›", &ar, f.small, INK2(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
+    unsafe fn draw_editor(&self, hdc: HDC) {
+        let f = &self.fonts;
+        let name = self
+            .ed_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.label(hdc, &format!("РЕДАКТОР · {name}"), 96);
+        self.option(hdc, ED_BACK, &self.ed_back_rect(), "← К записям", false, f.small);
+        let pr = self.ed_prev_rect();
+        fill(hdc, &pr, rgb(16, 14, 12));
+        if self.ed_img.is_none() {
+            let t = if self.ed_busy { "Открываю…" } else { "Нет кадра" };
+            text(hdc, t, &pr, f.body, rgb(200, 190, 170), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        if self.ed_dur <= 0 {
+            let (m, mc) = self.msg_color(&self.ed_msg, "");
+            text(hdc, &m, &self.row(416, 60), f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+            return;
+        }
+        // шкала времени: выделение, начало/конец, позиция
+        let b = self.ed_bar_rect();
+        card(hdc, &b, CARD(), LINE(), self.s(2));
+        let x0 = b.left + self.s(8);
+        let w = (b.right - b.left - self.s(16)).max(1);
+        let xt = |t: i64| x0 + ((t as f64 / self.ed_dur as f64) * w as f64) as i32;
+        let (ya, yb) = (b.top + self.s(8), b.bottom - self.s(8));
+        let (xa, xb) = (xt(self.ed_a), xt(self.ed_b));
+        if self.ed_cut {
+            fill(hdc, &rect(x0, ya, xa, yb), GREEN);
+            fill(hdc, &rect(xb, ya, x0 + w, yb), GREEN);
+            fill(hdc, &rect(xa, ya, xb, yb), rgb(196, 43, 28));
+        } else {
+            fill(hdc, &rect(x0, ya, x0 + w, yb), INK3());
+            fill(hdc, &rect(xa, ya, xb, yb), GREEN);
+        }
+        let k = self.s(2).max(2);
+        fill(hdc, &rect(xa - k / 2, b.top + self.s(3), xa + k - k / 2, b.bottom - self.s(3)), INK());
+        fill(hdc, &rect(xb - k / 2, b.top + self.s(3), xb + k - k / 2, b.bottom - self.s(3)), INK());
+        let xp = xt(self.ed_pos);
+        fill(hdc, &rect(xp - k, b.top + self.s(1), xp + k, b.bottom - self.s(1)), RED);
+
+        let sel = (self.ed_b - self.ed_a).max(0);
+        let left = if self.ed_cut { self.ed_dur - sel } else { sel };
+        let info = format!(
+            "{} / {}   ·   выделено {} – {}   ·   в новом ролике: {}",
+            clipedit::fmt_time(self.ed_pos),
+            clipedit::fmt_time(self.ed_dur),
+            clipedit::fmt_time(self.ed_a),
+            clipedit::fmt_time(self.ed_b),
+            clipedit::fmt_time(left)
+        );
+        text(hdc, &info, &self.row(390, 24), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        for (i, (t, _)) in ED_STEPS.iter().enumerate() {
+            self.option(hdc, ED_STEP0 + i as u32, &self.ed_step_rect(i), t, false, f.small);
+        }
+        self.option(hdc, ED_A, &self.ed_step_rect(6), "[ Начало тут", false, f.small);
+        self.option(hdc, ED_B, &self.ed_step_rect(7), "Конец тут ]", false, f.small);
+        self.option(hdc, ED_KEEP, &self.ed_mode_rect(0), "Оставить выделенное", !self.ed_cut, f.small);
+        self.option(hdc, ED_CUT, &self.ed_mode_rect(1), "Вырезать выделенное", self.ed_cut, f.small);
+        self.option(hdc, ED_PLAY, &self.ed_mode_rect(2), "▶ Посмотреть в плеере", false, f.small);
+        self.action_btn(hdc, ED_SAVE, &self.ed_mode_rect(3), if self.ed_busy { "Сохраняю…" } else { "Сохранить" }, true);
+        let (m, mc) = self.msg_color(
+            &self.ed_msg,
+            "Двигай красную черту по шкале (или кнопками), ставь «[ Начало тут» и «Конец тут ]». Оригинал не трогаю — новый файл ляжет рядом.",
+        );
+        text(hdc, &m, &self.row(538, 44), f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+
     unsafe fn draw_rbx_page(&self, hdc: HDC) {
         let f = &self.fonts;
         let i = &self.rbx;
@@ -3981,7 +4500,7 @@ impl App {
         let pi = self.settings.ai_provider.min(ai::PROVIDERS.len() - 1);
         let has_key = pi == 0 || !self.settings.ai_keys[pi].trim().is_empty();
         let sr = self.ai_settings_rect();
-        let kr = rect(self.cl(), self.s(570), sr.left - self.s(12), self.s(610));
+        let kr = rect(self.cl(), self.y(570), sr.left - self.s(12), self.y(610));
         let model = if self.settings.ai_model.is_empty() { "модель: авто" } else { self.settings.ai_model.as_str() };
         let kt = if pi == 0 {
             "Сейчас: без ключа (бесплатный сервер). Чтобы ИИ был умнее и быстрее — нажми «⚙ Ключ и модель» справа и вставь бесплатный ключ.".to_string()
@@ -4020,7 +4539,7 @@ impl App {
             text(hdc, &t, &r1, f.body, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             text(hdc, pr.sub, &r2, f.small, if on { SEL_TEXT() } else { INK2() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
-        let ir = rect(self.cl(), self.s(168), self.cr(), self.s(204));
+        let ir = rect(self.cl(), self.y(168), self.cr(), self.y(204));
         text(hdc, p.info, &ir, f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
 
         if pi == 0 {
@@ -4051,7 +4570,7 @@ impl App {
 
         if pi == 0 {
             self.label(hdc, "ШАГ 3 — МОДЕЛЬ: ВЫБИРАЕТСЯ САМА", 330);
-            let r = rect(self.cl(), self.s(352), self.cr(), self.s(392));
+            let r = rect(self.cl(), self.y(352), self.cr(), self.y(392));
             text(hdc, "Без ключа модель выбирать нельзя — сервер даёт ту, что свободна.", &r, f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         } else {
             let list = self.ai_models();
@@ -4078,7 +4597,7 @@ impl App {
             text(hdc, &name, &mr, f.body, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             self.option(hdc, AI_MREFRESH, &self.ai_mrefresh_rect(), "Обновить список", false, f.small);
         }
-        let hr = rect(self.cl(), self.s(398), self.cr(), self.s(424));
+        let hr = rect(self.cl(), self.y(398), self.cr(), self.y(424));
         text(
             hdc,
             "Лимит есть даже у бесплатных (обычно сотни запросов в день). Кончился — выбери другого провайдера.",
@@ -4097,7 +4616,7 @@ impl App {
             self.settings.ai_auto,
         );
         self.action_btn(hdc, AI_BACK, &self.ai_back_rect(), "← Готово, к чату", true);
-        let nr = rect(self.ai_back_rect().right + self.s(14), self.s(524), self.cr(), self.s(570));
+        let nr = rect(self.ai_back_rect().right + self.s(14), self.y(524), self.cr(), self.y(570));
         text(
             hdc,
             "Ключ хранится только на этом ПК (в настройках программы) и уходит только выбранному сервису. Можно вставить ключ и прямо в чат — я сам пойму, чей он.",
@@ -4194,35 +4713,58 @@ impl App {
         let trig = SHARED.trigger.load(Relaxed);
         let lmb = trig == TRIGGER_LMB;
 
-        // ----- шапка (картон) -----
-        text(hdc, "Автокликер", &self.r(M, 12, 300, 36), f.title, KRAFT_INK(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        // ----- шапка (картон) = заголовок окна: игра, тема, ВКЛ/ВЫКЛ, кнопки окна -----
         if self.game.name.is_empty() {
-            text(
-                hdc,
-                "кликает за тебя · бумажная версия",
-                &self.r(M + 1, 45, 400, 18),
-                f.sub,
-                KRAFT_SUB(),
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-            );
+            text(hdc, "игра не запущена", &self.r(M, 0, 420, HEADER - 4), f.sub, KRAFT_SUB(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         } else {
             // индикатор запущенной игры
-            disc(hdc, self.s(M + 6), self.s(54), self.s(5), GREEN, rgb(25, 80, 40));
+            disc(hdc, self.s(M + 6), self.s(HEADER / 2 - 2), self.s(5), GREEN, rgb(25, 80, 40));
             let gname = if self.game.is_roblox() && self.rbx.in_game && !self.rbx.game_name.is_empty() {
                 format!("запущена игра: Roblox · {}", self.rbx.game_name)
             } else {
                 format!("запущена игра: {}", self.game.name)
             };
+            let right = self.theme_rect().left - self.s(12);
             text(
                 hdc,
                 &gname,
-                &self.r(M + 16, 45, 400, 18),
+                &rect(self.s(M + 16), 0, right, self.s(HEADER - 4)),
                 f.sub,
                 KRAFT_INK(),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
             );
         }
-        let st = self.r(self.lw - M - 78, 20, 78, 30);
+        // кнопки окна
+        for i in 0..3 {
+            let br = self.wbtn_rect(i);
+            let hov = self.hover == WBTN0 + i as u32;
+            if hov {
+                fill(hdc, &br, if i == 2 { rgb(196, 43, 28) } else if dark() { rgb(70, 58, 44) } else { rgb(196, 172, 132) });
+            }
+            let fg = if hov && i == 2 { rgb(255, 255, 255) } else { KRAFT_INK() };
+            let (cx, cy) = ((br.left + br.right) / 2, (br.top + br.bottom) / 2);
+            let k = self.s(5);
+            let t = self.s(1).max(1);
+            match i {
+                0 => fill(hdc, &rect(cx - k, cy, cx + k, cy + t), fg),
+                1 => {
+                    if IsZoomed(self.hwnd) != 0 {
+                        frame(hdc, &rect(cx - k + self.s(2), cy - k, cx + k, cy + k - self.s(2)), fg, t);
+                        fill(hdc, &rect(cx - k, cy - k + self.s(2), cx + k - self.s(2), cy + k), if hov { if dark() { rgb(70, 58, 44) } else { rgb(196, 172, 132) } } else { let (kr, kg, kb) = kraft(); rgb(kr, kg, kb) });
+                        frame(hdc, &rect(cx - k, cy - k + self.s(2), cx + k - self.s(2), cy + k), fg, t);
+                    } else {
+                        frame(hdc, &rect(cx - k, cy - k, cx + k, cy + k), fg, t);
+                    }
+                }
+                _ => {
+                    for d in -k..=k {
+                        fill(hdc, &rect(cx + d, cy + d, cx + d + t + 1, cy + d + t + 1), fg);
+                        fill(hdc, &rect(cx + d, cy - d, cx + d + t + 1, cy - d + t + 1), fg);
+                    }
+                }
+            }
+        }
+        let st = self.stamp_rect();
         let sc = if on { RED } else { GREEN };
         frame(hdc, &st, sc, self.s(2).max(2));
         let inner = rect(st.left + self.s(4), st.top + self.s(4), st.right - self.s(4), st.bottom - self.s(4));
@@ -4272,6 +4814,7 @@ impl App {
             TAB_XHAIR => self.draw_xhair(hdc),
             TAB_SMART => self.draw_smart(hdc),
             TAB_AI => self.draw_ai(hdc),
+            TAB_REC => self.draw_rec(hdc),
             TAB_RBX => self.draw_rbx_page(hdc),
             _ => self.draw_where(hdc),
         }
@@ -4374,13 +4917,64 @@ fn reapply_tex(tex: &[(String, String)]) {
 
 // ---------------- оконная процедура ----------------
 
+/// Размер окна по размеру содержимого: рамки слева, справа и снизу — как у Windows, а заголовка нет
+/// (его заменяет своя шапка программы).
+unsafe fn adjust_rect(r: &mut RECT, dpi: u32) {
+    let top = r.top;
+    AdjustWindowRectExForDpi(r, WIN_STYLE, 0, 0, dpi);
+    r.top = top;
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCCALCSIZE && wp != 0 {
+        // убираем заголовок Windows: верх окна — сразу наша шапка, остальные рамки (растягивание) — как были
+        let p = &mut *(lp as *mut NCCALCSIZE_PARAMS);
+        let top = p.rgrc[0].top;
+        DefWindowProcW(hwnd, msg, wp, lp);
+        p.rgrc[0].top = top;
+        if IsZoomed(hwnd) != 0 {
+            // развёрнутое окно Windows сдвигает за край экрана на толщину рамки
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            p.rgrc[0].top += GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        }
+        return 0;
+    }
+    if msg == WM_NCHITTEST {
+        let hit = DefWindowProcW(hwnd, msg, wp, lp);
+        if hit != HTCLIENT as isize {
+            return hit;
+        }
+        let mut pt = POINT { x: (lp & 0xFFFF) as u16 as i16 as i32, y: ((lp >> 16) & 0xFFFF) as u16 as i16 as i32 };
+        ScreenToClient(hwnd, &mut pt);
+        if let Some(a) = app() {
+            let zoomed = IsZoomed(hwnd) != 0;
+            let edge = a.s(6);
+            if !zoomed && pt.y < edge {
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut cr);
+                return if pt.x < edge * 2 {
+                    HTTOPLEFT as isize
+                } else if pt.x > cr.right - edge * 2 {
+                    HTTOPRIGHT as isize
+                } else {
+                    HTTOP as isize
+                };
+            }
+            if pt.y < a.s(HEADER) {
+                let over = a.items().iter().any(|(_, r)| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom);
+                if !over {
+                    return HTCAPTION as isize;
+                }
+            }
+        }
+        return HTCLIENT as isize;
+    }
     if msg == WM_GETMINMAXINFO {
         // окно можно растягивать, но не меньше, чем влезает всё содержимое
         let dpi = GetDpiForWindow(hwnd).max(96);
         let sc = dpi as f32 / 96.0;
         let mut r = rect(0, 0, (MIN_W as f32 * sc).round() as i32, (MIN_H as f32 * sc).round() as i32);
-        AdjustWindowRectExForDpi(&mut r, WIN_STYLE, 0, 0, dpi);
+        adjust_rect(&mut r, dpi);
         let mmi = &mut *(lp as *mut MINMAXINFO);
         mmi.ptMinTrackSize = POINT { x: r.right - r.left, y: r.bottom - r.top };
         return 0;
@@ -4393,6 +4987,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SIZE => {
             if wp as u32 != SIZE_MINIMIZED {
                 a.update_size();
+            }
+            0
+        }
+        rec::WM_APP_REC => {
+            a.on_rec_events();
+            a.invalidate();
+            0
+        }
+        clipedit::WM_APP_EDIT => {
+            a.on_edit_replies();
+            a.invalidate();
+            0
+        }
+        WM_HOTKEY => {
+            match wp as i32 {
+                HK_REC => a.rec_toggle(true),
+                HK_SHOT => a.rec_shot(true),
+                _ => {}
+            }
+            a.invalidate();
+            0
+        }
+        WM_LBUTTONUP => {
+            if a.ed_drag {
+                a.ed_drag = false;
+                ReleaseCapture();
+                a.ed_seek_x(x_of(lp));
             }
             0
         }
@@ -4459,6 +5080,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 TrackMouseEvent(&mut t);
                 a.tracking = true;
             }
+            if a.ed_drag {
+                a.ed_seek_x(x_of(lp));
+            }
             let h = a.hit(x_of(lp), y_of(lp));
             if h != a.hover {
                 a.hover = h;
@@ -4499,6 +5123,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             if a.capturing && id != KEYBOX {
                 a.stop_capture();
+            }
+            if id == ED_BAR {
+                a.ed_drag = true;
+                SetCapture(hwnd);
+                a.ed_seek_x(x_of(lp));
             }
             if id != 0 {
                 a.on_click(id);
@@ -4545,6 +5174,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 TIMER_UI => {
                     a.ticks = a.ticks.wrapping_add(1);
+                    // запись: окно игры закрылось — сохраняем; время записи на кнопке — раз в секунду
+                    if rec::recording() {
+                        rec::poll();
+                        if a.ticks % 10 == 0 && a.tab == TAB_REC {
+                            a.invalidate();
+                        }
+                    }
                     // сам перезапускаю Roblox после смены его файлов (ждём, пока допишутся)
                     if a.auto_rs != 0 {
                         if a.ticks >= a.auto_rs {
@@ -4643,6 +5279,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_DESTROY => {
+            // идёт запись — дописываем файл, иначе MP4 не откроется
+            if rec::recording() {
+                rec::stop();
+            }
+            let t0 = std::time::Instant::now();
+            while rec::finishing() && t0.elapsed() < std::time::Duration::from_secs(8) {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
             a.boost.restore_all();
             a.zoom.hide();
             a.zoom.set_color(None);
@@ -4807,7 +5451,7 @@ fn main() {
         let dpi = GetDpiForWindow(hwnd).max(96);
         let scale = dpi as f32 / 96.0;
         let mut wr = rect(0, 0, (W0 as f32 * scale).round() as i32, (H0 as f32 * scale).round() as i32);
-        AdjustWindowRectExForDpi(&mut wr, style, 0, 0, dpi);
+        adjust_rect(&mut wr, dpi);
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -4818,7 +5462,7 @@ fn main() {
         let wh = (wr.bottom - wr.top).min(wa.bottom - wa.top);
         let x = wa.left + ((wa.right - wa.left) - ww) / 2;
         let y = wa.top + ((wa.bottom - wa.top) - wh).max(0) / 2;
-        SetWindowPos(hwnd, null_mut(), x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(hwnd, null_mut(), x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 
         set_caption_colors(hwnd);
 
@@ -4889,6 +5533,20 @@ fn main() {
             picking: false,
             cap_prev: [false; 256],
             tab: TAB_CLICKER,
+            rec_view: 0,
+            rec_msg: String::new(),
+            rec_files: Vec::new(),
+            rec_hk_fail: false,
+            ed_path: None,
+            ed_dur: 0,
+            ed_pos: 0,
+            ed_a: 0,
+            ed_b: 0,
+            ed_cut: false,
+            ed_img: None,
+            ed_busy: false,
+            ed_drag: false,
+            ed_msg: String::new(),
             settings,
             indicator: indicator::Indicator::new(hinst),
             zoom: zoom::Zoom::new(hinst),
@@ -4969,6 +5627,14 @@ fn main() {
         let worker = clicker::spawn();
 
         SetTimer(hwnd, TIMER_UI, 100, None);
+        // запись: события и горячие клавиши F7 (запись) / F8 (скриншот)
+        rec::set_notify(hwnd as isize);
+        clipedit::set_notify(hwnd as isize);
+        let hk1 = RegisterHotKey(hwnd, HK_REC, MOD_NOREPEAT, VK_F7 as u32);
+        let hk2 = RegisterHotKey(hwnd, HK_SHOT, MOD_NOREPEAT, VK_F8 as u32);
+        if let Some(a) = app() {
+            a.rec_hk_fail = hk1 == 0 || hk2 == 0;
+        }
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
 

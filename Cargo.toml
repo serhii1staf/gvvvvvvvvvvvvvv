@@ -1,6 +1,6 @@
 [package]
 name = "auto_clicker"
-version = "2.9.8"
+version = "2.9.9"
 edition = "2021"
 description = "Автокликер для Windows: клики на ЛКМ, зум на ПКМ, ускорение игр, бумажный стиль"
 license = "MIT"
@@ -38,6 +38,25 @@ serde_json = "1"
 # аватарки и картинки прицела
 png = "0.17"
 jpeg-decoder = { version = "0.3", default-features = false }
+# запись игры и скриншоты (Windows Graphics Capture + аппаратный кодировщик), редактор записей
+windows-capture = { path = "vendor/windows-capture" }
+windows = { version = "0.62.2", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Graphics_Imaging",
+    "Media_Core",
+    "Media_Editing",
+    "Media_MediaProperties",
+    "Media_Transcoding",
+    "Storage",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
+windows-future = "0.3.2"
 
 # Только для сборки (иконка, манифест, сведения о файле).
 [target.'cfg(windows)'.build-dependencies]

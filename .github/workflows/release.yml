@@ -111,7 +111,7 @@ jobs:
           try {
             $rv = (Invoke-RestMethod 'https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer' -TimeoutSec 20).clientVersionUpload
             Add-Type -AssemblyName System.IO.Compression.FileSystem
-            foreach ($pk in @(@('content-textures3.zip', 'PlatformContent\pc\textures'), @('content-sounds.zip', 'content\sounds'), @('content-fonts.zip', 'content\fonts'), @('extracontent-luapackages.zip', 'ExtraContent\LuaPackages'))) {
+            foreach ($pk in @(@('content-textures3.zip', 'PlatformContent\pc\textures'), @('content-sounds.zip', 'content\sounds'), @('content-fonts.zip', 'content\fonts'), @('extracontent-luapackages.zip', 'ExtraContent\LuaPackages'), @('content-sky.zip', 'content\sky'))) {
               $zf = Join-Path $env:TEMP $pk[0]
               Invoke-WebRequest "https://setup.rbxcdn.com/$rv-$($pk[0])" -OutFile $zf -TimeoutSec 60
               $za = [IO.Compression.ZipFile]::OpenRead($zf)
@@ -145,6 +145,8 @@ jobs:
           $famj = Join-Path $rbv 'content\fonts\families\BuilderSans.json'
           $sprite = Join-Path $rbv 'ExtraContent\LuaPackages\Packages\_Index\FoundationImages\FoundationImages\SpriteSheets\img_set_1x_1.png'
           $famHash = if (Test-Path $famj) { (Get-FileHash $famj).Hash } else { '' }
+          $sun = Join-Path $rbv 'content\sky\sun.jpg'
+          $sunHash = if (Test-Path $sun) { (Get-FileHash $sun).Hash } else { '' }
           $spriteHash = if (Test-Path $sprite) { (Get-FileHash $sprite).Hash } else { '' }
           $sky = Join-Path $rbv 'PlatformContent\pc\textures\sky\sky512_bk.tex'
           [IO.File]::WriteAllText($rbjson, '{ "FFlagUserOwnFlag": "True" }')
@@ -211,6 +213,8 @@ jobs:
           $script:gameWnd = [IntPtr]::Zero
           function AppPt($lx, $ly) {
             $pt = New-Object W+POINT
+            # координаты содержимого — в старой раскладке (шапка была на 40 выше), как в r() в main.rs
+            if ($ly -ge 80) { $ly = $ly - 40 }
             $pt.X = [int]($lx * $sc); $pt.Y = [int]($ly * $sc)
             [W]::ClientToScreen($h, [ref]$pt) | Out-Null
             return $pt
@@ -239,7 +243,7 @@ jobs:
             ClickAt $pt.X $pt.Y
           }
           # вкладки — карточки в левой колонке (как tab_rect в main.rs)
-          function Tab($i) { ClickApp 122 (117 + $i * 41) }
+          function Tab($i) { ClickApp 122 (107 + $i * 38) }
           function Alive($what) {
             if ($p.HasExited) {
               $ev = (Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1002,1026} -MaxEvents 3 -ErrorAction SilentlyContinue |
@@ -452,11 +456,11 @@ jobs:
               Write-Host "::error::«Максимум FPS» записал не те флаги: $($j -replace '\s+', ' ')"; exit 1
             }
             Write-Host "::notice::«Максимум FPS»: $($j -replace '\s+', ' ')"
-            # текстуры и звуки: страница с предпросмотром, «Пластик» → «Золото», смерть — без звука
+            # текстуры и звуки: страница с предпросмотром, «Пластик» → «Светлее», смерть — без звука
             ClickApp 382 581                               # «Текстуры и звуки →»
             Start-Sleep -Seconds 2                         # поиск файлов Roblox в фоне
             ClickApp 302 141                               # «Пластик»
-            ClickApp 389 236                               # плитка «Золото»
+            ClickApp 476 236                               # плитка «Светлее»
             Start-Sleep -Seconds 3
             $d = [IO.File]::ReadAllBytes($dds)
             $sig = [Text.Encoding]::ASCII.GetString($d, 32, 4)
@@ -483,16 +487,16 @@ jobs:
             if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -notmatch 'x_autors=0') { Write-Host "::error::Галочка «Сам перезапускать Roblox» не выключилась"; exit 1 }
             # как выглядит файл, который увидит Roblox: родной и наш — в картинки
             Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$dds.autoclicker-orig`"", 'docs/texture-plastic-orig.png' -Wait
-            Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$dds`"", 'docs/texture-plastic-gold.png' -Wait
+            Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$dds`"", 'docs/texture-plastic-light.png' -Wait
             # яркость как у родной (Roblox умножает текстуру на цвет детали): иначе узор «выгорает» или темнит деталь
-            $lum = foreach ($pf in @('docs/texture-plastic-orig.png', 'docs/texture-plastic-gold.png')) {
+            $lum = foreach ($pf in @('docs/texture-plastic-orig.png', 'docs/texture-plastic-light.png')) {
               $bm = [System.Drawing.Bitmap]::FromFile((Resolve-Path $pf)); $sum = 0; $cnt = 0
               for ($yy = 0; $yy -lt [Math]::Min(128, $bm.Height); $yy += 4) { for ($xx = 0; $xx -lt $bm.Width; $xx += 4) {
                 $c = $bm.GetPixel($xx, $yy); $sum += 0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B; $cnt++ } }
               $bm.Dispose(); [Math]::Round($sum / $cnt / 255, 2)
             }
-            Write-Host "::notice::Яркость пластика: родной $($lum[0]), «Золото» $($lum[1])"
-            if ($lum[1] -lt 0.36 -or $lum[1] -gt 0.62) { Write-Host "::error::«Золото» не той яркости: $($lum[1]) (родной $($lum[0]))"; exit 1 }
+            Write-Host "::notice::Яркость пластика: родной $($lum[0]), «Светлее» $($lum[1])"
+            if ($lum[1] -lt 0.56 -or $lum[1] -gt 0.76) { Write-Host "::error::«Светлее» не той яркости: $($lum[1]) (родной $($lum[0]))"; exit 1 }
             if (Test-Path $sky) {
               ClickApp 476 141                             # «Небо»
               ClickApp 737 236                             # плитка «Звёзды» (у неба свои цвета, 6-я плитка)
@@ -503,6 +507,16 @@ jobs:
               if ([Text.Encoding]::ASCII.GetString($sb, 32, 4) -ne 'ACL2') { Write-Host "::error::Небо не заменено"; exit 1 }
               Write-Host "::notice::Небо заменено ($($sb.Length) байт)"
             }
+            # солнце: стандартное солнце Roblox (content\sky\sun.jpg) — «Сердце»
+            if ($sunHash) {
+              ClickApp 563 141                             # «Солнце»
+              ClickApp 650 236                             # плитка «Сердце»
+              Start-Sleep -Seconds 2
+              $sb = [IO.File]::ReadAllBytes($sun)
+              if ($sb[1] -ne 0x50 -or $sb[2] -ne 0x4E -or -not (Test-Path "$sun.autoclicker-orig")) { Write-Host "::error::Солнце не заменено"; exit 1 }
+              Copy-Item $sun docs/sky-sun-heart.png
+              Write-Host "::notice::Солнце → «Сердце» (PNG $($sb.Length) байт, оригинал сохранён)"
+            } else { Write-Host "::warning::Нет content\sky\sun.jpg — проверка солнца пропущена" }
             # файл материала от 2.9.3 (Roblox его не читает) — программа должна была убрать его сама
             if ((Test-Path $metal) -or (Test-Path "$metal.autoclicker-new") -or (Test-Path (Split-Path $metal))) {
               Write-Host "::error::Старый файл металла от 2.9.3 не убран"; exit 1
@@ -573,7 +587,7 @@ jobs:
             Shot ([int]($sw / 2) - 160) ([int]($sh / 2) - 110) 320 220 "docs/crosshair-screen.png"
             if (-not $xvis) { Write-Host "::error::Прицел поверх экрана не показался"; exit 1 }
             Write-Host "::notice::Свой прицел: окно поверх экрана показано"
-            ClickApp 810 35                                # тёмная тема
+            ClickApp 696 19                                # тёмная тема
             Start-Sleep -Milliseconds 400
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-dark-crosshair.png"
@@ -594,7 +608,7 @@ jobs:
             Start-Sleep -Seconds 3
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-dark-smart.png"
-            ClickApp 810 35                                # обратно светлая
+            ClickApp 696 19                                # обратно светлая
             ClickApp 122 455
             Start-Sleep -Milliseconds 800
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
@@ -640,6 +654,42 @@ jobs:
               Write-Host "::notice::Отчёт Roblox: $(($rr -replace '\s+', ' ').Substring(0, [Math]::Min(900, ($rr -replace '\s+', ' ').Length)))"
               if ($rr -notmatch 'Joining game: [1-9]') { Write-Host "::error::Отчёт не нашёл вход в игру в тестовом логе"; exit 1 }
             } else { Write-Host "::error::Отчёт Roblox не записан"; exit 1 }
+            # ---- запись игры (F7), скриншот (F8), редактор ----
+            Tab 8
+            Start-Sleep -Milliseconds 400
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-record-empty.png"
+            $vd = if (Test-Path (Join-Path $env:USERPROFILE 'Videos')) { Join-Path $env:USERPROFILE 'Videos\AutoClicker' } else { Join-Path $env:USERPROFILE 'AutoClicker' }
+            GameFront
+            Press 0x77                                     # F8 — скриншот окна «игры»
+            Start-Sleep -Seconds 2
+            Press 0x76                                     # F7 — начать запись
+            Start-Sleep -Seconds 4
+            Press 0x76                                     # F7 — остановить
+            Start-Sleep -Seconds 5
+            Alive "запись F7"
+            $mp4 = Get-ChildItem $vd -Filter *.mp4 -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            $png = Get-ChildItem $vd -Filter *.png -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($png) { Copy-Item $png.FullName docs/record-shot.png; Write-Host "::notice::Скриншот F8: $($png.Name) $($png.Length) байт" } else { Write-Host "::warning::Скриншот F8 не появился" }
+            if ($mp4 -and $mp4.Length -gt 1000) {
+              Write-Host "::notice::Запись F7: $($mp4.Name) $($mp4.Length) байт"
+              ClickApp 610 493                             # запись в списке → редактор
+              Start-Sleep -Seconds 5
+              Alive "открыть редактор"
+              [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+              AppShot "docs/screenshot-editor.png"
+              ClickApp 871 513                             # «Сохранить»
+              for ($k = 0; $k -lt 25 -and -not (Get-ChildItem $vd -Filter '*монтаж*.mp4' -ErrorAction SilentlyContinue); $k++) { Start-Sleep -Seconds 1 }
+              Start-Sleep -Seconds 2
+              Alive "сохранить монтаж"
+              $ed = Get-ChildItem $vd -Filter '*монтаж*.mp4' -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($ed) { Write-Host "::notice::Редактор сохранил: $($ed.Name) $($ed.Length) байт" } else { Write-Host "::warning::Редактор не сохранил файл" }
+              [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+              AppShot "docs/screenshot-editor-saved.png"
+              ClickApp 883 104                             # «← К записям»
+            } else { Write-Host "::warning::Запись F7 не появилась (на раннере может не быть видеокодировщика)" }
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-record.png"
             # ---- 7. вкладка «FPS»: ускорение и перезапуск Roblox ----
             Tab 4
             Start-Sleep -Milliseconds 2500                 # ускорение пересчитывается раз в 2 с
@@ -683,6 +733,7 @@ jobs:
             Write-Host "::notice::«Вернуть всё как было»: родная текстура материала на месте"
             if ($famHash -and ((Get-FileHash $famj).Hash -ne $famHash -or (Test-Path "$famj.autoclicker-orig"))) { Write-Host "::error::«Вернуть всё» не вернул шрифт Roblox"; exit 1 }
             if ($famHash -and (Test-Path (Join-Path (Split-Path $famj) 'GothamSSm.json'))) { Write-Host "::error::«Вернуть всё» не убрал наш файл Gotham"; exit 1 }
+            if ($sunHash -and ((Get-FileHash $sun).Hash -ne $sunHash)) { Write-Host "::error::«Вернуть всё» не вернул солнце"; exit 1 }
             if ($spriteHash -and ((Get-FileHash $sprite).Hash -ne $spriteHash -or (Test-Path "$sprite.autoclicker-orig"))) { Write-Host "::error::«Вернуть всё» не вернул значки Roblox"; exit 1 }
             $x = Get-Content $gbs -Raw
             if ($x -match 'PreferredTransparency' -or $x -match 'ReducedMotion') { Write-Host "::error::«Вернуть всё» не вернул настройки меню Roblox: $x"; exit 1 }

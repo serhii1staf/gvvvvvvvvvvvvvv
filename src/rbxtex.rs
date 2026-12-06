@@ -32,6 +32,9 @@ pub enum Kind {
     Sky,
     /// звук персонажа (mp3/ogg/wav — Roblox узнаёт формат по содержимому)
     Sound,
+    /// картинка неба (солнце, луна): у Roblox JPG, кладём PNG — Roblox узнаёт формат по содержимому.
+    /// Рисуется «светом»: чёрное — прозрачное.
+    Pic,
 }
 
 pub struct Target {
@@ -59,7 +62,7 @@ pub const TARGETS: &[Target] = &[
     Target {
         id: "plastic",
         name: "Пластик",
-        hint: "Материал Plastic (зернистый) — в классических играх вроде Crossroads. SmoothPlastic (гладкий) не меняется — у него нет текстуры.",
+        hint: "Детали из Plastic (оружие, модели): Roblox берёт только светлоту — делает темнее, светлее или гладко. SmoothPlastic не меняется.",
         files: &["PlatformContent\\pc\\textures\\plastic\\diffuse.dds"],
         kind: Kind::Dds,
     },
@@ -83,6 +86,20 @@ pub const TARGETS: &[Target] = &[
             "PlatformContent\\pc\\textures\\sky\\sky512_up.tex",
         ],
         kind: Kind::Sky,
+    },
+    Target {
+        id: "sun",
+        name: "Солнце",
+        hint: "Солнце в небе — в любой игре, где автор оставил стандартное солнце (так почти везде, даже со своим небом). Чёрное — прозрачное.",
+        files: &["content\\sky\\sun.jpg"],
+        kind: Kind::Pic,
+    },
+    Target {
+        id: "moon",
+        name: "Луна",
+        hint: "Луна ночью — в любой игре со стандартной луной (почти везде). Своё фото тоже можно: чёрное — прозрачное.",
+        files: &["content\\sky\\moon.jpg"],
+        kind: Kind::Pic,
     },
     mat!("metal", "Металл", "Материал Metal: машины, оружие, заборы, двери. Работает в любой игре, где автор не поставил свою текстуру."),
     mat!("wood", "Дерево", "Материал Wood: ящики, мебель, деревья. Работает в любой игре, где автор не поставил свою текстуру."),
@@ -125,14 +142,40 @@ pub const TARGETS: &[Target] = &[
     Target { id: "s_water", name: "Вода", hint: "", files: &["content\\sounds\\impact_water.mp3"], kind: Kind::Sound },
 ];
 
-/// Готовые узоры (id, название).
+/// Готовые узоры пластика (id, название). Roblox берёт у текстуры пластика только светлоту
+/// (рисунок «зерна») и умножает на цвет детали — поэтому цветные узоры он не показывает,
+/// а светлее / темнее / гладко — показывает.
 pub const PRESETS: [(&str, &str); 6] = [
-    ("gold", "Золото"),
-    ("carbon", "Карбон"),
-    ("camo", "Камуфляж"),
-    ("neon", "Неон"),
+    ("smooth", "Гладкая"),
+    ("light", "Светлее"),
+    ("darker", "Темнее"),
     ("dark", "Тёмная"),
-    ("clean", "Гладкая"),
+    ("black", "Чёрная"),
+    ("grain", "Зерно"),
+];
+
+/// Узоры прошлых версий (в настройках могли остаться) — по-прежнему рисуются.
+const LEGACY_PRESETS: [(&str, &str); 5] =
+    [("gold", "Золото"), ("carbon", "Карбон"), ("camo", "Камуфляж"), ("neon", "Неон"), ("clean", "Гладкая")];
+
+/// Солнце (рисуется светом: чёрное — прозрачное).
+pub const SUN_PRESETS: [(&str, &str); 6] = [
+    ("sun_big", "Большое"),
+    ("sun_red", "Красное"),
+    ("sun_blue", "Голубое"),
+    ("sun_heart", "Сердце"),
+    ("sun_star", "Звезда"),
+    ("sun_none", "Без солнца"),
+];
+
+/// Луна.
+pub const MOON_PRESETS: [(&str, &str); 6] = [
+    ("moon_full", "Полная"),
+    ("moon_red", "Кровавая"),
+    ("moon_blue", "Голубая"),
+    ("moon_heart", "Сердце"),
+    ("moon_smile", "Смайл"),
+    ("moon_none", "Без луны"),
 ];
 
 /// Цвета неба (небо — 6 граней с одной картинкой, поэтому ровный цвет с лёгкой дымкой).
@@ -147,15 +190,23 @@ pub const SKY_PRESETS: [(&str, &str); 6] = [
 
 /// Узоры для цели: у неба — свои цвета.
 pub fn presets_for(id: &str) -> &'static [(&'static str, &'static str); 6] {
-    if target(id).map(|t| t.kind == Kind::Sky).unwrap_or(false) {
-        &SKY_PRESETS
-    } else {
-        &PRESETS
+    match id {
+        "sun" => &SUN_PRESETS,
+        "moon" => &MOON_PRESETS,
+        _ if target(id).map(|t| t.kind == Kind::Sky).unwrap_or(false) => &SKY_PRESETS,
+        _ => &PRESETS,
     }
 }
 
 fn is_preset(src: &str) -> Option<&'static str> {
-    PRESETS.iter().chain(SKY_PRESETS.iter()).find(|(id, _)| *id == src).map(|(_, n)| *n)
+    PRESETS
+        .iter()
+        .chain(SKY_PRESETS.iter())
+        .chain(SUN_PRESETS.iter())
+        .chain(MOON_PRESETS.iter())
+        .chain(LEGACY_PRESETS.iter())
+        .find(|(id, _)| *id == src)
+        .map(|(_, n)| *n)
 }
 
 /// Версии Roblox, куда записать не получилось (файл есть, но он не наш) — для подсказки.
@@ -385,6 +436,8 @@ pub fn apply_image(id: &str, img: &Img) -> Result<usize, String> {
             build_dds(orig, img)
         } else if t.kind == Kind::Sky {
             png_full(&cover(img, 512, 512)).ok_or_else(|| "не получилось собрать PNG".to_string())
+        } else if t.kind == Kind::Pic {
+            png_full(&cover(img, 256, 256)).ok_or_else(|| "не получилось собрать PNG".to_string())
         } else {
             Err("родной файл не DDS — такой не трогаю".into())
         }
@@ -422,11 +475,28 @@ pub fn apply_src(id: &str, src: &str) -> Result<usize, String> {
 
 /// Картинка, которая пойдёт в файл Roblox (для текстур — с подогнанной яркостью).
 fn final_image(t: &Target, src: &str) -> Option<Img> {
+    if t.kind == Kind::Pic && is_preset(src).is_none() {
+        // своё фото для солнца/луны: прозрачное — чёрным (Roblox рисует их светом, чёрное не видно)
+        let mut img = crate::xhair::load_image(src)?;
+        for p in img.px.iter_mut() {
+            let a = *p >> 24;
+            let mix = |c: u32| c * a / 255;
+            *p = 0xFF00_0000 | mix((*p >> 16) & 0xFF) << 16 | mix((*p >> 8) & 0xFF) << 8 | mix(*p & 0xFF);
+        }
+        return Some(img);
+    }
     let mut img = source_image(src)?;
-    if t.kind != Kind::Sky {
+    if t.kind == Kind::Dds || t.kind == Kind::Mat {
         // Родная текстура пластика — серая около 48 % яркости: Roblox умножает её на цвет детали (×2).
-        // Подгоняем узор к той же средней яркости — иначе светлые узоры «выгорают», а тёмные дают просто тёмную деталь.
-        calibrate(&mut img, if src == "dark" { 0.17 } else { 0.48 });
+        // Подгоняем к нужной средней яркости: 48 % — цвет детали как был, меньше — темнее, больше — светлее.
+        let target = match src {
+            "light" => 0.66,
+            "darker" => 0.30,
+            "dark" => 0.17,
+            "black" => 0.05,
+            _ => 0.48,
+        };
+        calibrate(&mut img, target);
     }
     Some(img)
 }
@@ -442,7 +512,7 @@ pub fn calibrate(img: &mut Img, target: f32) {
         sum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
     }
     let avg = (sum / img.px.len() as f64).max(0.01) as f32;
-    let k = (target / avg).clamp(0.2, 6.0);
+    let k = (target / avg).clamp(0.05, 6.0);
     for p in img.px.iter_mut() {
         let c = |v: u32| ((v as f32 * k).round().clamp(0.0, 255.0)) as u32;
         *p = 0xFF00_0000 | c((*p >> 16) & 0xFF) << 16 | c((*p >> 8) & 0xFF) << 8 | c(*p & 0xFF);
@@ -1065,12 +1135,73 @@ pub fn preset(id: &str) -> Img {
                     let v = 0.13 + noise(fx * 16.0, fy * 16.0, 16, 5) * 0.06;
                     rgb(v, v, v)
                 }
+                "smooth" => rgb(0.48, 0.48, 0.48),
+                "light" | "darker" | "black" => {
+                    // ровный серый с лёгким «зерном», как у родного (яркость подгонится сама)
+                    let v = 0.42 + noise(fx * 16.0, fy * 16.0, 16, 5) * 0.12;
+                    rgb(v, v, v)
+                }
+                "grain" => {
+                    // крупное контрастное зерно
+                    let v = 0.15 + noise(fx * 12.0, fy * 12.0, 12, 41) * 0.55 + hash(x, y, 43) * 0.18;
+                    rgb(v, v, v)
+                }
+                s if s.starts_with("sun_") || s.starts_with("moon_") => sky_body(s, fx, fy),
                 _ => rgb(0.82, 0.82, 0.82),
             };
             px[(y * n + x) as usize] = c;
         }
     }
     Img { w: n, h: n, px }
+}
+
+/// Солнце и луна (на чёрном — Roblox рисует их светом, чёрное прозрачное).
+fn sky_body(id: &str, fx: f32, fy: f32) -> u32 {
+    let (dx, dy) = (fx - 0.5, fy - 0.5);
+    let d = (dx * dx + dy * dy).sqrt();
+    let ang = dy.atan2(dx);
+    // мягкий край диска радиуса r и свечение вокруг
+    let disc = |r: f32| ((r - d) * 90.0).clamp(0.0, 1.0);
+    let glow = |r: f32, k: f32| if d > r { (-(d - r) * k).exp() } else { 1.0 };
+    // сердце: (x²+y²−1)³ − x²y³ ≤ 0
+    let heart = |sc: f32| {
+        let (x, y) = (dx * sc, -dy * sc + 0.25);
+        let v = (x * x + y * y - 1.0).powi(3) - x * x * y * y * y;
+        (-v * 40.0).clamp(0.0, 1.0)
+    };
+    let (r, g, b, a) = match id {
+        "sun_big" => {
+            let c = disc(0.27).max(glow(0.27, 9.0) * 0.8);
+            (1.0, 0.95, 0.78, c)
+        }
+        "sun_red" => (1.0, 0.28, 0.12, disc(0.2).max(glow(0.2, 10.0) * 0.7)),
+        "sun_blue" => (0.45, 0.75, 1.0, disc(0.2).max(glow(0.2, 10.0) * 0.7)),
+        "sun_heart" => (1.0, 0.35, 0.6, heart(3.2).max(glow(0.28, 12.0) * 0.35)),
+        "sun_star" => {
+            let rr = 0.12 + 0.2 * ((5.0 * ang).cos() * 0.5 + 0.5).powi(4);
+            (1.0, 0.86, 0.3, ((rr - d) * 90.0).clamp(0.0, 1.0).max(glow(0.14, 12.0) * 0.4))
+        }
+        "moon_full" | "moon_red" | "moon_blue" => {
+            let crater = noise(fx * 6.0, fy * 6.0, 6, 51) * 0.35 + noise(fx * 14.0, fy * 14.0, 14, 52) * 0.15;
+            let v = disc(0.4) * (0.62 + crater);
+            match id {
+                "moon_red" => (0.95 * v, 0.3 * v, 0.2 * v, 1.0),
+                "moon_blue" => (0.55 * v, 0.78 * v, 1.0 * v, 1.0),
+                _ => (0.92 * v, 0.92 * v, 0.88 * v, 1.0),
+            }
+        }
+        "moon_heart" => (1.0, 0.75, 0.85, heart(2.6)),
+        "moon_smile" => {
+            let face = disc(0.4);
+            let eye = |ex: f32| ((0.05 - ((dx - ex).powi(2) + (dy + 0.1).powi(2)).sqrt()) * 90.0).clamp(0.0, 1.0);
+            let ring = (d - 0.22).abs();
+            let smile = if dy > 0.05 { ((0.03 - ring) * 90.0).clamp(0.0, 1.0) } else { 0.0 };
+            let cut = 1.0 - eye(-0.13).max(eye(0.13)).max(smile);
+            (1.0, 0.85, 0.25, face * cut)
+        }
+        _ => (0.0, 0.0, 0.0, 0.0),
+    };
+    rgb(r * a, g * a, b * a)
 }
 
 /// Картинка для материала: готовый узор по id или файл PNG/JPG (прозрачное — на сером).
