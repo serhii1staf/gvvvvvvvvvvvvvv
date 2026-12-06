@@ -344,7 +344,7 @@ jobs:
             Stop-Process -Id $game.Id -Force -ErrorAction SilentlyContinue
 
             # ---- 6. вкладка «Графика»: индикатор игры, цвета, флаги Roblox ----
-            $rbp = Start-Process (Join-Path $rbv 'RobloxPlayerBeta.exe') -ArgumentList '-n', '120', '127.0.0.1' -WindowStyle Hidden -PassThru
+            $rbp = Start-Process (Join-Path $rbv 'RobloxPlayerBeta.exe') -ArgumentList '-n', '600', '127.0.0.1' -WindowStyle Hidden -PassThru
             Start-Sleep -Seconds 3                         # автокликер ищет игру раз в 2 с
             Tab 3
             ClickApp 389 129                               # цвета «Сочные»
