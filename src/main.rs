@@ -3977,7 +3977,7 @@ impl App {
                 return fg as isize;
             }
         }
-        rec::window_of(self.game.pid).unwrap_or(0)
+        rec::window_of(self.game.pid).or_else(rec::find_roblox).unwrap_or(0)
     }
 
     unsafe fn rec_toggle(&mut self, hotkey: bool) {

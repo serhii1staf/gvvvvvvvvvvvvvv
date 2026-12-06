@@ -151,6 +151,13 @@ pub fn window_of(pid: u32) -> Option<isize> {
     (f.best != 0).then_some(f.best)
 }
 
+/// Окно Roblox по классу окна (на случай, если процесс игры не определился — например, Roblox из Microsoft Store).
+pub fn find_roblox() -> Option<isize> {
+    let class: Vec<u16> = "WINDOWSCLIENT\0".encode_utf16().collect();
+    let h = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(class.as_ptr(), std::ptr::null()) };
+    (!h.is_null()).then_some(h as isize)
+}
+
 /// Где внутри захваченного кадра окна лежит картинка игры (без рамки и заголовка Windows,
 /// по желанию — без верхней панели Roblox). x, y, ширина, высота — чётные, в пикселях кадра.
 fn client_box(hwnd: isize, fw: u32, fh: u32, crop_top: bool) -> (u32, u32, u32, u32) {

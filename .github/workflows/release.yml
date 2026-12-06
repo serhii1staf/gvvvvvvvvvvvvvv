@@ -660,7 +660,17 @@ jobs:
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-record-empty.png"
             $vd = if (Test-Path (Join-Path $env:USERPROFILE 'Videos')) { Join-Path $env:USERPROFILE 'Videos\AutoClicker' } else { Join-Path $env:USERPROFILE 'AutoClicker' }
+            # окно «игры» закрыли раньше — открываем заново только для записи
+            $game2 = Start-Process pwsh -ArgumentList '-NoProfile', '-File', '.github\ci\game.ps1', $gx, $gy, $gw, $gh, $cnt -PassThru
+            $script:gameWnd = [IntPtr]::Zero
+            for ($k = 0; $k -lt 20; $k++) {
+              Start-Sleep -Seconds 1
+              $script:gameWnd = [W]::FindWindow([NullString]::Value, 'Game')
+              if ($script:gameWnd -ne [IntPtr]::Zero -and $k -ge 3) { break }
+            }
+            if ($script:gameWnd -eq [IntPtr]::Zero) { Write-Host "::warning::Окно «игры» для записи не открылось" }
             GameFront
+            [W]::SetCursorPos($gcx, $gcy) | Out-Null
             Press 0x77                                     # F8 — скриншот окна «игры»
             Start-Sleep -Seconds 2
             Press 0x76                                     # F7 — начать запись
@@ -668,6 +678,8 @@ jobs:
             Press 0x76                                     # F7 — остановить
             Start-Sleep -Seconds 5
             Alive "запись F7"
+            Stop-Process -Id $game2.Id -Force -ErrorAction SilentlyContinue
+            $script:gameWnd = [IntPtr]::Zero
             $mp4 = Get-ChildItem $vd -Filter *.mp4 -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
             $png = Get-ChildItem $vd -Filter *.png -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($png) { Copy-Item $png.FullName docs/record-shot.png; Write-Host "::notice::Скриншот F8: $($png.Name) $($png.Length) байт" } else { Write-Host "::warning::Скриншот F8 не появился" }
