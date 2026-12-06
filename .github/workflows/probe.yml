@@ -7,20 +7,17 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: Как новый Roblox грузит свои файлы
+      - name: Шрифты и интерфейс Roblox
         shell: bash
         run: |
           v=$(curl -s https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer | jq -r .clientVersionUpload)
-          curl -s "https://setup.rbxcdn.com/$v-rbxPkgManifest.txt" > m.txt
-          echo "::notice::манифест ($(wc -l < m.txt) строк): $(tr '\r\n' '  ' < m.txt | cut -c1-3000)"
-          curl -s -o app.zip "https://setup.rbxcdn.com/$v-RobloxApp.zip"
-          echo "::notice::RobloxApp.zip: $(unzip -l app.zip | awk 'NR>3 {print $4"="$1}' | grep -v '^=' | tr '\n' ' ' | cut -c1-3500)"
-          unzip -q -o app.zip RobloxPlayerBeta.exe -d app || unzip -q -o app.zip -d app
-          exe=$(find app -iname 'RobloxPlayerBeta.exe' | head -1)
-          ls -la "$exe"
-          strings -n 6 "$exe" > s.txt
-          strings -n 6 -el "$exe" >> s.txt
-          for pat in 'PlatformContent' 'sky512' 'studs.dds' 'textures/plastic' 'rbxasset://' 'content-' '\.pak' 'ContentArchive' 'LocalContent' 'contentFolder' 'ContentFolder' 'ExtraContent' 'asset_overlay' 'rbxassetcache' 'mountContent' 'OverlayContent'; do
-            echo "::notice::[$pat] $(grep -i -- "$pat" s.txt | sort -u | head -25 | tr '\n' '|' | cut -c1-900)"
+          for p in content-fonts.zip content-platform-fonts.zip; do
+            curl -s -o $p "https://setup.rbxcdn.com/$v-$p"
+            echo "::notice::$p: $(unzip -l $p | awk 'NR>3 {print $4"="$1}' | grep -v '^=' | tr '\n' ' ' | cut -c1-3800)"
           done
+          f=$(unzip -l content-fonts.zip | awk '{print $4}' | grep -i 'families.*builder.*json' | head -1)
+          [ -z "$f" ] && f=$(unzip -l content-fonts.zip | awk '{print $4}' | grep -i 'families.*json' | head -1)
+          echo "::notice::пример $f: $(unzip -p content-fonts.zip "$f" | tr '\r\n' '  ' | cut -c1-1500)"
+          f2=$(unzip -l content-fonts.zip | awk '{print $4}' | grep -i 'families.*json' | grep -i 'source\|gotham\|arial' | head -1)
+          echo "::notice::пример $f2: $(unzip -p content-fonts.zip "$f2" | tr '\r\n' '  ' | cut -c1-800)"
           true
