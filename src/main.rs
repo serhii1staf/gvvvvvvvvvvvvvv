@@ -144,6 +144,9 @@ const TEXPAT0: u32 = 320; // 320..=327 — узор (0 — родная, 7 — �
 const TEXBACK: u32 = 330;
 const TEXOPEN: u32 = 331;
 const TEXFIX: u32 = 332;
+const TEXTRY: u32 = 333;
+/// Crossroads — классическая карта Roblox: стандартное небо, пластик с шипами, стандартные звуки.
+const TEST_PLACE: &str = "roblox://experiences/start?placeId=1818";
 const SND0: u32 = 340; // 340..=357 — звук (ряд*3 + 0 родной / 1 без звука / 2 свой файл)
 
 const TAB_CLICKER: u8 = 0;
@@ -502,6 +505,12 @@ impl App {
     fn texfix_rect(&self) -> RECT {
         self.r(CX + self.cw() - 250, 158, 250, 24)
     }
+    /// «Проверить в Crossroads» — справа в ряду целей (целей всего три)
+    fn textry_rect(&self) -> RECT {
+        let a = self.texmat_rect(5);
+        let b = self.texmat_rect(7);
+        rect(a.left, a.top, b.right, b.bottom)
+    }
     fn texmat_rect(&self, i: usize) -> RECT {
         self.cols(8, i, 126, 30)
     }
@@ -745,7 +754,10 @@ impl App {
                     v.push((TEXFIX, self.texfix_rect()));
                 }
                 if let Some((imgs, snds, _)) = &self.tex_scan {
-                    for i in 0..imgs.len().min(8) {
+                    if !imgs.is_empty() || !snds.is_empty() {
+                        v.push((TEXTRY, self.textry_rect()));
+                    }
+                    for i in 0..imgs.len().min(5) {
                         v.push((TEXMAT0 + i as u32, self.texmat_rect(i)));
                     }
                     if !imgs.is_empty() {
@@ -1156,6 +1168,14 @@ impl App {
                 self.tex_rescan();
             }
             TEXBACK => self.gfx_view = 0,
+            TEXTRY => {
+                self.tex_msg = if boost::roblox_running() {
+                    "Сначала закрой Roblox полностью (или красная кнопка «Перезапустить Roblox» на «Графике»), потом нажми «Проверить» ещё раз — открытый Roblox держит старые текстуры.".into()
+                } else {
+                    open_url(TEST_PLACE);
+                    "Открываю Crossroads. Смотри: небо — твоё (если меняли), шипы на верхушках блоков и пластик — твой узор, при прыжке и смерти — твой звук.".into()
+                };
+            }
             TEXFIX => {
                 let q = TEX_Q.load(Relaxed);
                 if self.settings.rbx.quality == 1 || (self.settings.rbx.quality == 0 && (1..=3).contains(&q)) {
@@ -1672,6 +1692,11 @@ impl App {
 
     /// Roblox закрылся / программа запустилась: вернуть наши настройки Roblox, если он их сбросил.
     fn reapply_roblox_files(&mut self) {
+        // 2.9.3 клала файлы материалов, которые Roblox не читает, — один раз убрать их
+        static CLEANED: std::sync::Once = std::sync::Once::new();
+        CLEANED.call_once(|| {
+            std::thread::spawn(rbxtex::cleanup_retired);
+        });
         if boost::roblox_running() {
             return;
         }
@@ -1698,6 +1723,7 @@ impl App {
     fn tex_rescan(&mut self) {
         let hwnd = self.hwnd as isize;
         std::thread::spawn(move || {
+            rbxtex::cleanup_retired();
             let roots = rbxtex::roots();
             let mut imgs = Vec::new();
             let mut snds = Vec::new();
@@ -2786,7 +2812,7 @@ impl App {
         self.action_btn(hdc, TEXOPEN, &self.texopen_rect(), "Текстуры и звуки  →", false);
         let n = self.settings.tex.len();
         let sum = if n == 0 {
-            "Пластик, металл, дерево, бетон, кирпич, небо и звуки — с предпросмотром.".to_string()
+            "Пластик, шипы, небо и звуки персонажа — с проверкой в Crossroads.".to_string()
         } else {
             let list: Vec<String> = self
                 .settings
@@ -2828,7 +2854,10 @@ impl App {
             );
             return;
         }
-        for (i, id) in imgs.iter().take(8).enumerate() {
+        if !imgs.is_empty() || !snds.is_empty() {
+            self.action_btn(hdc, TEXTRY, &self.textry_rect(), "Проверить в Crossroads ▶", true);
+        }
+        for (i, id) in imgs.iter().take(5).enumerate() {
             let n = Self::tex_name(id);
             let t = if self.tex_src(id).is_some() { format!("{n} ✓") } else { n.to_string() };
             self.option(hdc, TEXMAT0 + i as u32, &self.texmat_rect(i), &t, self.tex_target == *id, f.small);
@@ -2893,9 +2922,9 @@ impl App {
         text(hdc, &sm, &self.row(470, 34), f.small, sc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         self.note(
             hdc,
-            "Это не оверлей и не мод клиента: меняются файлы в папке Roblox на твоём ПК (как паки текстур и моды Bloxstrap), бана нет. \
-             Меняется только стандартный материал. Свои текстуры автора игры (MaterialVariant, SurfaceAppearance, Decal) и своё небо игры \
-             не меняются — в таких играх (много шутеров) разницу видно меньше. После замены Roblox нужно закрыть полностью и открыть снова.",
+            "Честно: с ПК Roblox берёт только стандартное небо, пластик, шипы и звуки персонажа. Металл, дерево, бетон, а также своё небо и звуки игры \
+             он качает со своих серверов — их не меняет ни эта программа, ни Bloxstrap. В Warfare Tycoon, MWT, Ground War почти всё своё — там разницы не будет. \
+             Видно в классических играх вроде Crossroads. Это файлы на твоём ПК, не мод клиента — бана нет.",
             512,
             72,
         );
@@ -3841,7 +3870,7 @@ impl App {
 /// Поставить заново свои текстуры, которые Roblox сбросил обновлением.
 fn reapply_tex(tex: &[(String, String)]) {
     for (m, src) in tex {
-        if rbxtex::missing(m) {
+        if rbxtex::known(m) && rbxtex::missing(m) {
             let _ = rbxtex::apply_src(m, src);
         }
     }

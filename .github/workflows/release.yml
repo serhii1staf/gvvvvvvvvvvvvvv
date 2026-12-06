@@ -125,6 +125,14 @@ jobs:
             }
             Write-Host "::notice::Настоящие файлы Roblox ${rv}: пластик $((Get-Item $dds).Length) байт, oof.ogg $((Get-Item $oof).Length) байт"
           } catch { Write-Host "::warning::Настоящие файлы Roblox не скачались: $($_.Exception.Message)" }
+          # как после 2.9.3: свой файл металла с меткой «создан нами» + чужой файл другого мода (его не трогать)
+          $metal = Join-Path $rbv 'PlatformContent\pc\textures\metal\diffuse.dds'
+          New-Item -ItemType Directory -Force (Split-Path $metal) | Out-Null
+          $mdb = New-Object byte[] 200; [Text.Encoding]::ASCII.GetBytes('DDS ').CopyTo($mdb, 0); [Text.Encoding]::ASCII.GetBytes('ACL2').CopyTo($mdb, 32)
+          [IO.File]::WriteAllBytes($metal, $mdb); [IO.File]::WriteAllText("$metal.autoclicker-new", 'AutoClicker')
+          $metalOther = Join-Path $rbv 'PlatformContent\pc\textures\wood\diffuse.dds'
+          New-Item -ItemType Directory -Force (Split-Path $metalOther) | Out-Null
+          [IO.File]::WriteAllBytes($metalOther, [byte[]](1..64))
           $ddsHash = (Get-FileHash $dds).Hash; $ddsLen = (Get-Item $dds).Length
           $oofHash = (Get-FileHash $oof).Hash
           $sky = Join-Path $rbv 'PlatformContent\pc\textures\sky\sky512_bk.tex'
@@ -458,23 +466,12 @@ jobs:
               if ([Text.Encoding]::ASCII.GetString($sb, 32, 4) -ne 'ACL2') { Write-Host "::error::Небо не заменено"; exit 1 }
               Write-Host "::notice::Небо заменено ($($sb.Length) байт)"
             }
-            # металл и «Остальные»: у Roblox этих файлов нет — программа создаёт их сама (как паки текстур)
-            $texroot = Join-Path $rbv 'PlatformContent\pc\textures'
-            $metal = Join-Path $texroot 'metal\diffuse.dds'
-            $grass = Join-Path $texroot 'grass\diffuse.dds'
-            ClickApp 563 141                               # «Металл»
-            ClickApp 736 236                               # плитка «Тёмная»
-            Start-Sleep -Seconds 3
-            ClickApp 911 141                               # «Остальные»
-            ClickApp 736 236                               # плитка «Тёмная»
-            Start-Sleep -Seconds 5
-            foreach ($mf in @($metal, $grass)) {
-              if (-not (Test-Path $mf) -or -not (Test-Path "$mf.autoclicker-new")) { Write-Host "::error::Материал не создан: $mf"; exit 1 }
-              $mb = [IO.File]::ReadAllBytes($mf)
-              if ([Text.Encoding]::ASCII.GetString($mb, 32, 4) -ne 'ACL2' -or [BitConverter]::ToInt32($mb, 16) -ne 512) { Write-Host "::error::Материал не тот: $mf"; exit 1 }
+            # файл материала от 2.9.3 (Roblox его не читает) — программа должна была убрать его сама
+            if ((Test-Path $metal) -or (Test-Path "$metal.autoclicker-new") -or (Test-Path (Split-Path $metal))) {
+              Write-Host "::error::Старый файл металла от 2.9.3 не убран"; exit 1
             }
-            Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$metal`"", 'docs/texture-metal-dark.png' -Wait
-            Write-Host "::notice::Металл и остальные материалы созданы: $((Get-ChildItem $texroot -Recurse -Filter diffuse.dds).Count) файлов diffuse.dds, DXT1 512×512"
+            if (-not (Test-Path $metalOther)) { Write-Host "::error::Удалён чужой файл материала"; exit 1 }
+            Write-Host "::notice::Файлы материалов от 2.9.3 убраны, чужой файл цел"
             ClickApp 302 141                               # обратно «Пластик» — для скриншота
             ClickApp 480 378                               # «Смерть» → «Без звука»
             Start-Sleep -Seconds 2
@@ -597,9 +594,6 @@ jobs:
             if ($j -match 'DFIntDebugFRMQualityLevelOverride' -or $j -notmatch 'FFlagUserOwnFlag') { Write-Host "::error::«Вернуть всё» не убрал флаги"; exit 1 }
             Write-Host "::notice::«Вернуть всё как было»: лимит FPS и флаги Roblox возвращены, чужой флаг цел"
             $d = [IO.File]::ReadAllBytes($dds)
-            if ((Test-Path $metal) -or (Test-Path "$metal.autoclicker-new") -or (Test-Path (Split-Path $metal)) -or (Test-Path $grass)) {
-              Write-Host "::error::«Вернуть всё» не убрал созданные материалы"; exit 1
-            }
             if ((Get-FileHash $dds).Hash -ne $ddsHash -or (Test-Path "$dds.autoclicker-orig") -or ((Test-Path $sky) -and (Test-Path "$sky.autoclicker-orig"))) {
               Write-Host "::error::«Вернуть всё» не вернул родную текстуру"; exit 1
             }
