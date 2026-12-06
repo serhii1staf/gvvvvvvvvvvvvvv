@@ -1686,7 +1686,7 @@ impl App {
             ED_KEEP => self.ed_cut = false,
             ED_CUT => self.ed_cut = true,
             ED_PLAY => {
-                if player::ready() {
+                if !player::broken() {
                     if player::playing() {
                         player::send(player::Cmd::Pause);
                     } else {
@@ -1697,7 +1697,7 @@ impl App {
                         player::send(player::Cmd::Play);
                     }
                 } else if let Some(p) = &self.ed_path {
-                    // встроенный плеер не открылся — обычный плеер Windows
+                    // встроенный плеер не справился — обычный плеер Windows
                     open_url(&p.to_string_lossy());
                 }
             }
@@ -4257,11 +4257,13 @@ impl App {
                     self.ed_dur = d.max(1);
                     self.ed_b = self.ed_dur;
                     self.ed_busy = false;
-                    self.ed_msg.clear();
+                    if !self.ed_msg.starts_with("Не ") {
+                        self.ed_msg.clear();
+                    }
                 }
                 // кадр-картинка нужен, только пока плеер не показывает своё
                 clipedit::Reply::Thumb(_, img) => {
-                    if !player::ready() {
+                    if !player::frames() {
                         self.ed_img = Some(img)
                     }
                 }
@@ -4314,9 +4316,9 @@ impl App {
             return;
         }
         self.ed_pos = t.clamp(0, self.ed_dur);
-        if player::ready() {
-            player::send(player::Cmd::Seek(self.ed_pos));
-        } else {
+        player::send(player::Cmd::Seek(self.ed_pos));
+        if !player::frames() {
+            // пока плеер не показал ни кадра — подстрахуемся картинкой из редактора
             clipedit::send(clipedit::Cmd::Thumb(self.ed_pos));
         }
         self.invalidate();

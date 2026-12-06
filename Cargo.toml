@@ -1,6 +1,6 @@
 [package]
 name = "auto_clicker"
-version = "2.9.9"
+version = "2.10.0"
 edition = "2021"
 description = "Автокликер для Windows: клики на ЛКМ, зум на ПКМ, ускорение игр, бумажный стиль"
 license = "MIT"

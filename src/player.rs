@@ -55,6 +55,10 @@ static POS: AtomicI64 = AtomicI64::new(0);
 static PLAYING: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 static ERR: Mutex<Option<String>> = Mutex::new(None);
+/// плеер сломался насовсем (до следующего открытия)
+static BROKEN: AtomicBool = AtomicBool::new(false);
+/// плеер уже отдал хоть один кадр этого видео
+static FRAMES: AtomicBool = AtomicBool::new(false);
 
 pub fn set_notify(hwnd: isize) {
     NOTIFY.store(hwnd, Relaxed);
@@ -85,9 +89,17 @@ pub fn pos() -> i64 {
 pub fn playing() -> bool {
     PLAYING.load(Relaxed)
 }
-/// Видео открыто в плеере и показывает кадры.
+/// Видео открыто в плеере (кадры можно просить перемоткой).
 pub fn ready() -> bool {
     READY.load(Relaxed)
+}
+/// Встроенный плеер не справился — пусть открывается плеер Windows.
+pub fn broken() -> bool {
+    BROKEN.load(Relaxed)
+}
+/// Плеер уже показывает кадры (картинки-превью из редактора не нужны).
+pub fn frames() -> bool {
+    FRAMES.load(Relaxed)
 }
 /// Ошибка плеера (один раз).
 pub fn take_error() -> Option<String> {
@@ -97,6 +109,8 @@ pub fn take_error() -> Option<String> {
 pub fn send(c: Cmd) {
     if let Cmd::Open(_) | Cmd::Close = c {
         READY.store(false, Relaxed);
+        BROKEN.store(false, Relaxed);
+        FRAMES.store(false, Relaxed);
         PLAYING.store(false, Relaxed);
     }
     let Ok(mut g) = TX.lock() else { return };
@@ -253,6 +267,8 @@ impl Engine {
 }
 
 fn fail(msg: String) {
+    crate::trace(&format!("player: {msg}"));
+    BROKEN.store(true, Relaxed);
     if let Ok(mut g) = ERR.lock() {
         *g = Some(msg);
     }
@@ -346,6 +362,9 @@ fn worker(rx: Receiver<Cmd>) {
                 e.vw = w.max(2);
                 e.vh = h.max(2);
                 want_frame = true;
+                READY.store(true, Relaxed);
+                crate::trace(&format!("player: открыто {w}x{h}"));
+                post();
             }
             if e.vw == 0 {
                 continue;
@@ -355,6 +374,9 @@ fn worker(rx: Receiver<Cmd>) {
             if let Some(pts) = fresh.filter(|p| *p != e.last_pts).or(if force { Some(e.last_pts) } else { None }) {
                 match e.grab(bw, bh) {
                     Ok(img) => {
+                        if e.last_pts < 0 {
+                            crate::trace(&format!("player: первый кадр {}x{}", img.w, img.h));
+                        }
                         e.last_pts = pts;
                         want_frame = false;
                         tries = 0;
@@ -362,11 +384,13 @@ fn worker(rx: Receiver<Cmd>) {
                             *g = Some(img);
                         }
                         READY.store(true, Relaxed);
+                        FRAMES.store(true, Relaxed);
                         post();
                     }
-                    Err(_) if force => {
+                    Err(er) if force => {
                         tries += 1;
                         if tries > 60 {
+                            crate::trace(&format!("player: кадр на паузе не дался: {}", er.message()));
                             want_frame = false;
                             tries = 0;
                         }
