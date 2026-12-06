@@ -124,7 +124,7 @@ const BWHITE: u32 = 236;
 const BFPS: u32 = 237;
 const BGM: u32 = 238;
 const UNDO: u32 = 239;
-/// «📊 Замерить FPS»
+/// «Замерить FPS»
 const FPS_TEST: u32 = 460;
 const THEME: u32 = 240;
 const RBXPROF: u32 = 241;
@@ -2784,7 +2784,7 @@ impl App {
         }
     }
 
-    /// «📊 Замерить FPS»: считаем кадры окна игры 8 с без ускорения, потом 8 с с ускорением.
+    /// «Замерить FPS»: считаем кадры окна игры 8 с без ускорения, потом 8 с с ускорением.
     unsafe fn fps_test_toggle(&mut self) {
         if let Some(t) = self.fps_test.take() {
             overlay::note(t.hwnd, "", 0.0);
@@ -2818,7 +2818,7 @@ impl App {
                     started: now,
                     without: 0.0,
                 });
-                self.boost_msg = "📊 Замер: переключаюсь в игру. 8 с без ускорения, потом 8 с с ускорением —                                   стой на месте или делай одно и то же."
+                self.boost_msg = "Замер FPS: переключаюсь в игру. 8 с без ускорения, потом 8 с с ускорением —                                   стой на месте или делай одно и то же."
                     .into();
                 overlay::note(h as isize, "Замер FPS · готовлюсь…", 4.0);
                 if boost::is_iconic(h) {
@@ -2849,7 +2849,7 @@ impl App {
                 t.meter.stop();
             }
             self.boost_msg = if alive {
-                "Замер не закончился: ты почти не был в игре. Нажми «📊 Замерить FPS» и останься в игре на 20 с.".into()
+                "Замер не закончился: ты почти не был в игре. Нажми «Замерить FPS» и останься в игре на 20 с.".into()
             } else {
                 "Замер прерван: игра закрылась.".into()
             };
@@ -2888,7 +2888,7 @@ impl App {
             }
             let pct = (b - a) / a.max(1.0) * 100.0;
             let hz = self.spec.hz as f32;
-            let mut msg = format!("📊 FPS в игре: без ускорения {a:.0} → с ускорением {b:.0} ({pct:+.0}%).");
+            let mut msg = format!("Замер FPS: без ускорения {a:.0} → с ускорением {b:.0} ({pct:+.0}%).");
             if hz > 20.0 && a >= hz * 0.93 && b >= hz * 0.93 {
                 msg += &format!(
                     " Оба раза — предел экрана {hz:.0} Гц: игра выдаёт столько, сколько экран показывает. \
@@ -4183,7 +4183,7 @@ impl App {
             }
         };
         let fr = self.fps_test_rect();
-        let label = if self.fps_test.is_some() { "■ Остановить замер" } else { "📊 Замерить FPS" };
+        let label = if self.fps_test.is_some() { "■ Остановить замер" } else { "▶  Замерить FPS" };
         self.action_btn(hdc, FPS_TEST, &fr, label, self.fps_test.is_none() && self.game.pid != 0);
         let tr = rect(sr.left + self.s(12), sr.top + self.s(5), fr.left - self.s(10), sr.bottom - self.s(3));
         let font = if st.chars().count() > 90 { f.small } else { f.body_b };
