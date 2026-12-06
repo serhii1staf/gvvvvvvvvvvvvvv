@@ -805,7 +805,8 @@ jobs:
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-montage-scan.png"
               $shot2 = $false
-              while (((Get-Date) - $t0).TotalSeconds -lt 480 -and -not (Get-ChildItem $vd -Filter 'ИИ-монтаж*.mp4' -ErrorAction SilentlyContinue)) {
+              # ждём конца: «✓ Монтаж готов» или «⚠ Монтаж не получился» в чате
+              while (((Get-Date) - $t0).TotalSeconds -lt 600 -and -not ((Test-Path $tr) -and ((Get-Content $tr -Raw) -match 'chat: (✓ Монтаж готов|⚠ Монтаж не получился)'))) {
                 Start-Sleep -Seconds 3
                 if (-not $shot2 -and (Test-Path $tr) -and ((Get-Content $tr -Raw) -match 'chat: Просмотрел всю запись')) {
                   Start-Sleep -Seconds 8
@@ -819,7 +820,7 @@ jobs:
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-montage-done.png"
               if (Test-Path $tr) {
-                $ch = (Get-Content $tr | Where-Object { $_ -like 'chat: *' } | Select-Object -Last 14) -join ' | '
+                $ch = (Get-Content $tr | Where-Object { $_ -like 'chat: *' -and $_ -notlike 'chat: 👁*' } | Select-Object -Last 6) -join ' | '
                 Write-Host "::warning::ИИ-монтаж за $([math]::Round(((Get-Date) - $t0).TotalSeconds)) с: $($ch.Substring(0, [Math]::Min(3500, $ch.Length)))"
               }
               $mfile = Get-ChildItem $vd -Filter 'ИИ-монтаж*.mp4' -ErrorAction SilentlyContinue | Select-Object -First 1

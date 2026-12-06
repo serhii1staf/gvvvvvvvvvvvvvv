@@ -580,6 +580,25 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
         }
     }
     moments.sort_by(|a, b| (a.file, a.t).partial_cmp(&(b.file, b.t)).unwrap_or(std::cmp::Ordering::Equal));
+    // одно убийство видно на нескольких соседних кадрах (лента держится ~1 с) — считаем его один раз
+    let mut merged: Vec<Moment> = Vec::new();
+    let mut first: Vec<f64> = Vec::new();
+    for m in moments {
+        let dup = merged.iter().zip(first.iter()).rposition(|(p, f0)| p.file == m.file && p.event == m.event && m.t - f0 < 0.9);
+        match dup {
+            Some(k) => {
+                if m.score > merged[k].score || merged[k].note.len() < m.note.len() {
+                    merged[k].score = merged[k].score.max(m.score);
+                    merged[k].note = m.note.clone();
+                }
+            }
+            None => {
+                first.push(m.t);
+                merged.push(m);
+            }
+        }
+    }
+    let moments = merged;
     let kills = moments.iter().filter(|m| m.event == "kill").count();
     let deaths = moments.iter().filter(|m| m.event == "death").count();
     note(format!(
@@ -1185,13 +1204,25 @@ fn build(opened: &[clipedit::Opened], files: &[PathBuf], plan: &Plan, bg: Option
         }
         n += 1;
     };
-    let r = clipedit::render(&comp, out.clone(), &opened[0].file);
+    // собираем во временный файл и только готовый кладём к записям — иначе недописанный ролик
+    // появится в списке «Твои записи» и не откроется
+    let part = std::env::temp_dir().join("AutoClicker-montage-render.mp4");
+    let _ = std::fs::remove_file(&part);
+    let r = clipedit::render(&comp, part.clone(), &opened[0].file);
     let _ = std::fs::remove_dir_all(&tmp);
-    if r.is_err() {
-        // недописанный файл не оставляем — иначе он появится в списке записей и не откроется
-        let _ = std::fs::remove_file(&out);
+    match r {
+        Ok(_) => {
+            if std::fs::rename(&part, &out).is_err() {
+                std::fs::copy(&part, &out).map_err(|e| format!("не получилось сохранить ролик: {e}"))?;
+                let _ = std::fs::remove_file(&part);
+            }
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            Err(e)
+        }
     }
-    r
 }
 
 /// Проверка в CI: `AutoClicker.exe --montage-test видео.mp4 out.txt` — весь путь без окна:
