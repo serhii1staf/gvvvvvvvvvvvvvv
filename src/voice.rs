@@ -110,7 +110,7 @@ fn record() -> Result<Vec<i16>, String> {
                 break;
             }
             let hd = &mut hdrs[next];
-            if std::ptr::read_volatile(&hd.dwFlags) & 1 /* WHDR_DONE */ == 0 {
+            if std::ptr::addr_of!(hd.dwFlags).read_unaligned() & 1 /* WHDR_DONE */ == 0 {
                 std::thread::sleep(Duration::from_millis(15));
                 continue;
             }
