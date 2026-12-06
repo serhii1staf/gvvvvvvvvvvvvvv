@@ -208,8 +208,12 @@ jobs:
             $cnt = Join-Path $env:TEMP 'game_clicks.txt'
             $gw = 520; $gh = 420; $gx = [int](($sw - $gw) / 2); $gy = [int](($sh - $gh) / 2)
             $game = Start-Process pwsh -ArgumentList '-NoProfile', '-File', '.github\ci\game.ps1', $gx, $gy, $gw, $gh, $cnt -PassThru
-            Start-Sleep -Seconds 4
-            $script:gameWnd = [W]::FindWindow([NullString]::Value, 'Game')
+            # окно «игры» иногда открывается дольше (медленный раннер) — ждём до 20 с
+            for ($k = 0; $k -lt 20; $k++) {
+              Start-Sleep -Seconds 1
+              $script:gameWnd = [W]::FindWindow([NullString]::Value, 'Game')
+              if ($script:gameWnd -ne [IntPtr]::Zero -and $k -ge 3) { break }
+            }
             if ($script:gameWnd -eq [IntPtr]::Zero) { Write-Host "::warning::Окно «игры» не найдено по заголовку" }
             GameBack
             $gcx = [int]($sw / 2); $gcy = [int]($sh / 2)   # центр экрана — там же и круг зума
