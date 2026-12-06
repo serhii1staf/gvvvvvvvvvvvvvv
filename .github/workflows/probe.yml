@@ -13,27 +13,17 @@ jobs:
           v=$(curl -s https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer | jq -r .clientVersionUpload)
           curl -s "https://setup.rbxcdn.com/$v-rbxPkgManifest.txt" -o man.txt
           echo "::notice::manifest: $(grep -i zip man.txt | tr '\r\n' '  ')"
-          for p in content-fonts.zip content-textures2.zip extracontent-luapackages.zip extracontent-scripts.zip content-sounds.zip; do curl -s -o $p "https://setup.rbxcdn.com/$v-$p"; done
+          for p in extracontent-luapackages.zip content-sounds.zip; do curl -s -o $p "https://setup.rbxcdn.com/$v-$p"; done
           cat > p.py <<'EOF'
           import zipfile, re, sys
           def note(s): print("::notice::" + s.replace("\n"," ").replace("\r"," ")[:3900])
-          z = zipfile.ZipFile("content-fonts.zip")
-          for n in z.namelist():
-              if n.endswith("BuilderSans.json") or n.endswith("SourceSansPro.json") or n.endswith("LegacyArial.json"):
-                  note(n + ": " + z.read(n).decode("utf8","replace"))
-          z = zipfile.ZipFile("content-textures2.zip")
-          names = z.namelist()
-          note("textures2 total %d" % len(names))
-          for key in ["loading", "cursor", "background", "logo", "splash"]:
-              m = [n + "=" + str(z.getinfo(n).file_size) for n in names if key in n.lower()]
-              note(key + ": " + " ".join(m)[:3800])
           z = zipfile.ZipFile("extracontent-luapackages.zip")
           names = z.namelist()
           m = [n + "=" + str(z.getinfo(n).file_size) for n in names if "spritesheet" in n.lower()]
           note("sprites %d: " % len(m) + " ".join(m)[:3700])
           pngs = [n for n in names if n.lower().endswith(".png")]
           note("luapackages png %d, first: " % len(pngs) + " ".join(pngs[:30]))
-          for zn in ["extracontent-luapackages.zip", "extracontent-scripts.zip"]:
+          for zn in ["extracontent-luapackages.zip"]:
               z = zipfile.ZipFile(zn)
               for n in z.namelist():
                   if not n.endswith(".lua") and not n.endswith(".luau"): continue
@@ -41,8 +31,8 @@ jobs:
                   if "action_jump" in t or "oof.ogg" in t or "uuhhh" in t:
                       i = max(t.find("Died"), 0)
                       note(zn + " " + n + ": " + " | ".join(re.findall(r'rbxasset://sounds/[A-Za-z0-9_./]+', t))[:1500] + " || " + t[i:i+300])
-                  if "img_set_1x" in t and "SpriteSheet" in n:
-                      note("sprite ref " + n + ": " + t[:300])
+                  if "img_set_1x" in t and ("FoundationImages" in n or "UIBlox" in n) and n.count("/")<9 and "sp" not in globals():
+                      globals()["sp"]=1; note("sprite ref " + n + ": " + t[:600])
           z = zipfile.ZipFile("content-sounds.zip")
           note("sounds: " + " ".join(z.namelist()))
           EOF
