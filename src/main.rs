@@ -6003,7 +6003,9 @@ impl App {
             let t = if lv.done { "" } else { "кадры появятся здесь" };
             text(hdc, t, &pb, f.small, rgb(170, 160, 140), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
-        let cap = if !lv.sheet.is_empty() {
+        let cap = if lv.done {
+            ""
+        } else if !lv.sheet.is_empty() {
             "кадры, которые ИИ смотрит сейчас, и что он увидел"
         } else if lv.frame.is_some() {
             "кадр, который сейчас смотрит программа"
@@ -6031,7 +6033,9 @@ impl App {
         y += s(24);
         // к какой модели обращаемся прямо сейчас
         let short = |m: &str| -> String {
-            let m = m.rsplit('/').next().unwrap_or(m);
+            // «kilo-auto/free» — так и пишем; «Qwen/Qwen2.5-VL-72B-Instruct» → «Qwen2.5-VL-72B»
+            let last = m.rsplit('/').next().unwrap_or(m);
+            let m = if last == "free" || last.len() < 4 { m } else { last };
             m.trim_end_matches(":free").trim_end_matches("-Instruct").to_string()
         };
         let calls: Vec<ai::Call> = ai::CALLS.lock().map(|c| c.clone()).unwrap_or_default();
@@ -6090,7 +6094,7 @@ impl App {
             }
             for t in &lv.shots {
                 let x = xof(*t);
-                fill(hdc, &rect(x, ty, x + 1, ty + s(6)), SHOT);
+                fill(hdc, &rect(x, ty, x + s(2).max(2), ty + s(9)), SHOT);
             }
             for (t, k) in &lv.marks {
                 let x = xof(*t);
