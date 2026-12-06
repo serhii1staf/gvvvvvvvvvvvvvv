@@ -470,6 +470,9 @@ jobs:
               # режим «ЛКМ»: держу Q — клики мышью
               ClickApp 537 223               # «ЛКМ» в первой строке
               Start-Sleep -Milliseconds 300
+              [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+              Start-Sleep -Milliseconds 200
+              AppShot "docs/screenshot-keys-lmb.png"
               GameFront
               ClickAt $gcx $gcy
               Start-Sleep -Milliseconds 300
@@ -482,7 +485,12 @@ jobs:
               Start-Sleep -Milliseconds 600
               $k2 = GameClicks
               if (([W]::GetAsyncKeyState(1) -band 0x8000) -ne 0) { Write-Host "::error::Клики на клавишах: ЛКМ осталась зажатой"; exit 1 }
-              if (($k1 - $k0) -lt 12) { Write-Host "::error::Клики на клавишах: за 1,5 с держания Q до игры дошло мало кликов: $($k1 - $k0)"; exit 1 }
+              if (($k1 - $k0) -lt 12) {
+                $ini = Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw
+                $tr = Join-Path $env:TEMP 'autoclicker-trace.txt'
+                Write-Host "::error::Клики на клавишах: за 1,5 с держания Q до игры дошло мало кликов: $($k1 - $k0); $((($ini -split "`r?`n") | Where-Object { $_ -like 'x_kb*' }) -join ' '); ТРАССА: $((Get-Content $tr -Tail 12) -join ' | ')"
+                exit 1
+              }
               if (($kp1 - $kp0) -lt 10) { Write-Host "::error::Клики на клавишах: опрос раз в кадр заметил мало кликов: $($kp1 - $kp0)"; exit 1 }
               if ($k2 -ne $k1) { Write-Host "::error::Клики на клавишах: после отпускания Q клики продолжились ($($k2 - $k1))"; exit 1 }
               Write-Host "::warning::Клики на клавишах (ЛКМ): держал Q 1,5 с — до игры дошло $($k1 - $k0) кликов (опрос раз в кадр: $($kp1 - $kp0)), после отпускания — стоп"

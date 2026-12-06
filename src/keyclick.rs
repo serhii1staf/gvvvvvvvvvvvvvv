@@ -207,6 +207,8 @@ struct Slot {
     armed: bool,
     /// клавиша сейчас держится и мы работаем
     active: bool,
+    /// клавиша была зажата на прошлом шаге (для трассировки)
+    was_down: bool,
     /// что сейчас нажато нами (кнопка мыши 0–2 или KEY) и когда отпустить
     held: Option<u8>,
     release_at: Instant,
@@ -219,7 +221,7 @@ fn worker() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     let t0 = Instant::now();
-    let mut st = [Slot { vk: 0, armed: false, active: false, held: None, release_at: t0, due: t0 }; MAX];
+    let mut st = [Slot { vk: 0, armed: false, active: false, was_down: false, held: None, release_at: t0, due: t0 }; MAX];
 
     loop {
         if SHARED.quit.load(Relaxed) {
@@ -276,6 +278,10 @@ fn worker() {
             // в режиме «Клавиша» GetAsyncKeyState видит и наши нажатия — берём настоящее состояние из хука
             let down = if key_mode { hook && PHYS[vk].load(Relaxed) } else { clicker::key_down(b.vk) };
             if !down {
+                if s.was_down {
+                    crate::trace(&format!("kb: отпущена vk={:#x}", b.vk));
+                }
+                s.was_down = false;
                 s.armed = true;
                 s.active = false;
                 continue;
@@ -292,6 +298,19 @@ fn worker() {
                 };
                 allowed && !phys
             };
+            if !s.was_down {
+                s.was_down = true;
+                crate::trace(&format!(
+                    "kb: нажата vk={:#x} действие={} armed={} ok={} allowed={} swallow={} lmb={}",
+                    b.vk,
+                    b.button,
+                    s.armed,
+                    ok,
+                    allowed,
+                    SWALLOW[vk].load(Relaxed),
+                    SHARED.phys_lmb.load(Relaxed)
+                ));
+            }
             if !s.armed || !ok {
                 s.active = false;
                 continue;
