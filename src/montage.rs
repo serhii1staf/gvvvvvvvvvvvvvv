@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Foundation::{Rect, TimeSpan};
-use windows::Media::Editing::{MediaClip, MediaComposition, MediaOverlay, MediaOverlayLayer};
+use windows::Media::Editing::{BackgroundAudioTrack, MediaClip, MediaComposition, MediaOverlay, MediaOverlayLayer};
 use windows::Storage::StorageFile;
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -19,6 +19,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use crate::ai::{self, Role};
 use crate::clipedit::{self, TICKS};
 use crate::gfx::{self, Img};
+use crate::{ffmpeg, music};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static DONE: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -200,6 +201,8 @@ struct Plan {
     subtitle: String,
     segs: Vec<Seg>,
     outro: String,
+    /// музыка: drive | phonk | chill | none | имя своего трека из папки «Музыка»
+    music: String,
 }
 
 /// Кадр из просмотра всей записи.
@@ -282,25 +285,23 @@ fn json_part(t: &str, open: char, close: char) -> Option<serde_json::Value> {
 /// Запрос к ИИ с повтором, если бесплатный сервер просит подождать.
 fn ask(cfg: &ai::Cfg, system: &str, user: &str, images: &[Vec<u8>], max_tokens: u32) -> Result<String, String> {
     let mut last = String::new();
-    // без ключа модели и так перебираются по кругу — долго ждать незачем
-    // без ключа лимит у каждой модели свой (2 в минуту) — если все заняты, ждём и пробуем ещё
-    let keyless_vision = (cfg.provider == 0 || cfg.key.trim().is_empty()) && !images.is_empty();
-    let tries = if keyless_vision { 4 } else { 4 };
+    // ошибка — не останавливаемся: модели перебираются по кругу (у каждой свой лимит), ждём и пробуем снова
+    let tries = 6;
     for attempt in 0..tries {
         match ai::complete(cfg, system, user, images, max_tokens) {
             Ok(t) => return Ok(t),
             Err(e) => {
-                let wait = keyless_vision
-                    || e.contains("45 секунд")
-                    || e.contains("лимит")
-                    || e.contains("429")
-                    || e.contains("ошибка 5");
+                let fatal = e.contains("нужен ключ");
                 last = e;
-                if !wait || attempt + 1 == tries {
+                if fatal || attempt + 1 == tries {
                     break;
                 }
-                live(true, |l| l.detail = "Сервер ИИ просит подождать — жду и продолжаю…".into());
-                std::thread::sleep(Duration::from_secs(if cfg.provider == 0 { 25 } else { 40 }));
+                let wait = [8u64, 15, 25, 35, 45][attempt];
+                let why: String = last.chars().take(90).collect();
+                live(true, |l| {
+                    l.detail = format!("Модель не ответила ({why}) — переключаюсь на другую и продолжаю через {wait} с · попытка {} из {tries}", attempt + 2)
+                });
+                std::thread::sleep(Duration::from_secs(wait));
             }
         }
     }
@@ -325,7 +326,10 @@ const PLAN: &str = "Ты — профессиональный монтажёр �
 {\"title\": \"заголовок на заставке (до 28 символов) или пусто\", \"subtitle\": \"подзаголовок (до 40 символов) или пусто\", \
 \"segments\": [{\"file\": номер записи с 1, \"start\": секунды, \"end\": секунды, \"focus\": секунда главного момента внутри \
 куска, \"caption\": \"подпись до 32 символов или пусто\", \"transition\": \"cut|flash|fade\", \"effect\": \"none|zoom|replay\"}], \
-\"outro\": \"финальная надпись или пусто\"}. \
+\"outro\": \"финальная надпись или пусто\", \"music\": \"drive|phonk|chill|none или имя трека из списка «Свои треки»\"}. \
+Музыка: drive — энергичная электроника (по умолчанию для нарезки убийств), phonk — фонк с ковбеллом (агрессивно, дрифт, \
+«жёстко»), chill — спокойный lo-fi; none — только если просят без музыки; если пользователь просит свою музыку или \
+называет трек из списка «Свои треки» — впиши имя файла. Куски режутся в такт музыке, на убийствах — замедление и наезд. \
 Правила: бери ВСЕ убийства и яркие моменты (если пользователь не просит короче) — обычно 5–20 кусков, а не один \
 длинный кусок; кусок 1,5–8 с и только внутри длительности записи; вокруг убийства — 2–3 с до и 1–1,5 с после; \
 zoom — резкий наезд камеры в момент focus (хорошо для убийств), replay — повтор лучшего момента (не больше 2 на \
@@ -358,6 +362,8 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
         })?;
         opened.push(o);
     }
+    // движок красивой сборки качается (один раз) параллельно с просмотром записи
+    let ff_job = std::thread::Builder::new().name("ffmpeg".into()).spawn(ffmpeg::ensure).ok();
     let durs: Vec<f64> = opened.iter().map(|o| o.dur as f64 / TICKS as f64).collect();
     let total: f64 = durs.iter().sum();
     if total < 1.0 {
@@ -834,11 +840,19 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
             shots_txt += &format!("запись {}: {}\n", fi + 1, v.join(", "));
         }
     }
+    let _ = std::fs::create_dir_all(music::user_dir());
+    let tracks = music::user_tracks();
+    let tracks_txt = if tracks.is_empty() {
+        "\nСвои треки: нет.".to_string()
+    } else {
+        let names: Vec<String> = tracks.iter().take(40).filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).collect();
+        format!("\nСвои треки (папка «Музыка»): {}", names.join("; "))
+    };
     let idea_txt = if idea.trim().is_empty() { "Сделай клёвый динамичный монтаж лучших моментов." } else { idea.trim() };
     let user = format!(
         "Идея пользователя: {idea_txt}\n\nЗаписи:\n{desc}\nМоменты (запись, секунда, событие, оценка 0-10, что видно; \
          hud — изменилась лента убийств или надпись, скорее всего убийство; shot — выстрел игрока без замеченного \
-         убийства, промах — бери, только если убийств мало):\n{ml}\nАктивность:\n{act}{}",
+         убийства, промах — бери, только если убийств мало):\n{ml}\nАктивность:\n{act}{}{tracks_txt}",
         if shots_txt.is_empty() { String::new() } else { format!("\nВыстрелы игрока (секунды, по мышке во время записи):\n{shots_txt}") }
     );
     let mut plan = match ask(cfg, PLAN, &user, &[], 2500).ok().and_then(|t| parse_plan(&t, &durs)) {
@@ -926,22 +940,59 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
         l.progress = 0.9;
     });
 
-    // 7. сборка: фон заставки — кадр из лучшего момента
+    // 7. сборка: музыка, FFmpeg (красиво) или встроенный движок Windows (запасной); фон заставки — лучший кадр
     let best = moments
         .iter()
         .filter(|m| plan.segs.iter().any(|s| s.file == m.file && m.t >= s.a && m.t <= s.b))
         .max_by_key(|m| (m.event == "kill") as i32 * 20 + m.score)
         .or_else(|| moments.first());
     let bg = best.and_then(|m| clipedit::thumb_w(&opened[m.file], (m.t * TICKS as f64) as i64, 640).ok());
-    match build(&opened, files, &plan, bg.as_ref(), true) {
+    let mus = pick_music(&plan.music, idea, &tracks);
+    let (vw, vh) = (opened[0].w as i32 & !1, opened[0].h as i32 & !1);
+    let ff = ff_job.and_then(|h| {
+        while !h.is_finished() {
+            let (g, t) = (ffmpeg::DL_GOT.load(Relaxed), ffmpeg::DL_TOTAL.load(Relaxed));
+            live(false, |l| {
+                l.detail = if t > 0 {
+                    format!("Скачиваю движок красивого монтажа FFmpeg: {:.0} из {:.0} МБ (только в первый раз)…", g as f64 / 1048576.0, t as f64 / 1048576.0)
+                } else {
+                    "Проверяю движок красивого монтажа FFmpeg…".into()
+                };
+            });
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        h.join().ok()
+    });
+    match ff {
+        Some(Ok(ffp)) => {
+            note(format!("🎵 Музыка: {}. Собираю: замедление и наезд на убийствах, переходы в такт, цвет поярче…", mus.label()));
+            match build_ff(&ffp, files, &durs, &plan, &mus, vw, vh, bg.as_ref()) {
+                Ok(p) => return Ok(p),
+                Err(e) => note(format!("Красивая сборка не получилась ({e}) — собираю встроенным движком Windows.")),
+            }
+        }
+        Some(Err(e)) => note(format!("Движок FFmpeg недоступен ({e}) — собираю встроенным движком Windows (без замедлений и плавных переходов).")),
+        None => {}
+    }
+    // музыка для запасной сборки
+    let wav = std::env::temp_dir().join("AutoClicker-music.wav");
+    let est: f64 = plan.segs.iter().map(|s| s.b - s.a + 0.4).sum::<f64>() + 6.0;
+    let mpath: Option<PathBuf> = match &mus {
+        Music::Off => None,
+        Music::Synth(st) => music::render(st, est, &wav).ok().map(|_| wav.clone()),
+        Music::File(p) => Some(p.clone()),
+    };
+    let r = match build(&opened, files, &plan, bg.as_ref(), true, mpath.as_deref()) {
         Ok(p) => Ok(p),
         // наезды/повторы не поддержались этой Windows — собираем без них
         Err(e) if plan.segs.iter().any(|s| s.effect != "none") => {
             note(format!("Наезды камеры не получились ({e}) — собираю без них."));
-            build(&opened, files, &plan, bg.as_ref(), false)
+            build(&opened, files, &plan, bg.as_ref(), false, mpath.as_deref())
         }
         Err(e) => Err(e),
-    }
+    };
+    let _ = std::fs::remove_file(&wav);
+    r
 }
 
 /// Какие кадры показать ИИ: половина бюджета — равномерно, остальное — по «событийности».
@@ -1013,7 +1064,7 @@ fn parse_plan(t: &str, durs: &[f64]) -> Option<Plan> {
     if segs.is_empty() {
         return None;
     }
-    Some(Plan { title: s("title", 32), subtitle: s("subtitle", 48), segs, outro: s("outro", 40) })
+    Some(Plan { title: s("title", 32), subtitle: s("subtitle", 48), segs, outro: s("outro", 40), music: s("music", 120) })
 }
 
 /// Запасной план без ИИ: куски вокруг лучших моментов.
@@ -1047,7 +1098,7 @@ fn auto_plan(moments: &[Moment], durs: &[f64]) -> Plan {
             hits: Vec::new(),
         });
     }
-    let mut p = Plan { title: String::new(), subtitle: String::new(), segs, outro: String::new() };
+    let mut p = Plan { title: String::new(), subtitle: String::new(), segs, outro: String::new(), music: String::new() };
     merge(&mut p.segs);
     p
 }
@@ -1459,7 +1510,7 @@ fn zoom(layer: &MediaOverlayLayer, o: &clipedit::Opened, a: f64, b: f64, from: f
     Ok(())
 }
 
-fn build(opened: &[clipedit::Opened], files: &[PathBuf], plan: &Plan, bg: Option<&Img>, fx: bool) -> Result<PathBuf, String> {
+fn build(opened: &[clipedit::Opened], files: &[PathBuf], plan: &Plan, bg: Option<&Img>, fx: bool, music: Option<&Path>) -> Result<PathBuf, String> {
     let werr = |e: windows::core::Error| e.message().to_string();
     let (vw, vh) = (opened[0].w as i32 & !1, opened[0].h as i32 & !1);
     let tmp = std::env::temp_dir().join("AutoClicker-montage");
@@ -1575,15 +1626,25 @@ fn build(opened: &[clipedit::Opened], files: &[PathBuf], plan: &Plan, bg: Option
     if overlays.Size().unwrap_or(0) > 0 {
         comp.OverlayLayers().and_then(|l| l.Append(&layer)).map_err(werr)?;
     }
-    let dir = files[0].parent().map(Path::to_path_buf).unwrap_or_default();
-    let mut n = 1;
-    let out = loop {
-        let p = dir.join(if n == 1 { "ИИ-монтаж.mp4".to_string() } else { format!("ИИ-монтаж {n}.mp4") });
-        if !p.exists() {
-            break p;
+    // музыка фоном: тише звука игры, ровно на длину ролика
+    if let Some(m) = music {
+        let add = || -> windows::core::Result<()> {
+            let f = StorageFile::GetFileFromPathAsync(&clipedit::hs(m))?.join()?;
+            let tr = BackgroundAudioTrack::CreateFromFileAsync(&f)?.join()?;
+            let len = comp.Duration()?.Duration;
+            let orig = tr.OriginalDuration()?.Duration;
+            if orig > len {
+                tr.SetTrimTimeFromEnd(TimeSpan { Duration: orig - len })?;
+            }
+            tr.SetVolume(0.45)?;
+            comp.BackgroundAudioTracks()?.Append(&tr)?;
+            Ok(())
+        };
+        if let Err(e) = add() {
+            note(format!("Музыку добавить не получилось ({}) — ролик без неё.", e.message()));
         }
-        n += 1;
-    };
+    }
+    let out = out_name(files);
     // собираем во временный файл и только готовый кладём к записям — иначе недописанный ролик
     // появится в списке «Твои записи» и не откроется
     let part = std::env::temp_dir().join("AutoClicker-montage-render.mp4");
@@ -1628,4 +1689,412 @@ pub fn self_test(video: &str, out: &str) {
         Err(e) => format!("ERR {e}"),
     };
     let _ = std::fs::write(out, format!("{head} :: {}", notes.join(" | ")));
+}
+
+// ---------- красивая сборка через FFmpeg ----------
+
+/// Какая музыка пойдёт в ролик.
+enum Music {
+    Off,
+    /// трек, который программа сама «напишет»: drive / phonk / chill
+    Synth(&'static str),
+    /// свой трек пользователя из папки «Музыка»
+    File(PathBuf),
+}
+
+impl Music {
+    fn label(&self) -> String {
+        match self {
+            Music::Off => "без музыки".into(),
+            Music::Synth("phonk") => "фонк (свой трек программы)".into(),
+            Music::Synth("chill") => "спокойный lo-fi (свой трек программы)".into(),
+            Music::Synth(_) => "энергичный бит (свой трек программы)".into(),
+            Music::File(p) => format!("«{}»", p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()),
+        }
+    }
+}
+
+/// Музыка по плану ИИ и идее пользователя.
+fn pick_music(plan_music: &str, idea: &str, tracks: &[PathBuf]) -> Music {
+    let low = idea.to_lowercase();
+    if ["без музык", "без звука музык", "no music", "без трека"].iter().any(|w| low.contains(w)) {
+        return Music::Off;
+    }
+    let pm = plan_music.trim().to_lowercase();
+    let stem = |p: &PathBuf| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    // трек назван по имени — в идее или в плане
+    for t in tracks {
+        let st = stem(t);
+        if st.chars().count() >= 3 && (low.contains(&st) || (!pm.is_empty() && (pm.contains(&st) || st.contains(&pm)))) {
+            return Music::File(t.clone());
+        }
+    }
+    if !tracks.is_empty() && ["свою музык", "мою музык", "мой трек", "свой трек", "мои треки", "из папки"].iter().any(|w| low.contains(w)) {
+        return Music::File(tracks[0].clone());
+    }
+    let from_idea = music::style_of(&low);
+    if from_idea != "drive" {
+        return if from_idea == "none" { Music::Off } else { Music::Synth(from_idea) };
+    }
+    match music::style_of(&pm) {
+        "none" if !pm.is_empty() => Music::Off,
+        "phonk" => Music::Synth("phonk"),
+        "chill" => Music::Synth("chill"),
+        _ => Music::Synth("drive"),
+    }
+}
+
+/// Куда положить готовый ролик: «ИИ-монтаж.mp4», «ИИ-монтаж 2.mp4»…
+fn out_name(files: &[PathBuf]) -> PathBuf {
+    let dir = files[0].parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut n = 1;
+    loop {
+        let p = dir.join(if n == 1 { "ИИ-монтаж.mp4".to_string() } else { format!("ИИ-монтаж {n}.mp4") });
+        if !p.exists() {
+            break p;
+        }
+        n += 1;
+    }
+}
+
+/// Сборка через FFmpeg: каждый кусок — свой вход; на убийствах плавный наезд и вспышка, у лучших — замедление
+/// с «глубоким» звуком; между кусками — переходы (белая вспышка, сдвиг, наплыв) ровно в долю музыки;
+/// цвет поярче, резкость, музыка приседает под звук игры, в начале и в конце — плавное появление/затухание.
+fn build_ff(ff: &Path, files: &[PathBuf], durs: &[f64], plan: &Plan, mus: &Music, vw: i32, vh: i32, bg: Option<&Img>) -> Result<PathBuf, String> {
+    struct S {
+        /// картинка вместо видео (заставка / концовка)
+        img: Option<PathBuf>,
+        /// подпись поверх куска: картинка, ширина, высота
+        cap: Option<(PathBuf, i32, i32)>,
+        /// куда можно продлить кусок (конец записи)
+        maxb: f64,
+        file: usize,
+        a: f64,
+        b: f64,
+        /// убийства (секунды от начала куска)
+        hits: Vec<f64>,
+        /// замедление: (от, до) секунды от начала куска
+        slow: Option<(f64, f64)>,
+        /// переход ПЕРЕД этим куском и его длина
+        tr: &'static str,
+        d: f64,
+        /// самая поздняя точка, раньше которой нельзя закончить кусок
+        min_b: f64,
+    }
+    const SLOW: f64 = 2.0;
+    let tmp = std::env::temp_dir().join("AutoClicker-ff");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let (mut ow, mut oh) = (vw.max(64), vh.max(64));
+    if ow > 1920 {
+        oh = oh * 1920 / ow;
+        ow = 1920;
+    }
+    ow &= !1;
+    oh &= !1;
+
+    // темп музыки (у своего трека — ищем по громкости) и откуда его начать, чтобы доля пришлась на 0 с
+    let (bpm, mus_off) = match mus {
+        Music::Off => (0.0, 0.0),
+        Music::Synth(st) => (music::bpm_of(st), 0.0),
+        Music::File(p) => {
+            live(true, |l| l.detail = "Слушаю твой трек: ищу темп, чтобы резать куски в такт…".into());
+            ffmpeg::pcm_mono(ff, p, 60.0, 11025).and_then(|pcm| music::detect_beat(&pcm, 11025)).unwrap_or((0.0, 0.0))
+        }
+    };
+    let beat = if bpm > 0.0 { 60.0 / bpm } else { 0.0 };
+    let td = if beat > 0.0 { (beat / 2.0).clamp(0.18, 0.34) } else { 0.28 };
+    let fr = |x: f64| (x * 60.0).round() / 60.0;
+
+    let n = plan.segs.len().min(30);
+    let mut ss: Vec<S> = Vec::with_capacity(n + 2);
+    if !plan.title.is_empty() {
+        let p = tmp.join("title.png");
+        card_png(&p, ow, oh, &plan.title, &plan.subtitle, bg)?;
+        ss.push(S { img: Some(p), cap: None, maxb: 3.4, file: 0, a: 0.0, b: 2.2, hits: Vec::new(), slow: None, tr: "fade", d: 0.0, min_b: 1.6 });
+    }
+    let mut slow_left = 4;
+    for (i, s) in plan.segs.iter().take(n).enumerate() {
+        let hits: Vec<f64> = if s.effect == "none" { Vec::new() } else { s.hits.iter().map(|h| h - s.a).collect() };
+        let want_slow = s.effect == "replay" || (i + 1 == n && !hits.is_empty()) || (!hits.is_empty() && i % 3 == 1);
+        let mut slow = None;
+        if want_slow && slow_left > 0 {
+            if let Some(f) = s.focus.map(|f| f - s.a).or(hits.first().copied()) {
+                let (x, y) = (f - 0.12, f + 0.42);
+                if x > 0.3 && y < (s.b - s.a) - 0.15 {
+                    slow = Some((x, y));
+                    slow_left -= 1;
+                }
+            }
+        }
+        let tr = match s.tr.as_str() {
+            "fade" => "fade",
+            "cut" => "smoothleft",
+            _ => {
+                if i % 4 == 3 {
+                    "zoomin"
+                } else {
+                    "fadewhite"
+                }
+            }
+        };
+        let last_hit = hits.iter().copied().fold(0.0, f64::max);
+        let min_b = s.a + (last_hit + 0.55).max(slow.map_or(0.0, |w| w.1 + 0.3)).max(1.4);
+        let cap = if s.caption.is_empty() {
+            None
+        } else {
+            let p = tmp.join(format!("cap{i}.png"));
+            caption_png(&p, oh, &s.caption).ok().map(|(w, h)| (p, w, h))
+        };
+        let first = ss.is_empty();
+        ss.push(S {
+            img: None,
+            cap,
+            maxb: durs[s.file] - 0.03,
+            file: s.file,
+            a: fr(s.a),
+            b: fr(s.b),
+            hits,
+            slow,
+            tr,
+            d: if first { 0.0 } else if tr == "smoothleft" { td * 0.8 } else { td },
+            min_b,
+        });
+    }
+    if !plan.outro.is_empty() {
+        let p = tmp.join("outro.png");
+        card_png(&p, ow, oh, &plan.outro, "", bg)?;
+        ss.push(S { img: Some(p), cap: None, maxb: 3.4, file: 0, a: 0.0, b: 1.8, hits: Vec::new(), slow: None, tr: "fade", d: td, min_b: 1.4 });
+    }
+    let len_of = |s: &S| (s.b - s.a) + s.slow.map_or(0.0, |w| (w.1 - w.0) * (SLOW - 1.0));
+    let lens_hint = len_of;
+    // переходы — ровно в долю: середина перехода k = O_k + d_k/2 подгоняется концом предыдущего куска
+    if beat > 0.0 {
+        for k in 1..ss.len() {
+            let before: f64 = ss[..k].iter().map(len_of).sum::<f64>() - ss[1..=k].iter().map(|x| x.d).sum::<f64>();
+            let mid = before + ss[k].d / 2.0;
+            let target = (mid / beat).round() * beat;
+            let base = target - mid;
+            let (maxb, pa, pb, pd, pmin) = (ss[k - 1].maxb, ss[k - 1].a, ss[k - 1].b, ss[k - 1].d, ss[k - 1].min_b);
+            let need = ss[k].d + pd + 0.6;
+            for delta in [base, base + beat, base - beat, base + 2.0 * beat] {
+                let nb = fr(pb + delta);
+                if nb <= maxb && nb >= pmin && nb - pa >= need {
+                    ss[k - 1].b = nb;
+                    break;
+                }
+            }
+        }
+    }
+    let lens: Vec<f64> = ss.iter().map(len_of).collect();
+    let total: f64 = lens.iter().sum::<f64>() - ss.iter().map(|x| x.d).sum::<f64>();
+    if total < 1.0 {
+        return Err("слишком короткий ролик".into());
+    }
+
+    // музыка: свой трек программы — ровно на длину ролика
+    let mus_file: Option<PathBuf> = match mus {
+        Music::Off => None,
+        Music::Synth(st) => {
+            live(true, |l| l.detail = format!("Пишу музыку под ролик: {} ({bpm:.0} BPM)…", mus.label()));
+            let p = tmp.join("music.wav");
+            music::render(st, total + 2.5, &p)?;
+            Some(p)
+        }
+        Music::File(p) => Some(p.clone()),
+    };
+
+    let audio: Vec<bool> = (0..files.len()).map(|i| ss.iter().any(|s| s.img.is_none() && s.file == i) && ffmpeg::has_audio(ff, &files[i])).collect();
+    let mut args: Vec<String> = Vec::new();
+    // номера входов: (кусок, подпись)
+    let mut inp: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut next = 0usize;
+    for (i, s) in ss.iter().enumerate() {
+        let main = next;
+        next += 1;
+        match &s.img {
+            Some(p) => {
+                args.extend(["-loop".to_string(), "1".into(), "-framerate".into(), "60".into(), "-t".into(), format!("{:.3}", lens_hint(s) + 0.3), "-i".into()]);
+                args.push(p.to_string_lossy().into_owned());
+            }
+            None => {
+                args.extend(["-threads".to_string(), "2".into(), "-ss".into(), format!("{:.3}", s.a), "-t".into(), format!("{:.3}", s.b - s.a + 0.1), "-i".into()]);
+                args.push(files[s.file].to_string_lossy().into_owned());
+            }
+        }
+        let cap = s.cap.as_ref().map(|(p, _, _)| {
+            args.extend(["-loop".to_string(), "1".into(), "-framerate".into(), "60".into(), "-t".into(), format!("{:.3}", lens[i] + 0.3), "-i".into()]);
+            args.push(p.to_string_lossy().into_owned());
+            next += 1;
+            next - 1
+        });
+        inp.push((main, cap));
+    }
+    if let Some(m) = &mus_file {
+        if matches!(mus, Music::File(_)) {
+            args.extend(["-stream_loop".into(), "-1".into(), "-ss".into(), format!("{mus_off:.3}")]);
+        }
+        args.push("-i".into());
+        args.push(m.to_string_lossy().into_owned());
+    }
+
+    let mut g = String::new();
+    for (i, s) in ss.iter().enumerate() {
+        let l = lens[i];
+        let (k, ck) = inp[i];
+        if s.img.is_some() {
+            // заставка/концовка: картинка с лёгким наездом, без звука
+            g += &format!(
+                "[{k}:v]fps=60,scale={ow}:{oh},setsar=1,format=yuv420p,\
+                 zoompan=z='1+0.05*it/{l:.3}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={ow}x{oh}:fps=60,\
+                 tpad=stop_mode=clone:stop_duration=2,trim=duration={l:.3},setpts=PTS-STARTPTS,settb=AVTB,fps=60[v{i}];\n\
+                 anullsrc=r=48000:cl=stereo,atrim=duration={l:.3},aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];\n"
+            );
+            continue;
+        }
+        let mut v = format!(
+            "[{k}:v]setpts=PTS-STARTPTS,fps=60,scale={ow}:{oh}:force_original_aspect_ratio=decrease:flags=bicubic,\
+             pad={ow}:{oh}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+        );
+        if !s.hits.is_empty() {
+            // плавный наезд: быстро въезжаем (~0,15 с) и медленно отъезжаем (~0,6 с)
+            let bumps: Vec<String> = s
+                .hits
+                .iter()
+                .map(|h| {
+                    let c = h + 0.08;
+                    format!("if(lt(it,{c:.3}),exp(-pow((it-{c:.3})/0.07,2)),exp(-pow((it-{c:.3})/0.45,2)))")
+                })
+                .collect();
+            v += &format!(
+                ",zoompan=z='1+0.2*({})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={ow}x{oh}:fps=60",
+                bumps.join("+")
+            );
+        }
+        let flash: Vec<String> = s.hits.iter().map(|h| format!("0.14*exp(-pow((t-{h:.3})/0.05,2))")).collect();
+        v += &format!(
+            ",eq=contrast=1.06:saturation=1.22:gamma=0.98:brightness='{}':eval=frame,unsharp=5:5:0.45",
+            if flash.is_empty() { "0".to_string() } else { flash.join("+") }
+        );
+        if let Some((x, y)) = s.slow {
+            v += &format!(",setpts='if(lt(T,{x:.3}),T,if(lt(T,{y:.3}),{x:.3}+(T-{x:.3})*{SLOW},T+{e:.3}))/TB'", e = (y - x) * (SLOW - 1.0));
+        }
+        v += &format!(",fps=60,tpad=stop_mode=clone:stop_duration=2,trim=duration={l:.3},setpts=PTS-STARTPTS,settb=AVTB,fps=60");
+        match (ck, &s.cap) {
+            (Some(ci), Some((_, _, ch))) => {
+                let e = (l - 0.3).min(3.2).max(0.6);
+                v += &format!(
+                    "[w{i}];\n[w{i}][{ci}:v]overlay=x=(W-w)/2:y=H*0.8-{h2}:enable='between(t,0.25,{e:.3})':eof_action=pass,format=yuv420p,settb=AVTB,fps=60[v{i}];\n",
+                    h2 = ch / 2
+                );
+            }
+            _ => v += &format!("[v{i}];\n"),
+        }
+        g += &v;
+        if audio[s.file] {
+            let fmt = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo";
+            match s.slow {
+                Some((x, y)) => {
+                    g += &format!(
+                        "[{k}:a]asetpts=PTS-STARTPTS,{fmt},asplit=3[p{i}a][p{i}b][p{i}c];\n\
+                         [p{i}a]atrim=start=0:end={x:.3}[q{i}a];\n\
+                         [p{i}b]atrim=start={x:.3}:end={y:.3},asetpts=PTS-STARTPTS,asetrate=24000,{fmt}[q{i}b];\n\
+                         [p{i}c]atrim=start={y:.3},asetpts=PTS-STARTPTS[q{i}c];\n\
+                         [q{i}a][q{i}b][q{i}c]concat=n=3:v=0:a=1,apad=pad_dur=2,atrim=duration={l:.3},asetpts=PTS-STARTPTS[a{i}];\n"
+                    );
+                }
+                None => {
+                    g += &format!("[{k}:a]asetpts=PTS-STARTPTS,{fmt},apad=pad_dur=2,atrim=duration={l:.3},asetpts=PTS-STARTPTS[a{i}];\n");
+                }
+            }
+        } else {
+            g += &format!("anullsrc=r=48000:cl=stereo,atrim=duration={l:.3},aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}];\n");
+        }
+    }
+    let (mut vp, mut ap) = ("v0".to_string(), "a0".to_string());
+    let mut acc = lens[0];
+    for k in 1..ss.len() {
+        let d = ss[k].d;
+        let off = acc - d;
+        g += &format!("[{vp}][v{k}]xfade=transition={}:duration={d:.3}:offset={off:.3}[x{k}];\n", ss[k].tr);
+        g += &format!("[{ap}][a{k}]acrossfade=d={d:.3}:c1=tri:c2=tri[y{k}];\n");
+        vp = format!("x{k}");
+        ap = format!("y{k}");
+        acc += lens[k] - d;
+    }
+    let fo = (total - 0.7).max(0.0);
+    g += &format!("[{vp}]fade=t=in:st=0:d=0.3,fade=t=out:st={fo:.3}:d=0.7,format=yuv420p[vout];\n");
+    let mi = next;
+    if mus_file.is_some() {
+        let mv = if matches!(mus, Music::File(_)) { 0.5 } else { 0.62 };
+        let mf = (total - 1.5).max(0.0);
+        g += &format!(
+            "[{mi}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=duration={total:.3},asetpts=PTS-STARTPTS,\
+             volume={mv},afade=t=out:st={mf:.3}:d=1.5[m];\n\
+             [{ap}]volume=0.85,asplit=2[g1][g2];\n\
+             [m][g2]sidechaincompress=threshold=0.05:ratio=5:attack=10:release=300[md];\n\
+             [g1][md]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95,afade=t=out:st={fo:.3}:d=0.7[aout]"
+        );
+    } else {
+        g += &format!("[{ap}]alimiter=limit=0.95,afade=t=out:st={fo:.3}:d=0.7[aout]");
+    }
+    let script = tmp.join("graph.txt");
+    std::fs::write(&script, &g).map_err(|e| e.to_string())?;
+    let part = tmp.join("render.mp4");
+    let script_s = script.to_string_lossy().into_owned();
+    args.extend(
+        [
+            "-filter_complex_script",
+            script_s.as_str(),
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "19",
+            "-pix_fmt",
+            "yuv420p",
+            "-r",
+            "60",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    args.push(part.to_string_lossy().into_owned());
+    let t0 = Instant::now();
+    let r = ffmpeg::run(ff, &args, total, |p| {
+        live(false, |l| {
+            l.stage = format!("Собираю ролик: {:.0}%", p * 100.0);
+            l.detail = format!(
+                "{} кусков · {:.0} с · музыка: {} · замедления, наезды, переходы в такт · {:.0} с",
+                ss.len(),
+                total,
+                mus.label(),
+                t0.elapsed().as_secs_f32()
+            );
+            l.progress = 0.9 + 0.1 * p;
+        })
+    });
+    if let Err(e) = r {
+        // в CI и для разбора: сохраняем граф рядом с логом
+        let _ = std::fs::copy(&script, std::env::temp_dir().join("AutoClicker-ff-graph.txt"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    let out = out_name(files);
+    if std::fs::rename(&part, &out).is_err() {
+        std::fs::copy(&part, &out).map_err(|e| format!("не получилось сохранить ролик: {e}"))?;
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(out)
 }

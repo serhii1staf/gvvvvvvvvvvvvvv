@@ -213,7 +213,7 @@ fn set_no_throttle(pid: u32, on: bool) {
 }
 
 /// Свободной памяти меньше трети?
-fn ram_tight() -> bool {
+pub fn ram_tight() -> bool {
     unsafe {
         let mut m: MEMORYSTATUSEX = std::mem::zeroed();
         m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
@@ -223,7 +223,7 @@ fn ram_tight() -> bool {
 
 /// Выгрузить из оперативной памяти то, что фоновая программа сейчас не использует (как делает сама
 /// Windows, когда памяти мало, — только сразу). Игре достаётся больше памяти — меньше подлагиваний.
-fn trim_memory(pid: u32) {
+pub fn trim_memory(pid: u32) {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, 0, pid);
         if !h.is_null() {
@@ -233,8 +233,18 @@ fn trim_memory(pid: u32) {
     }
 }
 
+/// Просадка FPS: выгрузить неиспользуемую память у тяжёлых фоновых программ (браузеры, лаунчеры)
+/// сразу, не дожидаясь нехватки. Игру и системные процессы не трогаем.
+pub fn trim_background(game_pid: u32) {
+    for (pid, exe) in processes() {
+        if pid != game_pid && HEAVY.contains(&exe.as_str()) {
+            trim_memory(pid);
+        }
+    }
+}
+
 /// Поменять класс приоритета; вернуть прежний (None — Windows не дала).
-fn set_class(pid: u32, class: u32, only_if: Option<u32>) -> Option<u32> {
+pub fn set_class(pid: u32, class: u32, only_if: Option<u32>) -> Option<u32> {
     unsafe {
         let h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {

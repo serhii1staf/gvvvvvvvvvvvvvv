@@ -110,3 +110,70 @@ pub fn request(method: &str, url: &str, headers: &[String], body: Option<&[u8]>,
 pub fn get_json(url: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&get(url)?).ok()
 }
+
+/// Скачать большой файл по HTTPS в `path` (WinHTTP сам идёт по перенаправлениям GitHub).
+/// `progress(скачано, всего)` — всего 0, если сервер не сказал размер.
+pub fn download(url: &str, path: &std::path::Path, mut progress: impl FnMut(u64, u64)) -> Result<u64, String> {
+    use std::io::Write;
+    let rest = url.strip_prefix("https://").ok_or("нужен https")?;
+    let (host, p) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    unsafe {
+        let agent = wide("AutoClicker/2 (Windows)");
+        let mut s = H(WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0));
+        if s.0.is_null() {
+            s = H(WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, null(), null(), 0));
+            if s.0.is_null() {
+                return Err("WinHTTP не открылся".into());
+            }
+        }
+        WinHttpSetTimeouts(s.0, 10000, 10000, 30000, 30000);
+        let h = wide(host);
+        let c = H(WinHttpConnect(s.0, h.as_ptr(), 443, 0));
+        if c.0.is_null() {
+            return Err(format!("нет связи с {host}"));
+        }
+        let verb = wide("GET");
+        let pw = wide(p);
+        let r = H(WinHttpOpenRequest(c.0, verb.as_ptr(), pw.as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE));
+        if r.0.is_null() {
+            return Err("запрос не создался".into());
+        }
+        let hdr = wide("Accept: */*\r\n");
+        if WinHttpSendRequest(r.0, hdr.as_ptr(), u32::MAX, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(r.0, null_mut()) == 0 {
+            return Err(format!("нет ответа от {host}"));
+        }
+        let mut code = 0u32;
+        let mut len = 4u32;
+        WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null(), &mut code as *mut u32 as _, &mut len, null_mut());
+        if code != 200 {
+            return Err(format!("сервер ответил {code}"));
+        }
+        let mut total = 0u32;
+        let mut len = 4u32;
+        WinHttpQueryHeaders(r.0, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, null(), &mut total as *mut u32 as _, &mut len, null_mut());
+        let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
+        let mut got = 0u64;
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let mut n = 0u32;
+            if WinHttpReadData(r.0, buf.as_mut_ptr() as _, buf.len() as u32, &mut n) == 0 {
+                return Err("связь оборвалась".into());
+            }
+            if n == 0 {
+                break;
+            }
+            w.write_all(&buf[..n as usize]).map_err(|e| e.to_string())?;
+            got += n as u64;
+            progress(got, total as u64);
+        }
+        w.flush().map_err(|e| e.to_string())?;
+        if total != 0 && got != total as u64 {
+            return Err(format!("скачалось {got} из {total} байт"));
+        }
+        Ok(got)
+    }
+}

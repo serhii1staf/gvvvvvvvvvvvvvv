@@ -20,6 +20,10 @@ mod rbxui;
 mod rec;
 mod clipedit;
 mod montage;
+mod music;
+mod ffmpeg;
+mod voice;
+mod web;
 mod overlay;
 mod player;
 mod settings;
@@ -159,6 +163,7 @@ const RBXOPENG: u32 = 283;
 const AI_SEND: u32 = 284;
 const AI_Q0: u32 = 285; // 285..=287
 const AI_CLEAR: u32 = 288;
+const AI_MIC: u32 = 289;
 const AI_AUTO: u32 = 291;
 const AI_SETTINGS: u32 = 292;
 const AI_PROV0: u32 = 293; // 293..=297
@@ -295,6 +300,7 @@ struct Fonts {
     num: HFONT,
     big: HFONT,
     stamp: HFONT,
+    icon: HFONT,
 }
 
 impl Fonts {
@@ -311,16 +317,31 @@ impl Fonts {
             num: font(p(27.0), FW_BOLD as i32, false, "Consolas"),
             big: font(p(23.0), FW_BLACK as i32, false, "Segoe UI"),
             stamp: font(p(12.0), FW_BOLD as i32, false, "Consolas"),
+            // значки Windows (микрофон, отправить, стоп) — гладкие, как текст
+            icon: font(p(17.0), FW_NORMAL as i32, false, "Segoe MDL2 Assets"),
         }
     }
     unsafe fn delete(&self) {
         for f in [
             self.title, self.sub, self.label, self.body, self.body_b, self.small, self.key, self.num, self.big,
-            self.stamp,
+            self.stamp, self.icon,
         ] {
             DeleteObject(f);
         }
     }
+}
+
+/// Сторож просадок FPS: тихо считает кадры игры, пока она на экране; FPS упал — сам включает ускорение.
+struct FpsWatch {
+    meter: fpsmeter::Meter,
+    hwnd: isize,
+    last_frames: u64,
+    last: std::time::Instant,
+    /// обычный FPS этой игры (плавное среднее, просадки в него не попадают)
+    base: f32,
+    samples: u32,
+    low: u8,
+    fps: f32,
 }
 
 /// Замер FPS: 0 — разгон без ускорения, 1 — замер без ускорения, 2 — разгон с ускорением, 3 — замер с ним.
@@ -378,6 +399,13 @@ struct App {
     rec_files: Vec<std::path::PathBuf>,
     /// идёт замер FPS (без ускорения → с ускорением)
     fps_test: Option<FpsTest>,
+    fps_watch: Option<FpsWatch>,
+    /// до какого момента держим ускорение после просадки FPS
+    fps_hot_until: Option<std::time::Instant>,
+    /// не вышло начать подсчёт кадров — не пробуем до этого тика
+    fps_watch_retry: u32,
+    /// сколько раз сторож ловил просадку за игру
+    fps_drops: u32,
     /// горячие клавиши F7/F8 заняты другой программой
     rec_hk_fail: bool,
     /// записи, отмеченные для склейки (по порядку отметки)
@@ -817,7 +845,11 @@ impl App {
         (self.lh - H0).max(0)
     }
     fn ai_chat_rect(&self) -> RECT {
-        self.row(114, 360 + self.ai_dy())
+        self.row(114, 414 + self.ai_dy())
+    }
+    /// подсказки-«чипы» внутри пустого чата (пропадают, как только начался разговор)
+    fn ai_chips(&self) -> bool {
+        ai::CHAT.lock().map(|c| !c.iter().any(|m| m.role == ai::Role::User)).unwrap_or(false) && !montage::live_visible() && !ai::BUSY.load(Relaxed)
     }
     /// панель ИИ-монтажа вверху чата (кадры, шкала, к какой модели обращаемся, что она думает)
     fn ai_live_box(&self) -> RECT {
@@ -840,22 +872,33 @@ impl App {
         rect(l, t, l + cw, t + ch)
     }
     fn ai_q_rect(&self, i: usize) -> RECT {
-        self.cols(4, i, 482 + self.ai_dy(), 30)
+        let cr = self.ai_chat_rect();
+        let (pad, g) = (self.s(14), self.s(8));
+        let n = AI_QUESTIONS.len() as i32;
+        let w = (cr.right - cr.left - pad * 2 - g * (n - 1)) / n;
+        let l = cr.left + pad + i as i32 * (w + g);
+        rect(l, cr.bottom - pad - self.s(32), l + w, cr.bottom - pad)
     }
     fn ai_input_rect(&self) -> RECT {
-        self.r(CX, 522 + self.ai_dy(), self.cw() - 150, 40)
+        self.r(CX, 540 + self.ai_dy(), self.cw() - 108, 44)
+    }
+    fn ai_mic_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 100, 540 + self.ai_dy(), 46, 44)
     }
     fn ai_send_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 142, 522 + self.ai_dy(), 142, 40)
+        self.r(CX + self.cw() - 46, 540 + self.ai_dy(), 46, 44)
+    }
+    fn ai_clear_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 370, 598 + self.ai_dy(), 112, 26)
     }
     fn ai_settings_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 250, 572 + self.ai_dy(), 250, 36)
+        self.r(CX + self.cw() - 250, 598 + self.ai_dy(), 250, 26)
     }
     fn ai_auto_rect(&self) -> RECT {
         if self.ai_view == 1 {
             self.row(476, 22)
         } else {
-            self.row(614 + self.ai_dy(), 22)
+            self.r(CX, 600 + self.ai_dy(), self.cw() - 390, 22)
         }
     }
     // «Ключ и модель»
@@ -1176,10 +1219,13 @@ impl App {
                 v.push((AI_BACK, self.ai_back_rect()));
             }
             TAB_AI => {
-                for i in 0..AI_QUESTIONS.len() {
-                    v.push((AI_Q0 + i as u32, self.ai_q_rect(i)));
+                if self.ai_chips() {
+                    for i in 0..AI_QUESTIONS.len() {
+                        v.push((AI_Q0 + i as u32, self.ai_q_rect(i)));
+                    }
                 }
-                v.push((AI_CLEAR, self.ai_q_rect(3)));
+                v.push((AI_CLEAR, self.ai_clear_rect()));
+                v.push((AI_MIC, self.ai_mic_rect()));
                 v.push((AI_SEND, self.ai_send_rect()));
                 v.push((AI_SETTINGS, self.ai_settings_rect()));
                 v.push((AI_AUTO, self.ai_auto_rect()));
@@ -1373,6 +1419,9 @@ impl App {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             SendMessageW(self.ai_edit, WM_SETFONT, self.fonts.body as usize, 1);
+            // серая подсказка в пустом поле (EM_SETCUEBANNER)
+            let hint = wide("Спроси что угодно — текстом или голосом (микрофон справа)");
+            SendMessageW(self.ai_edit, 0x1501, 1, hint.as_ptr() as isize);
             ShowWindow(self.ai_edit, if self.tab == TAB_AI && self.ai_view == 0 { SW_SHOW } else { SW_HIDE });
         }
         if !self.ai_key_edit.is_null() {
@@ -1643,6 +1692,11 @@ impl App {
             SMART_LIVE => self.settings.smart_live = !self.settings.smart_live,
             AI_SEND => {
                 self.ai_send(None);
+                return;
+            }
+            AI_MIC => {
+                voice::toggle();
+                self.invalidate();
                 return;
             }
             AI_Q0..=287 => {
@@ -2339,6 +2393,17 @@ impl App {
             }
         }
         let mut changed = had_drawn;
+        // голос распознан — как будто напечатали и нажали «Отправить»
+        if let Some(r) = voice::take() {
+            match r {
+                Ok(t) => {
+                    SetWindowTextW(self.ai_edit, wide(&t).as_ptr());
+                    self.ai_send(None);
+                }
+                Err(e) => ai::push(ai::Role::Note, format!("⚠ Голос: {e}")),
+            }
+            changed = true;
+        }
         if montage::take_done().is_some() {
             self.rec_files = rec::recent(REC_NMAX);
             changed = true;
@@ -2361,6 +2426,14 @@ impl App {
             let d = acts.remove(i);
             // рисование безопасно (только картинка для прицела) — делаем сразу
             ai::draw(d[5..].to_string());
+        }
+        // ИИ просит открыть ссылку (видео, страницу) — только http(s)
+        while let Some(i) = acts.iter().position(|a| a.starts_with("open:")) {
+            let u = acts.remove(i)[5..].trim().to_string();
+            if u.starts_with("https://") || u.starts_with("http://") {
+                open_url(&u);
+                ai::push(ai::Role::Note, format!("↗ Открыл в браузере: {}", u.chars().take(90).collect::<String>()));
+            }
         }
         if !acts.is_empty() {
             let names: Vec<String> = acts
@@ -2983,8 +3056,18 @@ impl App {
         let threads = self.spec.threads;
         self.meter.sample(self.game.pid, threads);
         let l = self.meter.smooth;
-        let hot = self.settings.smart_live && self.game.pid != 0 && l.valid && (l.cpu >= 80.0 || l.ram >= 88.0);
-        if hot != self.smart_boost {
+        let cpu_hot = self.settings.smart_live && self.game.pid != 0 && l.valid && (l.cpu >= 80.0 || l.ram >= 88.0);
+        let fps_drop = self.fps_watch_tick();
+        let fps_hot = self.fps_hot_until.is_some_and(|t| t > std::time::Instant::now());
+        let hot = cpu_hot || fps_hot;
+        if let Some((fps, base)) = fps_drop {
+            self.smart_boost = true;
+            self.smart_msg = format!(
+                "⚡ FPS просел: {fps:.0} вместо обычных {base:.0} — включил ускорение: игре приоритет у процессора и видеокарты, фон притормозил, лишняя память освобождена."
+            );
+            self.run_boost();
+            ai::push(ai::Role::Note, self.smart_msg.clone());
+        } else if hot != self.smart_boost {
             self.smart_boost = hot;
             self.smart_msg = if hot {
                 format!(
@@ -3000,6 +3083,97 @@ impl App {
         if self.tab == TAB_SMART {
             self.invalidate();
         }
+    }
+
+    /// Раз в 2 с (вместе с нагрузкой): FPS игры. Вернёт (сейчас, обычно), если только что поймали просадку.
+    fn fps_watch_tick(&mut self) -> Option<(f32, f32)> {
+        let on = self.settings.smart_live && self.game.pid != 0 && self.fps_test.is_none();
+        if !on {
+            if self.fps_watch.take().is_some() {
+                self.fps_hot_until = None;
+            }
+            if self.game.pid == 0 {
+                self.fps_drops = 0;
+            }
+            return None;
+        }
+        let fg = self.game_foreground();
+        if self.fps_watch.is_none() {
+            if !fg || self.ticks < self.fps_watch_retry {
+                return None;
+            }
+            let h = boost::main_window(self.game.pid);
+            if h.is_null() {
+                return None;
+            }
+            match fpsmeter::start_watch(h as isize) {
+                Ok(meter) => {
+                    self.fps_watch = Some(FpsWatch {
+                        meter,
+                        hwnd: h as isize,
+                        last_frames: fpsmeter::frames_watch(),
+                        last: std::time::Instant::now(),
+                        base: 0.0,
+                        samples: 0,
+                        low: 0,
+                        fps: 0.0,
+                    });
+                }
+                Err(_) => self.fps_watch_retry = self.ticks.wrapping_add(600), // через минуту
+            }
+            return None;
+        }
+        let w = self.fps_watch.as_mut()?;
+        let alive = unsafe { IsWindow(w.hwnd as HWND) != 0 };
+        if !alive {
+            self.fps_watch = None;
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(w.last).as_secs_f32().max(0.05);
+        let f = fpsmeter::frames_watch();
+        let fps = f.saturating_sub(w.last_frames) as f32 / dt;
+        w.last = now;
+        w.last_frames = f;
+        if !fg || dt > 4.0 {
+            // игра свёрнута / в другом окне — кадров и не должно быть
+            w.low = 0;
+            return None;
+        }
+        w.fps = fps;
+        w.samples += 1;
+        if w.samples <= 2 {
+            return None; // первые секунды — разгон захвата
+        }
+        if w.base <= 0.0 {
+            w.base = fps;
+            return None;
+        }
+        if fps >= w.base * 0.8 {
+            // обычный кадр: среднее подстраивается (быстрее вверх, медленнее вниз)
+            let k = if fps > w.base { 0.3 } else { 0.08 };
+            w.base += (fps - w.base) * k;
+            w.low = 0;
+            return None;
+        }
+        if w.base < 25.0 || fps < 3.0 {
+            return None; // меню / загрузка / пауза — не просадка
+        }
+        if fps < w.base * 0.7 {
+            w.low += 1;
+        }
+        let cooled = self.fps_hot_until.map_or(true, |t| now > t);
+        if w.low >= 2 && cooled {
+            w.low = 0;
+            let (hwnd, base) = (w.hwnd, w.base);
+            self.fps_hot_until = Some(now + std::time::Duration::from_secs(90));
+            self.fps_drops += 1;
+            // освободить память, которую фоновые программы держат без дела (приоритеты — в run_boost)
+            boost::trim_background(self.game.pid);
+            overlay::note(hwnd, &format!("FPS просел до {fps:.0} — включил ускорение"), 3.5);
+            return Some((fps, base));
+        }
+        None
     }
 
     // ---------- свой прицел ----------
@@ -4869,7 +5043,16 @@ impl App {
         }
         self.checkbox(hdc, SMART_LIVE, &self.smart_live_rect(), "Следить в реальном времени и подстраивать ускорение", self.settings.smart_live);
         let nr = self.row(378, 18);
-        text(hdc, "Если в игре процессор или память забиты — сам даст игре приоритет и притормозит фон, а потом вернёт.", &rect(nr.left + self.s(28), nr.top, nr.right, nr.bottom), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let live_note = match self.fps_watch.as_ref() {
+            Some(w) if w.base > 0.0 => format!(
+                "Слежу за FPS игры: сейчас {:.0}, обычно {:.0}{}. Просел или ПК забит — сам дам игре приоритет и притормозю фон.",
+                w.fps,
+                w.base,
+                if self.fps_drops > 0 { format!(" · ловил просадок: {}", self.fps_drops) } else { String::new() }
+            ),
+            _ => "Просел FPS в игре или забиты процессор и память — сам даст игре приоритет, притормозит фон и освободит память.".to_string(),
+        };
+        text(hdc, &live_note, &rect(nr.left + self.s(28), nr.top, nr.right, nr.bottom), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         let ar = self.smart_apply_rect();
         self.action_btn(hdc, SMART_APPLY, &ar, "✦ Подобрать и применить всё", true);
@@ -5818,16 +6001,6 @@ impl App {
         }
         let f = &self.fonts;
         let busy = ai::BUSY.load(Relaxed);
-        let model = ai::MODEL.lock().map(|m| m.clone()).unwrap_or_default();
-        let head = if model.is_empty() {
-            "ИИ-ПОМОЩНИК · НАСТОЯЩАЯ НЕЙРОСЕТЬ".to_string()
-        } else if model.contains("Pollinations") || model.contains("Hack Club") {
-            // сильные бесплатные модели были заняты — ответила запасная; название сервиса ни о чём не говорит
-            "ИИ-ПОМОЩНИК · БЕЗ КЛЮЧА · ЗАПАСНАЯ МОДЕЛЬ".to_string()
-        } else {
-            format!("ИИ-ПОМОЩНИК · {}", model.to_uppercase())
-        };
-        self.label(hdc, &head, 96);
         let cr = self.ai_chat_rect();
         card(hdc, &cr, CARD(), INK3(), self.s(2));
         // панель ИИ-монтажа: что программа и ИИ делают прямо сейчас
@@ -5841,6 +6014,12 @@ impl App {
         if busy {
             msgs.push(ai::Msg { role: ai::Role::Note, text: "ИИ думает…".into() });
         }
+        match voice::STATE.load(Relaxed) {
+            1 => msgs.push(ai::Msg { role: ai::Role::Note, text: "Слушаю… говори, я сам остановлюсь, когда замолчишь (или нажми микрофон ещё раз)".into() }),
+            2 => msgs.push(ai::Msg { role: ai::Role::Note, text: "Распознаю речь…".into() }),
+            _ => {}
+        }
+        let chips = self.ai_chips();
         let pad = self.s(12);
         let inner = cr.right - cr.left - pad * 2;
         let bw = inner * 4 / 5;
@@ -5882,13 +6061,15 @@ impl App {
                 (blocks, total)
             }
         };
-        let area = cr.bottom - ct - pad * 2;
+        // пустой чат: подсказки внизу — сообщения над ними
+        let cb = if chips { self.ai_q_rect(0).top - self.s(4) } else { cr.bottom };
+        let area = cb - ct - pad * 2;
         let maxs = (total - area).max(0);
         self.ai_max.set(maxs);
         let scroll = self.ai_scroll.min(maxs);
         SaveDC(hdc);
         IntersectClipRect(hdc, cr.left + 2, ct + 2, cr.right - 2, cr.bottom - 2);
-        let mut y = cr.bottom - pad + scroll;
+        let mut y = cb - pad + scroll;
         for (m, (w, h)) in msgs.iter().zip(blocks.iter()).rev() {
             y -= h;
             if y + h < ct {
@@ -5929,38 +6110,50 @@ impl App {
             text(hdc, "▲ колесо мыши — выше", &r, f.small, INK3(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
 
-        for (k, (t, _)) in AI_QUESTIONS.iter().enumerate() {
-            self.option(hdc, AI_Q0 + k as u32, &self.ai_q_rect(k), t, false, f.small);
+        if chips {
+            for (k, (t, _)) in AI_QUESTIONS.iter().enumerate() {
+                self.option(hdc, AI_Q0 + k as u32, &self.ai_q_rect(k), t, false, f.small);
+            }
         }
-        self.option(hdc, AI_CLEAR, &self.ai_q_rect(3), "Очистить чат", false, f.small);
 
+        // строка ввода: поле, микрофон, отправить — без лишних слов
         let ir = self.ai_input_rect();
-        card(hdc, &ir, CARD(), if GetFocus() == self.ai_edit { SEL() } else { INK() }, self.s(2));
-        self.action_btn(hdc, AI_SEND, &self.ai_send_rect(), if busy { "Жду ответ…" } else { "Отправить ➜" }, true);
+        let focus = GetFocus() == self.ai_edit;
+        card(hdc, &ir, CARD(), if focus { SEL() } else { INK3() }, self.s(2));
+        let mr = self.ai_mic_rect();
+        let vs = voice::STATE.load(Relaxed);
+        let mic_on = vs == 1;
+        let mbg = if mic_on { RED } else if self.hover == AI_MIC { CARD_HOVER() } else { CARD() };
+        card(hdc, &mr, mbg, if mic_on { RED } else { INK3() }, self.s(2));
+        if mic_on {
+            // «волна» громкости голоса под значком
+            let lv = voice::LEVEL.load(Relaxed).min(100) as i32;
+            let bw = (mr.right - mr.left - self.s(16)) * lv.max(8) / 100;
+            let cx = (mr.left + mr.right) / 2;
+            fill(hdc, &rect(cx - bw / 2, mr.bottom - self.s(7), cx + bw / 2, mr.bottom - self.s(5)), rgb(250, 244, 232));
+            self.glow(&mr, 10, RED, if dark() { 0.35 } else { 0.2 });
+        }
+        let mic_glyph = if vs == 2 { "\u{E895}" } else if mic_on { "\u{E71A}" } else { "\u{E720}" };
+        text(hdc, mic_glyph, &mr, f.icon, if mic_on { rgb(250, 244, 232) } else { INK() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        let sr2 = self.ai_send_rect();
+        let sbg = if busy { SEL() } else if self.hover == AI_SEND { RED_HOVER } else { RED };
+        card(hdc, &sr2, sbg, sbg, self.s(2));
+        text(hdc, if busy { "\u{E895}" } else { "\u{E724}" }, &sr2, f.icon, if busy { SEL_TEXT() } else { rgb(250, 244, 232) }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
+        // нижняя строка: галочка, «Очистить», модель
         let pi = self.settings.ai_provider.min(ai::PROVIDERS.len() - 1);
         let has_key = pi == 0 || !self.settings.ai_keys[pi].trim().is_empty();
-        let sr = self.ai_settings_rect();
-        let kr = rect(self.cl(), self.y(570 + self.ai_dy()), sr.left - self.s(12), self.y(610 + self.ai_dy()));
-        let model = if self.settings.ai_model.is_empty() { "модель: авто".to_string() } else { ai::model_label(&self.settings.ai_model) };
-        let kt = if pi == 0 {
-            format!(
-                "Сейчас: без ключа — сильные бесплатные модели (DeepSeek, GPT-OSS 120B, Qwen…), {model}. Сменить — «⚙ Ключ и модель»."
-            )
+        let model = if self.settings.ai_model.is_empty() { "авто".to_string() } else { ai::model_label(&self.settings.ai_model) };
+        let st = if pi == 0 {
+            format!("⚙ Модель: {model}")
         } else if has_key {
-            format!("✓ Сейчас: {} · {} · ключ хранится только на этом ПК", ai::PROVIDERS[pi].name, model)
+            format!("⚙ {} · {model}", ai::PROVIDERS[pi].name)
         } else {
-            format!("⚠ Выбран {}, но ключ не вставлен — нажми «⚙ Ключ и модель».", ai::PROVIDERS[pi].name)
+            format!("⚠ {}: вставь ключ", ai::PROVIDERS[pi].name)
         };
-        text(hdc, &kt, &kr, f.small, if pi != 0 && has_key { GREEN } else { INK2() }, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-        self.action_btn(hdc, AI_SETTINGS, &sr, "⚙ Ключ и модель", pi == 0 || !has_key);
-        self.checkbox(
-            hdc,
-            AI_AUTO,
-            &self.ai_auto_rect(),
-            "ИИ сам включает функции программы (только безопасные, всё можно вернуть на вкладке «FPS»)",
-            self.settings.ai_auto,
-        );
+        self.option(hdc, AI_SETTINGS, &self.ai_settings_rect(), &st, false, f.small);
+        self.option(hdc, AI_CLEAR, &self.ai_clear_rect(), "Очистить", false, f.small);
+        self.checkbox(hdc, AI_AUTO, &self.ai_auto_rect(), "ИИ сам включает функции программы", self.settings.ai_auto);
     }
 
     /// Панель ИИ-монтажа (GDI-часть; кадры рисуются в draw_images). Возвращает, где начинается чат.
@@ -7150,6 +7343,20 @@ fn main() {
         ai::self_test(&args[2]);
         return;
     }
+    // проверки в CI: распознавание голоса, интернет для ИИ, музыка для монтажа
+    if args.len() >= 4 && args[1] == "--voice-test" {
+        voice::self_test(&args[2], &args[3]);
+        return;
+    }
+    if args.len() >= 3 && args[1] == "--web-test" {
+        web::self_test(&args[2]);
+        return;
+    }
+    if args.len() >= 4 && args[1] == "--music-test" {
+        let r = music::render(music::style_of(&args[2]), 12.0, std::path::Path::new(&args[3]));
+        let _ = std::fs::write(format!("{}.txt", args[3]), format!("{r:?}"));
+        return;
+    }
     // проверка в CI: AutoClicker.exe --fps-test "Заголовок окна" out.txt — сколько кадров в секунду показывает окно
     if args.len() >= 4 && args[1] == "--fps-test" {
         let h = unsafe { FindWindowW(null_mut(), wide(&args[2]).as_ptr()) };
@@ -7360,6 +7567,10 @@ fn main() {
             rec_msg: String::new(),
             rec_files: Vec::new(),
             fps_test: None,
+            fps_watch: None,
+            fps_hot_until: None,
+            fps_watch_retry: 0,
+            fps_drops: 0,
             rec_hk_fail: false,
             rec_sel: Vec::new(),
             rec_joining: false,

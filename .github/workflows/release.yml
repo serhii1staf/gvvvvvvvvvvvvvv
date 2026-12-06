@@ -197,6 +197,31 @@ jobs:
             }
           } else { Write-Host "::warning::ИИ-тест ничего не записал" }
 
+          # интернет для ИИ: поиск, YouTube, чтение видео
+          Start-Process target\release\AutoClicker.exe -ArgumentList '--web-test', 'web-test.txt' -Wait
+          if (Test-Path web-test.txt) { Write-Host "::notice::Интернет для ИИ: $((Get-Content web-test.txt -Raw).Substring(0, [Math]::Min(1500, (Get-Content web-test.txt -Raw).Length)))" }
+          else { Write-Host "::warning::web-тест ничего не записал" }
+          # голосовой ввод: синтезируем фразу голосом Windows и распознаём её (Whisper без ключа)
+          try {
+            Add-Type -AssemblyName System.Speech
+            $syn = New-Object System.Speech.Synthesis.SpeechSynthesizer
+            $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+            $syn.SetOutputToWaveFile("$PWD\voice-test.wav", $fmt)
+            $syn.Speak('Hello! Please make a highlight video of my best kills with phonk music.')
+            $syn.Dispose()
+            Start-Process target\release\AutoClicker.exe -ArgumentList '--voice-test', 'voice-test.wav', 'voice-test.txt' -Wait
+            if (Test-Path voice-test.txt) { Write-Host "::notice::Голосовой ввод: $(Get-Content voice-test.txt -Raw)" }
+            else { Write-Host "::warning::voice-тест ничего не записал" }
+          } catch { Write-Host "::warning::Голос Windows для теста недоступен: $_" }
+          # музыка для монтажа: свой трек программы
+          foreach ($st in 'drive', 'phonk', 'chill') {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            Start-Process target\release\AutoClicker.exe -ArgumentList '--music-test', $st, "music-$st.wav" -Wait
+            $len = if (Test-Path "music-$st.wav") { (Get-Item "music-$st.wav").Length } else { 0 }
+            Write-Host "::notice::Музыка ${st}: $len байт за $($sw.ElapsedMilliseconds) мс, $(Get-Content "music-$st.wav.txt" -Raw -ErrorAction SilentlyContinue)"
+            if ($len -lt 1000000) { Write-Host "::error::Музыка $st не сгенерировалась"; exit 1 }
+          }
+
           $env:AC_TRACE = '1'
           $p = Start-Process target\release\AutoClicker.exe -PassThru
           Start-Sleep -Seconds 4
@@ -775,12 +800,12 @@ jobs:
             Write-Host "::notice::Умный подбор: $($j -replace '\s+', ' ')"
             if ($j -notmatch 'FFlagUserOwnFlag') { Write-Host "::error::Умный подбор удалил чужой флаг"; exit 1 }
             Tab 7                                          # «ИИ-помощник»
-            ClickApp 346 497                               # «Проанализируй мой ПК»
+            ClickApp 326 498                               # «Проанализируй мой ПК» (подсказка в пустом чате)
             for ($k = 0; $k -lt 30; $k++) { Start-Sleep -Seconds 1 }
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             Alive "вопрос ИИ"
             AppShot "docs/screenshot-ai.png"
-            ClickApp 833 590                               # «⚙ Ключ и модель»
+            ClickApp 833 611                               # «⚙ Модель: авто»
             Start-Sleep -Milliseconds 500; Alive "открыть «Ключ и модель»"
             ClickApp 362 301                               # «Проверить» (без ключа — настоящий запрос)
             for ($k = 0; $k -lt 25; $k++) { Start-Sleep -Seconds 1 }
@@ -973,11 +998,11 @@ jobs:
               Start-Sleep -Milliseconds 400
               ClickApp 620 381                             # «✨ ИИ-монтаж (1)»
               Start-Sleep -Seconds 1
-              Set-Clipboard -Value 'Нарезка моих убийств, динамично, заголовок ТЕСТ, короткие подписи, в конце GG'
-              ClickApp 500 542                             # поле ввода чата
+              Set-Clipboard -Value 'Нарезка моих убийств под фонк, динамично, заголовок ТЕСТ, короткие подписи, в конце GG'
+              ClickApp 521 562                             # поле ввода чата
               [W]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero); Press 0x56; [W]::keybd_event(0x11, 0, 2, [UIntPtr]::Zero)
               Start-Sleep -Milliseconds 300
-              ClickApp 887 542                             # «Отправить»
+              ClickApp 935 562                             # «Отправить» (стрелка)
               $t0 = Get-Date
               Start-Sleep -Seconds 12
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
@@ -1004,7 +1029,11 @@ jobs:
               if (Test-Path $tr) {
                 $ch = (Get-Content $tr | Where-Object { $_ -like 'chat: *' -and $_ -notlike 'chat: 👁*' } | Select-Object -Last 6) -join ' | '
                 Write-Host "::warning::ИИ-монтаж за $([math]::Round(((Get-Date) - $t0).TotalSeconds)) с: $($ch.Substring(0, [Math]::Min(3500, $ch.Length)))"
+                $mu = (Get-Content $tr | Where-Object { $_ -like 'chat: 🎵*' -or $_ -like '*Красивая сборка не получилась*' -or $_ -like '*Движок FFmpeg недоступен*' }) -join ' | '
+                Write-Host "::notice::Музыка и FFmpeg в монтаже: $mu"
               }
+              $fg = Join-Path $env:TEMP 'AutoClicker-ff-graph.txt'
+              if (Test-Path $fg) { Write-Host "::warning::Граф FFmpeg (ошибка): $((Get-Content $fg -Raw).Substring(0, [Math]::Min(3000, (Get-Content $fg -Raw).Length)))" }
               $mfile = Get-ChildItem $vd -Filter 'ИИ-монтаж*.mp4' -ErrorAction SilentlyContinue | Select-Object -First 1
               if ($mfile) {
                 Write-Host "::notice::ИИ-монтаж: $($mfile.Name) $($mfile.Length) байт"

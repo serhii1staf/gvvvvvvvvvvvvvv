@@ -14,20 +14,23 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
-static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// [0] — замер по кнопке, [1] — сторож просадок (свои счётчики, не мешают друг другу)
+static FRAMES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-struct Counter;
+struct Counter {
+    idx: usize,
+}
 
 impl GraphicsCaptureApiHandler for Counter {
-    type Flags = ();
+    type Flags = usize;
     type Error = String;
 
-    fn new(_ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Counter)
+    fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        Ok(Counter { idx: ctx.flags.min(1) })
     }
 
     fn on_frame_arrived(&mut self, _frame: &mut Frame, _control: InternalCaptureControl) -> Result<(), Self::Error> {
-        FRAMES.fetch_add(1, Relaxed);
+        FRAMES[self.idx].fetch_add(1, Relaxed);
         Ok(())
     }
 
@@ -42,11 +45,25 @@ pub struct Meter {
 
 /// Сколько кадров насчитано с запуска программы (разница между двумя замерами — кадры за отрезок).
 pub fn frames() -> u64 {
-    FRAMES.load(Relaxed)
+    FRAMES[0].load(Relaxed)
+}
+
+/// Кадры, насчитанные сторожем просадок.
+pub fn frames_watch() -> u64 {
+    FRAMES[1].load(Relaxed)
 }
 
 /// Начать считать кадры окна `hwnd`.
 pub fn start(hwnd: isize) -> Result<Meter, String> {
+    start_idx(hwnd, 0)
+}
+
+/// То же для сторожа просадок (свой счётчик).
+pub fn start_watch(hwnd: isize) -> Result<Meter, String> {
+    start_idx(hwnd, 1)
+}
+
+fn start_idx(hwnd: isize, idx: usize) -> Result<Meter, String> {
     let mut last = String::new();
     for border in [DrawBorderSettings::WithoutBorder, DrawBorderSettings::Default] {
         let settings = Settings::new(
@@ -57,7 +74,7 @@ pub fn start(hwnd: isize) -> Result<Meter, String> {
             MinimumUpdateIntervalSettings::Default,
             DirtyRegionSettings::Default,
             ColorFormat::Bgra8,
-            (),
+            idx,
         );
         match Counter::start_free_threaded(settings) {
             Ok(c) => return Ok(Meter { control: Some(c) }),
