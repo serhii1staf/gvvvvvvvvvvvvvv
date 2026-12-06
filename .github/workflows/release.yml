@@ -504,6 +504,15 @@ jobs:
             $j = Get-Content $rbjson -Raw
             if ($j -match 'DFIntDebugFRMQualityLevelOverride' -or $j -notmatch 'FFlagUserOwnFlag') { Write-Host "::error::«Вернуть всё» не убрал флаги"; exit 1 }
             Write-Host "::notice::«Вернуть всё как было»: лимит FPS и флаги Roblox возвращены, чужой флаг цел"
+            # выход из игры в меню Roblox: программа должна понять, что ты уже не в игре
+            $cilog = Join-Path $rblogs '0.650.0.6500000_20261205T100000Z_Player_CI000_last.log'
+            [IO.File]::AppendAllLines($cilog, [string[]]@("$(Ts 400),0.000000,1a2b,6 [FLog::SingleSurfaceApp] returnToLuaApp: returning to home"))
+            Start-Process target\release\AutoClicker.exe -ArgumentList '--rbx-report', 'rbx-report2.txt' -Wait
+            $r2 = Get-Content rbx-report2.txt -Raw
+            if ($r2 -notmatch 'в_игре=false') { Write-Host "::error::Выход из игры не распознан: $(($r2 -replace '\s+', ' ').Substring(0, [Math]::Min(1500, ($r2 -replace '\s+', ' ').Length)))"; exit 1 }
+            Start-Sleep -Seconds 4
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-left-game.png"
             Tab 3
             ClickApp 535 426                               # «Сбросить»
             Tab 0
