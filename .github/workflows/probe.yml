@@ -7,17 +7,46 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: Интерфейс Roblox
+      - name: Шрифты и пластик Roblox
         shell: bash
         run: |
           v=$(curl -s https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer | jq -r .clientVersionUpload)
-          curl -s "https://setup.rbxcdn.com/$v-rbxPkgManifest.txt" -o man.txt
-          echo "::notice::manifest: $(grep -i zip man.txt | tr '\r\n' '  ')"
-          curl -s -o app.zip "https://setup.rbxcdn.com/$v-RobloxApp.zip"
-          unzip -o -q app.zip RobloxPlayerBeta.exe
-          echo "::notice::sounds: $(strings -n 6 RobloxPlayerBeta.exe | grep -o 'rbxasset://sounds/[A-Za-z0-9_./-]*' | sort -u | tr '\n' ' ')"
-          echo "::notice::sounds16: $(strings -el -n 6 RobloxPlayerBeta.exe | grep -o 'sounds/[A-Za-z0-9_./-]*' | sort -u | tr '\n' ' ' | cut -c1-2000)"
-          echo "::notice::died: $(strings -n 6 RobloxPlayerBeta.exe | grep -i -o '.\{0,120\}uuhhh.\{0,60\}\|.\{0,100\}oof\.ogg.\{0,60\}' | head -5 | tr '\n' ' ')"
-          echo "::notice::fonts: $(strings -n 6 RobloxPlayerBeta.exe | grep -o 'rbxasset://fonts/[A-Za-z0-9_./-]*' | sort -u | tr '\n' ' ' | cut -c1-2000)"
-          echo "::notice::plastic: $(strings -n 6 RobloxPlayerBeta.exe | grep -i 'plastic' | sort -u | head -40 | tr '\n' ' ' | cut -c1-3000)"
+          for z in content-fonts content-textures3; do curl -s -o $z.zip "https://setup.rbxcdn.com/$v-$z.zip"; done
+          pip install -q pillow
+          cat > p.py <<'PY'
+          import zipfile, json, io
+          from PIL import Image
+          BS = chr(92)
+          z = zipfile.ZipFile('content-fonts.zip')
+          names = z.namelist()
+          print("::notice::fontfiles: " + " ".join(n.split(BS)[-1] for n in names if not n.endswith('.json'))[:3000])
+          out = []
+          for n in names:
+              if n.endswith('.json'):
+                  try:
+                      j = json.loads(z.read(n).decode('utf-8-sig'))
+                      faces = j.get('faces', [])
+                      out.append(n.split(BS)[-1] + "=" + ",".join(sorted(set(str(f.get('assetId', '')).replace('rbxasset://fonts/', '') for f in faces)))[:140])
+                  except Exception as e:
+                      out.append(n + " ERR " + str(e))
+          s = " | ".join(out)
+          for i in range(0, len(s), 3000):
+              print("::notice::families%d: %s" % (i // 3000, s[i:i + 3000]))
+          t = zipfile.ZipFile('content-textures3.zip')
+          for n in t.namelist():
+              low = n.lower().replace(BS, '/')
+              if low.endswith('.dds') and ('plastic' in low or 'studs' in low or 'wang' in low):
+                  try:
+                      im = Image.open(io.BytesIO(t.read(n))).convert('RGBA')
+                      px = list(im.getdata())
+                      k = len(px)
+                      avg = [round(sum(p[c] for p in px) / k) for c in range(4)]
+                      mn = [min(p[c] for p in px) for c in range(4)]
+                      mx = [max(p[c] for p in px) for c in range(4)]
+                      print("::notice::tex %s %dx%d avg=%s min=%s max=%s" % (low, im.width, im.height, avg, mn, mx))
+                  except Exception as e:
+                      print("::notice::tex %s ERR %s" % (low, e))
+          PY
+          sed -i 's/^          //' p.py
+          python3 p.py
           true
