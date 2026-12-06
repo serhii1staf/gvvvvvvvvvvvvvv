@@ -134,6 +134,53 @@ pub const PRESETS: [(&str, &str); 6] = [
     ("clean", "Гладкая"),
 ];
 
+/// Цвета неба (небо — 6 граней с одной картинкой, поэтому ровный цвет с лёгкой дымкой).
+pub const SKY_PRESETS: [(&str, &str); 6] = [
+    ("sky_blue", "Голубое"),
+    ("sky_sunset", "Закат"),
+    ("sky_pink", "Розовое"),
+    ("sky_purple", "Фиолетовое"),
+    ("sky_night", "Звёзды"),
+    ("sky_red", "Красное"),
+];
+
+/// Узоры для цели: у неба — свои цвета.
+pub fn presets_for(id: &str) -> &'static [(&'static str, &'static str); 6] {
+    if target(id).map(|t| t.kind == Kind::Sky).unwrap_or(false) {
+        &SKY_PRESETS
+    } else {
+        &PRESETS
+    }
+}
+
+fn is_preset(src: &str) -> Option<&'static str> {
+    PRESETS.iter().chain(SKY_PRESETS.iter()).find(|(id, _)| *id == src).map(|(_, n)| *n)
+}
+
+/// Версии Roblox, куда записать не получилось (файл есть, но он не наш) — для подсказки.
+pub fn failed_roots(id: &str) -> Vec<PathBuf> {
+    let Some(t) = target(id) else { return Vec::new() };
+    roots()
+        .into_iter()
+        .filter(|r| {
+            t.files.iter().any(|f| {
+                let p = r.join(f);
+                p.is_file() && !is_ours(&p, f) && !new_of(&p).exists()
+            })
+        })
+        .collect()
+}
+
+/// В этой папке Roblox уже стоит хоть что-то наше.
+pub fn has_ours(r: &Path) -> bool {
+    TARGETS.iter().any(|t| {
+        t.files.iter().any(|f| {
+            let p = r.join(f);
+            p.is_file() && (orig_of(&p).exists() || new_of(&p).exists() || is_ours(&p, f))
+        })
+    })
+}
+
 /// Звук «без звука».
 pub const MUTE: &str = "mute";
 
@@ -190,6 +237,15 @@ fn can_create(t: &Target, root: &Path) -> bool {
 pub fn roots() -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> =
         crate::game::roblox_exes(None).into_iter().filter_map(|e| Some(e.parent()?.to_path_buf())).collect();
+    // откуда Roblox запущен прямо сейчас (бывает и не в обычной папке — например, C:\XboxGames)
+    for e in crate::boost::roblox_exe_paths() {
+        if let Some(d) = e.parent() {
+            let low = d.to_string_lossy().to_lowercase();
+            if d.join("PlatformContent").is_dir() && !low.contains("\\windowsapps\\") {
+                v.push(d.to_path_buf());
+            }
+        }
+    }
     v.sort();
     v.dedup();
     v
@@ -840,6 +896,23 @@ pub fn preset(id: &str) -> Img {
                     let glow = (1.0 - d / 5.0).max(0.0);
                     rgb(0.05 + 0.15 * glow, 0.06 + 0.9 * glow, 0.10 + 0.95 * glow)
                 }
+                s if s.starts_with("sky_") => {
+                    let haze = noise(fx * 3.0, fy * 3.0, 3, 17) * 0.08;
+                    let (r, g, b) = match s {
+                        "sky_blue" => (0.42, 0.68, 0.98),
+                        "sky_sunset" => (1.0, 0.55, 0.25),
+                        "sky_pink" => (1.0, 0.55, 0.78),
+                        "sky_purple" => (0.48, 0.30, 0.85),
+                        "sky_red" => (0.80, 0.12, 0.12),
+                        _ => (0.03, 0.04, 0.12),
+                    };
+                    if s == "sky_night" && hash(x, y, 31) > 0.994 {
+                        let v = 0.7 + hash(x, y, 32) * 0.3;
+                        rgb(v, v, v)
+                    } else {
+                        rgb(r + haze, g + haze, b + haze)
+                    }
+                }
                 "dark" => {
                     let v = 0.13 + noise(fx * 16.0, fy * 16.0, 16, 5) * 0.06;
                     rgb(v, v, v)
@@ -854,7 +927,7 @@ pub fn preset(id: &str) -> Img {
 
 /// Картинка для материала: готовый узор по id или файл PNG/JPG (прозрачное — на сером).
 pub fn source_image(src: &str) -> Option<Img> {
-    if PRESETS.iter().any(|(id, _)| *id == src) {
+    if is_preset(src).is_some() {
         return Some(preset(src));
     }
     let mut img = crate::xhair::load_image(src)?;
@@ -868,7 +941,7 @@ pub fn source_image(src: &str) -> Option<Img> {
 
 /// Подпись источника: название узора или имя файла.
 pub fn source_name(src: &str) -> String {
-    if let Some((_, n)) = PRESETS.iter().find(|(id, _)| *id == src) {
+    if let Some(n) = is_preset(src) {
         return n.to_string();
     }
     Path::new(src).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "картинка".into())

@@ -134,6 +134,12 @@ jobs:
           New-Item -ItemType Directory -Force (Split-Path $metalOther) | Out-Null
           [IO.File]::WriteAllBytes($metalOther, [byte[]](1..64))
           $ddsHash = (Get-FileHash $dds).Hash; $ddsLen = (Get-Item $dds).Length
+          # второй Roblox — из Microsoft Store / Xbox (как у пользователя): C:\XboxGames\Roblox\Content
+          $xb = 'C:\XboxGames\Roblox\Content'
+          New-Item -ItemType Directory -Force (Join-Path $xb 'PlatformContent\pc\textures\plastic') | Out-Null
+          Copy-Item C:\Windows\System32\PING.EXE (Join-Path $xb 'RobloxPlayerBeta.exe')
+          $xdds = Join-Path $xb 'PlatformContent\pc\textures\plastic\diffuse.dds'
+          Copy-Item $dds $xdds
           $oofHash = (Get-FileHash $oof).Hash
           $sky = Join-Path $rbv 'PlatformContent\pc\textures\sky\sky512_bk.tex'
           [IO.File]::WriteAllText($rbjson, '{ "FFlagUserOwnFlag": "True" }')
@@ -453,15 +459,20 @@ jobs:
               Write-Host "::error::Текстура не заменена: подпись=$sig размер=$($d.Length) оригинал=$(Test-Path "$dds.autoclicker-orig")"; exit 1
             }
             Write-Host "::notice::Текстура «Пластик» заменена ($($d.Length) байт, как у оригинала), оригинал сохранён"
+            $xd = [IO.File]::ReadAllBytes($xdds)
+            if ([Text.Encoding]::ASCII.GetString($xd, 32, 4) -ne 'ACL2' -or -not (Test-Path "$xdds.autoclicker-orig")) {
+              Write-Host "::error::Пластик в Roblox из Xbox (C:\XboxGames) не заменён"; exit 1
+            }
+            Write-Host "::notice::Пластик заменён и в Roblox из Microsoft Store / Xbox (C:\XboxGames)"
             # как выглядит файл, который увидит Roblox: родной и наш — в картинки
             Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$dds.autoclicker-orig`"", 'docs/texture-plastic-orig.png' -Wait
             Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$dds`"", 'docs/texture-plastic-gold.png' -Wait
             if (Test-Path $sky) {
               ClickApp 476 141                             # «Небо»
-              ClickApp 649 236                             # плитка «Неон»
+              ClickApp 649 236                             # плитка «Звёзды» (у неба свои цвета)
               Start-Sleep -Seconds 4
               Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$sky.autoclicker-orig`"", 'docs/texture-sky-orig.png' -Wait
-              Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$sky`"", 'docs/texture-sky-neon.png' -Wait
+              Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$sky`"", 'docs/texture-sky-stars.png' -Wait
               $sb = [IO.File]::ReadAllBytes($sky)
               if ([Text.Encoding]::ASCII.GetString($sb, 32, 4) -ne 'ACL2') { Write-Host "::error::Небо не заменено"; exit 1 }
               Write-Host "::notice::Небо заменено ($($sb.Length) байт)"
@@ -594,6 +605,9 @@ jobs:
             if ($j -match 'DFIntDebugFRMQualityLevelOverride' -or $j -notmatch 'FFlagUserOwnFlag') { Write-Host "::error::«Вернуть всё» не убрал флаги"; exit 1 }
             Write-Host "::notice::«Вернуть всё как было»: лимит FPS и флаги Roblox возвращены, чужой флаг цел"
             $d = [IO.File]::ReadAllBytes($dds)
+            if ((Get-FileHash $xdds).Hash -ne $ddsHash -or (Test-Path "$xdds.autoclicker-orig")) {
+              Write-Host "::error::«Вернуть всё» не вернул пластик в Roblox из Xbox"; exit 1
+            }
             if ((Get-FileHash $dds).Hash -ne $ddsHash -or (Test-Path "$dds.autoclicker-orig") -or ((Test-Path $sky) -and (Test-Path "$sky.autoclicker-orig"))) {
               Write-Host "::error::«Вернуть всё» не вернул родную текстуру"; exit 1
             }

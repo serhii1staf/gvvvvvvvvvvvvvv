@@ -1172,7 +1172,7 @@ impl App {
                 self.tex_msg = if boost::roblox_running() {
                     "Сначала закрой Roblox полностью (или красная кнопка «Перезапустить Roblox» на «Графике»), потом нажми «Проверить» ещё раз — открытый Roblox держит старые текстуры.".into()
                 } else {
-                    open_url(TEST_PLACE);
+                    launch_test_place();
                     "Открываю Crossroads. Смотри: небо — твоё (если меняли), шипы на верхушках блоков и пластик — твой узор, при прыжке и смерти — твой звук.".into()
                 };
             }
@@ -1770,7 +1770,7 @@ impl App {
     fn tex_pat_of(&self, id: &str) -> usize {
         match self.tex_src(id) {
             None => 0,
-            Some(src) => rbxtex::PRESETS.iter().position(|(p, _)| *p == src).map(|i| i + 1).unwrap_or(7),
+            Some(src) => rbxtex::presets_for(id).iter().position(|(p, _)| *p == src).map(|i| i + 1).unwrap_or(7),
         }
     }
 
@@ -1791,8 +1791,8 @@ impl App {
             self.tex_msg = format!("✓ {name} — снова родная (перезапусти Roblox).");
             return;
         }
-        let src = if i <= rbxtex::PRESETS.len() {
-            rbxtex::PRESETS[i - 1].0.to_string()
+        let src = if i <= 6 {
+            rbxtex::presets_for(id)[i - 1].0.to_string()
         } else {
             match xhair::pick_file(self.hwnd, "Картинки (PNG, JPG)\0*.png;*.jpg;*.jpeg\0Все файлы\0*.*\0\0", "Картинка для текстуры Roblox") {
                 Some(path) => path,
@@ -1854,7 +1854,10 @@ impl App {
                 self.settings.tex.push((id, src.clone()));
                 self.save();
                 self.tiles.borrow_mut().retain(|(k, _, _)| !k.starts_with("f:"));
-                let tail = if boost::roblox_running() {
+                let failed = rbxtex::failed_roots(&id);
+                let tail = if failed.iter().any(|r| game::is_xbox(r)) {
+                    "Но твой Roblox из Microsoft Store/Xbox (C:\\XboxGames) Windows не дала изменить — запускай Roblox кнопкой «Проверить в Crossroads» (она открывает обычный Roblox, где всё стоит)."
+                } else if boost::roblox_running() {
                     "Перезапусти Roblox (красная кнопка на «Графике») — и будет в игре."
                 } else {
                     "Заходи в игру — уже стоит."
@@ -1899,10 +1902,10 @@ impl App {
         match i {
             0 => Some(format!("o:{}", self.tex_target)),
             7 => match self.tex_src(self.tex_target) {
-                Some(src) if !rbxtex::PRESETS.iter().any(|(p, _)| *p == src) => Some(format!("f:{src}")),
+                Some(src) if !rbxtex::presets_for(self.tex_target).iter().any(|(p, _)| *p == src) => Some(format!("f:{src}")),
                 _ => None,
             },
-            _ => Some(format!("p:{}", rbxtex::PRESETS[i - 1].0)),
+            _ => Some(format!("p:{}", rbxtex::presets_for(self.tex_target)[i - 1].0)),
         }
     }
 
@@ -2894,7 +2897,7 @@ impl App {
                 let name = match i {
                     0 => "Родная",
                     7 => "Своя…",
-                    _ => rbxtex::PRESETS[i - 1].1,
+                    _ => rbxtex::presets_for(self.tex_target)[i - 1].1,
                 };
                 let cr = rect(r.left + self.s(2), r.bottom - self.s(24), r.right - self.s(2), r.bottom - self.s(4));
                 text(hdc, name, &cr, f.small, if sel { SEL_TEXT() } else { INK() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -4130,6 +4133,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+/// Открыть Crossroads в том Roblox, где стоят наши файлы. Сначала — Xbox-версия, если её файлы
+/// поменялись (её запускает только Windows по ссылке), иначе — обычный Roblox напрямую из его папки.
+fn launch_test_place() {
+    let roots = rbxtex::roots();
+    let xbox_ok = roots.iter().any(|r| game::is_xbox(r) && rbxtex::has_ours(r));
+    if !xbox_ok {
+        if let Some(exe) = game::installed_exe() {
+            if std::process::Command::new(&exe).arg(TEST_PLACE).spawn().is_ok() {
+                return;
+            }
+        }
+    }
+    open_url(TEST_PLACE);
 }
 
 /// Открыть ссылку в браузере по умолчанию.
