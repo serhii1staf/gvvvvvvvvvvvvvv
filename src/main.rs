@@ -576,8 +576,8 @@ impl App {
     fn rbx_report_rect(&self) -> RECT {
         let c = self.rbx_game_card();
         if self.rbx.in_game {
-            // в игре — маленькая кнопка слева внизу карточки (справа «Открыть игру в браузере»)
-            return rect(c.right - self.s(510), c.bottom - self.s(40), c.right - self.s(260), c.bottom - self.s(8));
+            // в игре — маленькая кнопка в строке заголовка над карточкой, справа
+            return rect(c.right - self.s(190), c.top - self.s(25), c.right, c.top - self.s(3));
         }
         let m = (c.left + c.right) / 2;
         rect(m - self.s(190), c.bottom - self.s(58), m + self.s(190), c.bottom - self.s(16))

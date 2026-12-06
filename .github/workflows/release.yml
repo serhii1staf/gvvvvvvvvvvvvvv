@@ -510,9 +510,7 @@ jobs:
             Start-Process target\release\AutoClicker.exe -ArgumentList '--rbx-report', 'rbx-report2.txt' -Wait
             $r2 = Get-Content rbx-report2.txt -Raw
             if ($r2 -notmatch 'в_игре=false') { Write-Host "::error::Выход из игры не распознан: $(($r2 -replace '\s+', ' ').Substring(0, [Math]::Min(1500, ($r2 -replace '\s+', ' ').Length)))"; exit 1 }
-            Start-Sleep -Seconds 4
-            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
-            AppShot "docs/screenshot-left-game.png"
+            Write-Host "::notice::Выход из игры (возврат в меню Roblox) распознан"
             Tab 3
             ClickApp 535 426                               # «Сбросить»
             Tab 0
