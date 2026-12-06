@@ -297,6 +297,9 @@ fn chat_once(url: &str, key: Option<&str>, model: &str, msgs: &serde_json::Value
         401 | 403 => format!("ключ не подошёл ({code}). {msg}"),
         404 => format!("такой модели больше нет — выбери другую. {msg}"),
         429 => "бесплатный лимит на сейчас закончился — подожди минуту или выбери другую модель/провайдера".into(),
+        402 if key.is_none() => "сервер без ключа пускает раз в 45 секунд — подожди минуту или возьми бесплатный ключ \
+                                 (кнопка «⚙ Ключ и модель»)"
+            .into(),
         _ => format!("ошибка {code}. {msg}"),
     })
 }
@@ -405,21 +408,31 @@ fn answer(cfg: &Cfg, context: &str, history: &[Msg], q: &str) -> Result<(String,
         }
         return r.map(|t| (t, format!("{} · {}", p.name, model)));
     }
-    // без ключа: открытые бесплатные серверы (могут не работать — тогда просим ключ)
+    keyless(&msgs, cfg.long).map_err(|last| {
+        format!(
+            "Бесплатные серверы без ключа сейчас не отвечают ({last}). Нажми «⚙ Ключ и модель», выбери Groq или \
+             Gemini и возьми бесплатный ключ — это 1 минута."
+        )
+    })
+}
+
+/// Без ключа: открытые бесплатные серверы по очереди (у каждого свой лимит).
+fn keyless(msgs: &serde_json::Value, long: bool) -> Result<(String, String), String> {
     let mut last = String::new();
     for (url, model, name) in [
         ("https://text.pollinations.ai/openai", "openai", "Pollinations (без ключа)"),
         ("https://ai.hackclub.com/chat/completions", "", "Hack Club AI (без ключа)"),
     ] {
-        match chat_once(url, None, model, &msgs, cfg.long) {
+        match chat_once(url, None, model, msgs, long) {
             Ok(t) => return Ok((t, name.to_string())),
-            Err(e) => last = e,
+            Err(e) => {
+                if last.is_empty() {
+                    last = e;
+                }
+            }
         }
     }
-    Err(format!(
-        "Бесплатные серверы без ключа сейчас не отвечают ({last}). Нажми «⚙ Ключ и модель», выбери Groq или Gemini \
-         и возьми бесплатный ключ — это 1 минута."
-    ))
+    Err(last)
 }
 
 /// «Проверить»: короткий вопрос — работает ли ключ и модель, и за сколько.
@@ -440,7 +453,7 @@ pub fn test(cfg: Cfg) {
         let pi = cfg.provider.min(PROVIDERS.len() - 1);
         let p = &PROVIDERS[pi];
         let res = if pi == 0 {
-            chat_once(p.base, None, "openai", &msgs, false).map(|r| (r, "Pollinations".to_string()))
+            keyless(&msgs, false)
         } else if cfg.key.trim().is_empty() {
             Err("сначала вставь ключ".into())
         } else {
