@@ -155,6 +155,7 @@ const UITS0: u32 = 384; // 384..=387 — размер текста меню Robl
 const UISKY: u32 = 388;
 const UICUR: u32 = 389;
 const UITHEME: u32 = 390;
+const UIAUTORS: u32 = 391;
 const RMOTION: u32 = 214;
 const RWINOPT: u32 = 215;
 const RFSO: u32 = 216;
@@ -275,6 +276,8 @@ struct App {
     /// перезапуск Roblox: идёт сейчас / ждёт подтверждения (до какого тика) / итог
     restarting: bool,
     restart_armed: u32,
+    /// когда сам перезапустить Roblox после смены его файлов (тик таймера; 0 — не надо)
+    auto_rs: u32,
     restart_msg: String,
     /// до какого тика показывать restart_msg
     msg_until: u32,
@@ -538,6 +541,9 @@ impl App {
     }
     fn uibtn_rect(&self, i: usize) -> RECT {
         self.cols(3, i, 438, 34)
+    }
+    fn autors_rect(&self) -> RECT {
+        self.r(CX, 606, 520, 24)
     }
     fn uirestart_rect(&self) -> RECT {
         self.r(CX + self.cw() - 170 - 8 - 230, 90, 230, 28)
@@ -808,14 +814,16 @@ impl App {
                 v.push((UISKY, self.uibtn_rect(0)));
                 v.push((UICUR, self.uibtn_rect(1)));
                 v.push((UITHEME, self.uibtn_rect(2)));
+                v.push((UIAUTORS, self.autors_rect()));
             }
             TAB_GFX if self.gfx_view == 1 => {
                 v.push((TEXBACK, self.texback_rect()));
                 v.push((RBXREPORT, self.texrep_rect()));
-                if self.tex_warn().is_some() {
-                    v.push((TEXFIX, self.texfix_rect()));
-                } else if self.tex_stale {
+                v.push((UIAUTORS, self.autors_rect()));
+                if self.tex_stale || self.auto_rs != 0 || self.restarting {
                     v.push((RESTART, self.texfix_rect()));
+                } else if self.tex_warn().is_some() {
+                    v.push((TEXFIX, self.texfix_rect()));
                 }
                 if let Some((imgs, snds, _)) = &self.tex_scan {
                     if !imgs.is_empty() || !snds.is_empty() {
@@ -1268,6 +1276,13 @@ impl App {
                 self.xh_msg = "Выбери прицел или «Картинка…» (своё фото), потом «Курсором в Roblox» — и он станет курсором в игре.".into();
                 self.place_edit();
             }
+            UIAUTORS => {
+                let on = self.settings.x("autors") == "0";
+                self.settings.set_x("autors", if on { "" } else { "0" });
+                if !on {
+                    self.auto_rs = 0;
+                }
+            }
             UITHEME => {
                 open_url("https://www.roblox.com/my/account#!/info");
                 self.ui_msg = "Открыл настройки аккаунта Roblox: там «Тема» — тёмная, светлая или как в Windows. Это бесплатно и официально.".into();
@@ -1395,6 +1410,17 @@ impl App {
             RFS => self.set_rbx(|r| r.exclusive_fs = !r.exclusive_fs),
             RPOTATO => self.set_rbx(|r| *r = game::Rbx::potato()),
             RESTART => {
+                if self.auto_rs != 0 {
+                    self.auto_rs = 0;
+                    let m = "Ок, не перезапускаю. Новое Roblox покажет, когда сам перезапустишь его.".to_string();
+                    match self.gfx_view {
+                        1 => self.tex_msg = m,
+                        2 => self.ui_msg = m,
+                        _ => self.gfx_note(m),
+                    }
+                    self.invalidate();
+                    return;
+                }
                 self.on_restart();
                 self.invalidate();
                 return;
@@ -1938,7 +1964,13 @@ impl App {
         }
         match rbxset::sync_props(&want) {
             Ok(_) => "✓ Записал в настройки Roblox — увидишь при следующем запуске Roblox.".into(),
-            Err(e) => e,
+            Err(e) => {
+                if self.schedule_restart() {
+                    "Roblox открыт — запишу при перезапуске: через 5 с сам перезапущу Roblox (не надо — «✕ Не перезапускать»).".into()
+                } else {
+                    e
+                }
+            }
         }
     }
 
@@ -1980,7 +2012,8 @@ impl App {
         self.ui_msg = match rbxui::apply_font(&src) {
             Ok(_) => {
                 self.settings.set_x("ui_font", &src);
-                format!("✓ Шрифт Roblox → «{}». {}", rbxui::font_name(&src), self.restart_hint())
+                let tail = self.restart_hint();
+                format!("✓ Шрифт Roblox → «{}». {tail}", rbxui::font_name(&src))
             }
             Err(e) => format!("Не получилось: {e}"),
         };
@@ -2019,7 +2052,8 @@ impl App {
             Ok(n) => {
                 self.settings.set_x("ui_tint", &id);
                 self.save();
-                format!("✓ Значки Roblox → {} ({n} картинок). {}", rbxui::tint_name(&id), self.restart_hint())
+                let tail = self.restart_hint();
+                format!("✓ Значки Roblox → {} ({n} картинок). {tail}", rbxui::tint_name(&id))
             }
             Err(e) => format!("Не получилось: {e}"),
         };
@@ -2031,9 +2065,11 @@ impl App {
         self.msg_until = self.ticks + 100;
     }
 
-    /// Хвост сообщения: что сделать, чтобы увидеть изменения.
-    fn restart_hint(&self) -> &'static str {
-        if boost::roblox_running() {
+    /// Хвост сообщения: что сделать, чтобы увидеть изменения (и запланировать перезапуск Roblox).
+    fn restart_hint(&mut self) -> &'static str {
+        if self.schedule_restart() {
+            "Roblox читает файлы только при запуске — через 5 с сам перезапущу его и верну в ту же игру (не надо — «✕ Не перезапускать»)."
+        } else if boost::roblox_running() {
             "Roblox открыт — он увидит это только после перезапуска: кнопка «↻ Перезапустить Roblox»."
         } else {
             "Заходи в Roblox — уже стоит."
@@ -2110,7 +2146,8 @@ impl App {
             rbxtex::restore(id);
             self.settings.tex.retain(|(m, _)| m != id);
             self.save();
-            self.tex_msg = format!("✓ {name} — снова родная (перезапусти Roblox).");
+            let tail = self.restart_hint();
+            self.tex_msg = format!("✓ {name} — снова родная. {tail}");
             return;
         }
         let src = if i <= 6 {
@@ -2136,7 +2173,8 @@ impl App {
                 rbxtex::restore(id);
                 self.settings.tex.retain(|(m, _)| m != id);
                 self.save();
-                self.snd_msg = format!("✓ {name} — снова родной звук (перезапусти Roblox).");
+                let tail = self.restart_hint();
+                self.snd_msg = format!("✓ {name} — снова родной звук. {tail}");
             }
             1 => {
                 self.snd_msg = format!("Ставлю: {name} — без звука…");
@@ -2179,10 +2217,8 @@ impl App {
                 let failed = rbxtex::failed_roots(&id);
                 let tail = if failed.iter().any(|r| game::is_xbox(r)) {
                     "Но твой Roblox из Microsoft Store/Xbox (C:\\XboxGames) Windows не дала изменить — запускай Roblox кнопкой «Проверить в Crossroads» (она открывает обычный Roblox, где всё стоит)."
-                } else if boost::roblox_running() {
-                    "Roblox открыт — он читает файлы только при запуске, поэтому покажет это после перезапуска (красная кнопка справа)."
                 } else {
-                    "Заходи в игру — уже стоит."
+                    self.restart_hint()
                 };
                 let what = if src == rbxtex::MUTE { "без звука".to_string() } else { format!("«{}»", rbxtex::source_name(&src)) };
                 format!("✓ {name} → {what}. {tail}")
@@ -2422,16 +2458,28 @@ impl App {
         });
     }
 
-    fn restart_label(&self) -> &'static str {
+    fn restart_label(&self) -> String {
         if self.restarting {
-            "Перезапускаю…"
+            "Перезапускаю…".into()
+        } else if self.auto_rs != 0 {
+            format!("✕ Не перезапускать ({} с)", (self.auto_rs.saturating_sub(self.ticks) + 9) / 10)
         } else if self.restart_armed > self.ticks {
-            "Точно? Нажми ещё раз"
+            "Точно? Нажми ещё раз".into()
         } else if self.game.is_roblox() {
-            "↻ Перезапустить Roblox"
+            "↻ Перезапустить Roblox".into()
         } else {
-            "▶ Запустить Roblox"
+            "▶ Запустить Roblox".into()
         }
+    }
+
+    /// Roblox читает свои файлы только при запуске: после смены текстуры, звука, шрифта или значков
+    /// перезапускаем его сами через 5 секунд (каждое новое изменение — отсрочка, кнопка — отмена).
+    fn schedule_restart(&mut self) -> bool {
+        if self.restarting || self.settings.x("autors") == "0" || !boost::roblox_running() {
+            return false;
+        }
+        self.auto_rs = self.ticks.wrapping_add(50).max(1);
+        true
     }
 
     // ---------- графика ----------
@@ -3126,7 +3174,7 @@ impl App {
         }
         self.action_btn(hdc, RPOTATO, &self.rbtn_rect(0), "⚡ Максимум FPS", false);
         self.option(hdc, RRESET, &self.rbtn_rect(1), "Сбросить", false, f.body);
-        self.action_btn(hdc, RESTART, &self.rbtn_rect(2), self.restart_label(), true);
+        self.action_btn(hdc, RESTART, &self.rbtn_rect(2), &self.restart_label(), true);
 
         let (st, col) = if !self.restart_msg.is_empty() {
             (self.restart_msg.clone(), if self.restart_msg.starts_with('✓') { GREEN } else { INK2() })
@@ -3183,8 +3231,9 @@ impl App {
         let f = &self.fonts;
         let st = &self.settings;
         self.label(hdc, "ШРИФТ ROBLOX · МЕНЮ, ЧАТ И ТЕКСТ В ИГРАХ", 96);
-        self.action_btn(hdc, RESTART, &self.uirestart_rect(), self.restart_label(), true);
+        self.action_btn(hdc, RESTART, &self.uirestart_rect(), &self.restart_label(), true);
         self.action_btn(hdc, TEXBACK, &self.texback_rect(), "← Назад к графике", false);
+        self.checkbox(hdc, UIAUTORS, &self.autors_rect(), "Сам перезапускать Roblox после смены (иначе он не увидит)", st.x("autors") != "0");
         let font = st.x("ui_font");
         let fcur = if font.is_empty() {
             0
@@ -3268,6 +3317,7 @@ impl App {
     unsafe fn draw_tex_page(&self, hdc: HDC) {
         let f = &self.fonts;
         self.label(hdc, "ТЕКСТУРЫ ROBLOX · ЧТО МЕНЯЕМ", 96);
+        self.checkbox(hdc, UIAUTORS, &self.autors_rect(), "Сам перезапускать Roblox после смены (иначе он не увидит)", self.settings.x("autors") != "0");
         self.action_btn(hdc, TEXBACK, &self.texback_rect(), "← Назад к графике", false);
         let Some((imgs, snds, _)) = &self.tex_scan else {
             text(hdc, "Ищу Roblox на этом ПК…", &self.row(130, 24), f.body, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -3291,21 +3341,21 @@ impl App {
             self.option(hdc, TEXMAT0 + i as u32, &self.texmat_rect(i), &t, self.tex_target == *id, f.small);
         }
         self.option(hdc, RBXREPORT, &self.texrep_rect(), "Отчёт: что в файлах", false, f.small);
-        if let Some(w) = self.tex_warn() {
+        if self.tex_stale || self.auto_rs != 0 || self.restarting {
+            let fr = self.texfix_rect();
+            let w = if self.restarting {
+                "Перезапускаю Roblox — после этого он покажет новые файлы."
+            } else if self.auto_rs != 0 {
+                "Roblox читает файлы только при запуске — сейчас сам перезапущу его (вернёт в ту же игру):"
+            } else {
+                "Roblox открыт со СТАРЫМИ файлами — он читает их только при запуске. Перезапусти:"
+            };
+            text(hdc, w, &rect(self.cl(), fr.top, fr.left - self.s(8), fr.bottom), f.small, RED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            self.action_btn(hdc, RESTART, &fr, &self.restart_label(), true);
+        } else if let Some(w) = self.tex_warn() {
             let fr = self.texfix_rect();
             text(hdc, &w, &rect(self.cl(), fr.top, fr.left - self.s(8), fr.bottom), f.small, RED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             self.action_btn(hdc, TEXFIX, &fr, "Включить текстуры (Сред)", true);
-        } else if self.tex_stale {
-            let fr = self.texfix_rect();
-            text(
-                hdc,
-                "Roblox открыт со СТАРЫМИ файлами — он читает их только при запуске. Перезапусти:",
-                &rect(self.cl(), fr.top, fr.left - self.s(8), fr.bottom),
-                f.small,
-                RED,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-            self.action_btn(hdc, RESTART, &fr, self.restart_label(), true);
         } else {
             let hint = rbxtex::target(self.tex_target).map(|t| t.hint).unwrap_or("");
             if !hint.is_empty() {
@@ -3363,7 +3413,7 @@ impl App {
             hdc,
             "Честно: с ПК Roblox берёт только стандартное небо, пластик (Plastic, не SmoothPlastic), шипы и звуки персонажа; узор смешивается с цветом детали. \
              Металл, дерево, бетон, своё небо и звуки игры он качает со своих серверов — их не меняет ни эта программа, ни Bloxstrap (в Warfare Tycoon, MWT почти всё своё). \
-             Roblox читает файлы только при запуске: сменил узор — перезапусти Roblox. Проверяй в Crossroads. Бана нет.",
+             Roblox читает файлы только при запуске — после смены программа сама перезапустит его. Проверяй в Crossroads. Бана нет.",
             512,
             72,
         );
@@ -3426,7 +3476,7 @@ impl App {
         let f = &self.fonts;
         self.label(hdc, "ROBLOX", 96);
         let rr = self.restart_rect();
-        self.action_btn(hdc, RESTART, &rr, self.restart_label(), true);
+        self.action_btn(hdc, RESTART, &rr, &self.restart_label(), true);
         let msg = if !self.restart_msg.is_empty() {
             self.restart_msg.clone()
         } else if self.game.is_roblox() {
@@ -4495,6 +4545,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 TIMER_UI => {
                     a.ticks = a.ticks.wrapping_add(1);
+                    // сам перезапускаю Roblox после смены его файлов (ждём, пока допишутся)
+                    if a.auto_rs != 0 {
+                        if a.ticks >= a.auto_rs {
+                            if a.tex_busy || a.ui_busy {
+                                a.auto_rs = a.ticks + 10;
+                            } else {
+                                a.auto_rs = 0;
+                                a.restart_armed = a.ticks + 5;
+                                a.on_restart();
+                            }
+                            a.invalidate();
+                        } else if (a.auto_rs - a.ticks) % 10 == 0 {
+                            a.invalidate();
+                        }
+                    }
                     // «Точно? Нажми ещё раз» истекло / сообщение о перезапуске устарело
                     if a.restart_armed != 0 && a.ticks == a.restart_armed {
                         a.restart_armed = 0;
@@ -4834,6 +4899,7 @@ fn main() {
             boosted: Vec::new(),
             restarting: false,
             restart_armed: 0,
+            auto_rs: 0,
             restart_msg: String::new(),
             msg_until: 0,
             ticks: 0,

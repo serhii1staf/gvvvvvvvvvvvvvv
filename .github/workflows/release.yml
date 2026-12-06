@@ -469,9 +469,30 @@ jobs:
               Write-Host "::error::Пластик в Roblox из Xbox (C:\XboxGames) не заменён"; exit 1
             }
             Write-Host "::notice::Пластик заменён и в Roblox из Microsoft Store / Xbox (C:\XboxGames)"
+            # Roblox «открыт» и читает файлы только при запуске — программа сама перезапускает его через 5 с
+            $ok = $false
+            for ($k = 0; $k -lt 24; $k++) { Start-Sleep -Milliseconds 500; $rbp.Refresh(); if ($rbp.HasExited) { $ok = $true; break } }
+            if (-not $ok) { Write-Host "::error::Программа не перезапустила Roblox сама после смены текстуры"; exit 1 }
+            Write-Host "::notice::После смены текстуры программа сама перезапустила Roblox (он читает файлы только при запуске)"
+            Start-Sleep -Seconds 2
+            Get-Process -Name RobloxPlayerBeta -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            $rbp = Start-Process (Join-Path $rbv 'RobloxPlayerBeta.exe') -ArgumentList '-n', '600', '127.0.0.1' -WindowStyle Hidden -PassThru
+            Start-Sleep -Seconds 1
+            ClickApp 275 618                               # «Сам перезапускать Roblox» — выкл (дальше тест без перезапусков)
+            Start-Sleep -Milliseconds 300
+            if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -notmatch 'x_autors=0') { Write-Host "::error::Галочка «Сам перезапускать Roblox» не выключилась"; exit 1 }
             # как выглядит файл, который увидит Roblox: родной и наш — в картинки
             Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$dds.autoclicker-orig`"", 'docs/texture-plastic-orig.png' -Wait
             Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$dds`"", 'docs/texture-plastic-gold.png' -Wait
+            # яркость как у родной (Roblox умножает текстуру на цвет детали): иначе узор «выгорает» или темнит деталь
+            $lum = foreach ($pf in @('docs/texture-plastic-orig.png', 'docs/texture-plastic-gold.png')) {
+              $bm = [System.Drawing.Bitmap]::FromFile((Resolve-Path $pf)); $sum = 0; $cnt = 0
+              for ($yy = 0; $yy -lt [Math]::Min(128, $bm.Height); $yy += 4) { for ($xx = 0; $xx -lt $bm.Width; $xx += 4) {
+                $c = $bm.GetPixel($xx, $yy); $sum += 0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B; $cnt++ } }
+              $bm.Dispose(); [Math]::Round($sum / $cnt / 255, 2)
+            }
+            Write-Host "::notice::Яркость пластика: родной $($lum[0]), «Золото» $($lum[1])"
+            if ($lum[1] -lt 0.36 -or $lum[1] -gt 0.62) { Write-Host "::error::«Золото» не той яркости: $($lum[1]) (родной $($lum[0]))"; exit 1 }
             if (Test-Path $sky) {
               ClickApp 476 141                             # «Небо»
               ClickApp 737 236                             # плитка «Звёзды» (у неба свои цвета, 6-я плитка)
@@ -514,7 +535,9 @@ jobs:
               if ($fj -notmatch 'Montserrat-Regular\.ttf' -or -not (Test-Path "$famj.autoclicker-orig")) {
                 Write-Host "::error::Шрифт Roblox не заменён: $($fj -replace '\s+', ' ')"; exit 1
               }
-              Write-Host "::notice::Шрифт Roblox → Montserrat (BuilderSans.json переписан, оригинал сохранён)"
+              $goth = Join-Path (Split-Path $famj) 'GothamSSm.json'
+              if (-not (Test-Path $goth) -or (Get-Content $goth -Raw) -notmatch 'Montserrat-Regular') { Write-Host "::error::Семейство Gotham (старые игры) не создано"; exit 1 }
+              Write-Host "::notice::Шрифт Roblox → Montserrat (BuilderSans.json переписан, оригинал сохранён; Gotham для старых игр — тоже)"
             } else { Write-Host "::warning::Нет файлов шрифтов Roblox — проверка шрифта пропущена" }
             if (Test-Path $sprite) {
               ClickApp 389 243                             # значки «Голубой»
@@ -659,6 +682,7 @@ jobs:
             }
             Write-Host "::notice::«Вернуть всё как было»: родная текстура материала на месте"
             if ($famHash -and ((Get-FileHash $famj).Hash -ne $famHash -or (Test-Path "$famj.autoclicker-orig"))) { Write-Host "::error::«Вернуть всё» не вернул шрифт Roblox"; exit 1 }
+            if ($famHash -and (Test-Path (Join-Path (Split-Path $famj) 'GothamSSm.json'))) { Write-Host "::error::«Вернуть всё» не убрал наш файл Gotham"; exit 1 }
             if ($spriteHash -and ((Get-FileHash $sprite).Hash -ne $spriteHash -or (Test-Path "$sprite.autoclicker-orig"))) { Write-Host "::error::«Вернуть всё» не вернул значки Roblox"; exit 1 }
             $x = Get-Content $gbs -Raw
             if ($x -match 'PreferredTransparency' -or $x -match 'ReducedMotion') { Write-Host "::error::«Вернуть всё» не вернул настройки меню Roblox: $x"; exit 1 }

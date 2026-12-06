@@ -155,7 +155,7 @@ pub fn apply_font(src: &str) -> Result<usize, String> {
         for j in list(&fam, "json") {
             let file = j.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             // запасной шрифт для китайских/японских букв не трогаем
-            if file.contains("Fallback") {
+            if file.contains("Fallback") || with_suffix(&j, NEW).exists() {
                 continue;
             }
             let Some(o) = backup(&j) else { continue };
@@ -174,6 +174,31 @@ pub fn apply_font(src: &str) -> Result<usize, String> {
                 }
             }
         }
+        // Шрифты, которых нет в папке (Roblox берёт их с сервера, например Gotham у старых игр), —
+        // свой файл семейства с нашим шрифтом. Помечаем как наш: «Вернуть» его удалит.
+        for (file, family) in EXTRA_FAMILIES {
+            let j = fam.join(file);
+            if j.exists() && !with_suffix(&j, NEW).exists() {
+                continue;
+            }
+            let faces: Vec<serde_json::Value> = [("Light", 300), ("Regular", 400), ("Medium", 500), ("SemiBold", 600), ("Bold", 700), ("Heavy", 900)]
+                .iter()
+                .map(|(nm, w)| {
+                    serde_json::json!({
+                        "name": nm,
+                        "weight": w,
+                        "style": "normal",
+                        "assetId": if *w >= 600 { bold.clone() } else { reg.clone() },
+                    })
+                })
+                .collect();
+            let v = serde_json::json!({ "name": family, "faces": faces });
+            if let Ok(out) = serde_json::to_string_pretty(&v) {
+                if std::fs::write(&j, out).is_ok() {
+                    let _ = std::fs::write(with_suffix(&j, NEW), b"AutoClicker");
+                }
+            }
+        }
         if changed > 0 {
             n += 1;
         } else {
@@ -187,9 +212,20 @@ pub fn apply_font(src: &str) -> Result<usize, String> {
     }
 }
 
+/// Семейства, которых нет в папке Roblox, — создаём свои (файл, имя).
+const EXTRA_FAMILIES: [(&str, &str); 1] = [("GothamSSm.json", "Gotham SSm")];
+
 /// Вернуть родные шрифты Roblox.
 pub fn restore_font() {
     for r in crate::rbxtex::roots() {
+        for (file, _) in EXTRA_FAMILIES {
+            let j = r.join(FAMILIES).join(file);
+            let m = with_suffix(&j, NEW);
+            if m.exists() {
+                let _ = std::fs::remove_file(&j);
+                let _ = std::fs::remove_file(&m);
+            }
+        }
         restore_dir(&r.join(FAMILIES));
         for e in ["ttf", "otf"] {
             let p = r.join(FONTS).join(format!("{CUSTOM}.{e}"));

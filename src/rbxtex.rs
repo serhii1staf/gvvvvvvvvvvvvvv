@@ -416,8 +416,37 @@ pub fn apply_src(id: &str, src: &str) -> Result<usize, String> {
     if t.kind == Kind::Sound {
         return apply_sound(id, src);
     }
-    let img = source_image(src).ok_or("картинка не открылась — нужен PNG или JPG")?;
+    let img = final_image(t, src).ok_or("картинка не открылась — нужен PNG или JPG")?;
     apply_image(id, &img)
+}
+
+/// Картинка, которая пойдёт в файл Roblox (для текстур — с подогнанной яркостью).
+fn final_image(t: &Target, src: &str) -> Option<Img> {
+    let mut img = source_image(src)?;
+    if t.kind != Kind::Sky {
+        // Родная текстура пластика — серая около 48 % яркости: Roblox умножает её на цвет детали (×2).
+        // Подгоняем узор к той же средней яркости — иначе светлые узоры «выгорают», а тёмные дают просто тёмную деталь.
+        calibrate(&mut img, if src == "dark" { 0.17 } else { 0.48 });
+    }
+    Some(img)
+}
+
+/// Подогнать среднюю яркость картинки к `target` (0..1), сохранив цвет и рисунок.
+pub fn calibrate(img: &mut Img, target: f32) {
+    if img.px.is_empty() {
+        return;
+    }
+    let mut sum = 0.0f64;
+    for p in &img.px {
+        let (r, g, b) = ((p & 0xFF) as f64, ((p >> 8) & 0xFF) as f64, ((p >> 16) & 0xFF) as f64);
+        sum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+    }
+    let avg = (sum / img.px.len() as f64).max(0.01) as f32;
+    let k = (target / avg).clamp(0.2, 6.0);
+    for p in img.px.iter_mut() {
+        let c = |v: u32| ((v as f32 * k).round().clamp(0.0, 255.0)) as u32;
+        *p = 0xFF00_0000 | c((*p >> 16) & 0xFF) << 16 | c((*p >> 8) & 0xFF) << 8 | c(*p & 0xFF);
+    }
 }
 
 /// Картинка → PNG на весь кадр (без прозрачных полей).
@@ -543,7 +572,7 @@ fn matches_choice(t: &Target, p: &Path, src: &str, cur: &[u8]) -> Option<bool> {
     if orig.len() < 128 || &orig[0..4] != b"DDS " {
         return None;
     }
-    let img = source_image(src)?;
+    let img = final_image(t, src)?;
     Some(build_dds(&orig, &img).ok()? == cur)
 }
 
