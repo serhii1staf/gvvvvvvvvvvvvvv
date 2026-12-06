@@ -620,6 +620,9 @@ pub fn report() -> String {
     for (n, p, j) in procs {
         let _ = writeln!(o, "  {n} placeId={} сервер_в_команде={}\r", p.map_or("-".into(), |p| p.to_string()), j.is_some());
     }
+    for e in crate::boost::roblox_exe_paths() {
+        let _ = writeln!(o, "  запущен из: {}\r", hide_user(&e.display().to_string()));
+    }
     let _ = writeln!(o, "\r\nПапки логов:\r");
     for (d, store) in logs_dirs() {
         let n = std::fs::read_dir(&d).map(|r| r.count()).ok();
@@ -686,6 +689,28 @@ pub fn report() -> String {
         for m in marks.iter().rev().take(6).rev() {
             let _ = writeln!(o, "    · {m}\r");
         }
+        // что Roblox пишет про свои файлы (текстуры, небо, звуки) и ошибки загрузки
+        let tex: Vec<&str> = text.lines().filter(|l| is_content_line(l)).collect();
+        if !tex.is_empty() {
+            let _ = writeln!(o, "    про файлы/ошибки ({} строк):\r", tex.len());
+            let mut seen: Vec<String> = Vec::new();
+            for l in tex.iter() {
+                let m = mask_line(l, 150);
+                if seen.contains(&m) {
+                    continue;
+                }
+                seen.push(m);
+            }
+            for m in seen.iter().rev().take(20).rev() {
+                let _ = writeln!(o, "      {m}\r");
+            }
+        }
+        if k == 0 && !text.contains("! Joining game") {
+            let _ = writeln!(o, "    в игру не зашёл — последние строки:\r");
+            for l in text.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
+                let _ = writeln!(o, "      {} {}\r", stamp(l), mask_line(l, 120));
+            }
+        }
         // что Roblox писал после последнего входа: только время, раздел и начало строки (цифры скрыты)
         if k == 0 {
             if let Some(start) = text.rfind("! Joining game") {
@@ -711,6 +736,34 @@ pub fn report() -> String {
         }
     }
     o
+}
+
+/// Строка лога про файлы Roblox или ошибку загрузки.
+fn is_content_line(l: &str) -> bool {
+    let low = l.to_lowercase();
+    ["rbxasset", "textures", "sky512", ".dds", ".tex", "platformcontent", "content\\", "contentprovider", "failed to load", "flog::error", "crash", "corrupt"]
+        .iter()
+        .any(|k| low.contains(k))
+}
+
+/// Раздел и текст строки без цифр и без имени пользователя Windows.
+fn mask_line(l: &str, max: usize) -> String {
+    let body = l.splitn(2, " [").nth(1).map(|b| format!("[{b}")).unwrap_or_else(|| l.to_string());
+    let body = hide_user(&body);
+    body.chars().take(max).map(|c| if c.is_ascii_digit() { '#' } else { c }).collect()
+}
+
+/// C:\Users\<имя>\… → %USERPROFILE%\…
+fn hide_user(s: &str) -> String {
+    let low = s.to_lowercase();
+    if let Some(i) = low.find("\\users\\") {
+        if let (Some(rest), Some(head)) = (s.get(i + 7..), s.get(..i.saturating_sub(2))) {
+            if let Some(j) = rest.find('\\') {
+                return format!("{head}%USERPROFILE%{}", &rest[j..]);
+            }
+        }
+    }
+    s.to_string()
 }
 
 /// "2025-01-05T12:00:00.123Z" → секунды с 1970 (UTC)

@@ -391,6 +391,18 @@ pub fn roblox_launches() -> Vec<(String, Option<u64>, Option<String>)> {
     v
 }
 
+/// Откуда запущен Roblox (полный путь к exe) — для отчёта.
+pub fn roblox_exe_paths() -> Vec<std::path::PathBuf> {
+    let mut v: Vec<std::path::PathBuf> = processes()
+        .into_iter()
+        .filter(|(_, n)| ROBLOX_EXES.contains(&n.as_str()))
+        .filter_map(|(pid, _)| crate::game::exe_path_of(pid))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 pub fn roblox_running() -> bool {
     processes().iter().any(|(_, e)| ROBLOX_EXES.contains(&e.as_str()))
 }
