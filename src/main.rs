@@ -871,6 +871,7 @@ impl App {
 
     // ---------- действия ----------
     unsafe fn on_click(&mut self, id: u32) {
+        trace(&format!("click {id}"));
         match id {
             TAB0..=9 => {
                 self.tab = (id - TAB0) as u8;
@@ -1316,6 +1317,7 @@ impl App {
     unsafe fn on_ai(&mut self) {
         // ИИ нарисовал картинку — ставим её прицелом
         let drawn = ai::DRAWN.lock().ok().and_then(|mut d| d.take());
+        trace(&format!("on_ai drawn={:?} test={:?}", drawn, ai::TEST.lock().map(|t| t.clone()).unwrap_or_default()));
         if let Some(r) = drawn {
             match r {
                 Ok(path) => match xhair::load_image(&path) {
@@ -1329,8 +1331,11 @@ impl App {
                                 rbxset::set_cursor(&img, &game::roblox_exes(None));
                             }
                         }
+                        trace("drawn: save");
                         self.save();
+                        trace("drawn: update_xhair");
                         self.update_xhair();
+                        trace("drawn: done");
                         ai::push(
                             ai::Role::Note,
                             "✓ Нарисовал и поставил прицелом — смотри вкладку «Прицел» (там же можно сделать курсором в Roblox).",
@@ -1354,6 +1359,7 @@ impl App {
                 .collect();
             if self.settings.ai_auto {
                 for id in &acts {
+                    trace(&format!("action {id}"));
                     self.run_ai_action(id);
                 }
                 self.save();
@@ -1865,6 +1871,7 @@ impl App {
 
     // ---------- рисование ----------
     unsafe fn paint(&mut self, hdc: HDC) {
+        trace(&format!("paint tab={} view={}", self.tab, self.ai_view));
         let mut cr: RECT = std::mem::zeroed();
         GetClientRect(self.hwnd, &mut cr);
         let (cw, ch) = (cr.right.max(1), cr.bottom.max(1));
@@ -2972,6 +2979,7 @@ impl App {
             text(hdc, &t, &r1, f.body, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             text(hdc, pr.sub, &r2, f.small, if on { SEL_TEXT() } else { INK2() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
+        trace("set: providers");
         let ir = rect(self.cl(), self.s(168), self.cr(), self.s(204));
         text(hdc, p.info, &ir, f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
 
@@ -2985,6 +2993,7 @@ impl App {
             self.option(hdc, AI_PASTE, &self.ai_paste_rect(), "Вставить", false, f.body);
             self.action_btn(hdc, AI_GETKEY, &self.ai_getkey_rect(), &format!("Получить ключ {} ↗", p.name), self.settings.ai_keys[pi].trim().is_empty());
         }
+        trace("set: step2");
         let testing = ai::TESTING.load(Relaxed);
         self.action_btn(hdc, AI_TEST, &self.ai_test_rect(), if testing { "Проверяю…" } else { "✔ Проверить" }, pi != 0 && !self.settings.ai_keys[pi].trim().is_empty());
         let t = ai::TEST.lock().map(|t| t.clone()).unwrap_or_default();
@@ -2999,7 +3008,9 @@ impl App {
         } else {
             (t, INK2())
         };
+        trace(&format!("set: test text {tt:?}"));
         text(hdc, &tt, &tr, f.small, tc, DT_LEFT | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+        trace("set: test drawn");
 
         if pi == 0 {
             self.label(hdc, "ШАГ 3 — МОДЕЛЬ: ВЫБИРАЕТСЯ САМА", 330);
@@ -3048,6 +3059,7 @@ impl App {
             "ИИ сам включает функции программы (только безопасные, всё можно вернуть на вкладке «FPS»)",
             self.settings.ai_auto,
         );
+        trace("set: back");
         self.action_btn(hdc, AI_BACK, &self.ai_back_rect(), "← Готово, к чату", true);
         let nr = rect(self.ai_back_rect().right + self.s(14), self.s(524), self.cr(), self.s(570));
         text(
@@ -3575,6 +3587,19 @@ fn fail(msg: &str) -> ! {
         MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR);
     }
     std::process::exit(1);
+}
+
+/// Трассировка для CI (включается переменной AC_TRACE=1; у пользователей не пишет ничего).
+fn trace(s: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("AC_TRACE").is_some()) {
+        return;
+    }
+    use std::io::Write;
+    let p = std::env::temp_dir().join("autoclicker-trace.txt");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{s}");
+    }
 }
 
 fn main() {

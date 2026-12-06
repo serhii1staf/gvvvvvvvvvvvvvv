@@ -126,6 +126,7 @@ jobs:
           Start-Process target\release\AutoClicker.exe -ArgumentList '--ai-test', 'ai-test.txt' -Wait
           if (Test-Path ai-test.txt) { Write-Host "::notice::ИИ без ключа: $(Get-Content ai-test.txt -Raw)" } else { Write-Host "::warning::ИИ-тест ничего не записал" }
 
+          $env:AC_TRACE = '1'
           $p = Start-Process target\release\AutoClicker.exe -PassThru
           Start-Sleep -Seconds 4
           $p.Refresh()
@@ -181,6 +182,8 @@ jobs:
               $ev = (Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1002,1026} -MaxEvents 3 -ErrorAction SilentlyContinue |
                 ForEach-Object { $_.Message -replace '\s+', ' ' }) -join ' ## '
               Write-Host "::error::Программа закрылась после шага «$what» (код $('{0:X}' -f $p.ExitCode)): $ev"
+              $tr = Join-Path $env:TEMP 'autoclicker-trace.txt'
+              if (Test-Path $tr) { Write-Host "::error::ТРАССА: $((Get-Content $tr -Tail 14) -join ' | ')" }
               exit 1
             }
           }
