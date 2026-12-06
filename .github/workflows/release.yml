@@ -467,6 +467,23 @@ jobs:
               if ($m1 -ne $m0) { Write-Host "::error::Повтор клавиши: в режиме «Клавиша» прилетели клики мышью ($($m1 - $m0))"; exit 1 }
               if ($q2 -ne $q1) { Write-Host "::error::Повтор клавиши: после отпускания Q нажатия продолжились ($($q2 - $q1))"; exit 1 }
               Write-Host "::warning::Повтор клавиши: держал Q 1,5 с — игра получила $($q1 - $q0) отдельных нажатий Q, кликов мышью 0, после отпускания — стоп"
+              # чат: «/» — повтор на паузе (Q доходит как обычно, одним нажатием), Enter — снова работает
+              GameFront
+              Press 0xBF                     # «/»
+              Start-Sleep -Milliseconds 200
+              $c0 = GameKeys
+              [W]::keybd_event(0x51, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 800
+              [W]::keybd_event(0x51, 0, 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 300
+              $c1 = GameKeys
+              Press 0x0D                     # Enter — чат закрыт
+              Start-Sleep -Milliseconds 200
+              $c2 = GameKeys
+              [W]::keybd_event(0x51, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 800
+              [W]::keybd_event(0x51, 0, 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 300
+              $c3 = GameKeys
+              if (($c1 - $c0) -gt 2) { Write-Host "::error::Чат открыт («/»), а Q всё равно повторяется: $($c1 - $c0) нажатий"; exit 1 }
+              if (($c3 - $c2) -lt 6) { Write-Host "::error::После Enter (чат закрыт) повтор Q не вернулся: $($c3 - $c2) нажатий"; exit 1 }
+              Write-Host "::warning::Чат: с открытым чатом Q дошла $($c1 - $c0) раз(а) (без повтора), после Enter — $($c3 - $c2) нажатий за 0,8 с"
               # режим «ЛКМ»: держу Q — клики мышью
               ClickApp 537 223               # «ЛКМ» в первой строке
               Start-Sleep -Milliseconds 300

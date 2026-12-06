@@ -42,6 +42,13 @@ pub static CLICKS: AtomicU64 = AtomicU64::new(0);
 pub static ACTIVE: AtomicU32 = AtomicU32::new(0);
 /// Хук клавиатуры встал (без него режим «Клавиша» не работает).
 pub static HOOK_OK: AtomicBool = AtomicBool::new(false);
+/// Открыт чат игры («/» в Roblox) — пока пишешь, ничего не повторяем и не кликаем.
+/// Закрывается Enter, Esc или кликом мышью.
+static CHAT: AtomicBool = AtomicBool::new(false);
+
+pub fn chat_open() -> bool {
+    CHAT.load(Relaxed)
+}
 
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
@@ -149,11 +156,22 @@ unsafe extern "system" fn kb_hook(code: i32, wp: usize, lp: isize) -> isize {
             let vk = (k.vkCode & 0xFF) as usize;
             let down = wp == WM_KEYDOWN as usize || wp == WM_SYSKEYDOWN as usize;
             let was = PHYS[vk].swap(down, Relaxed);
+            if down && !was {
+                match vk {
+                    // «/» — открыть чат (Roblox); только если клики на клавишах включены и мы в игре
+                    0xBF if ON.load(Relaxed) && crate::filter::allowed() => CHAT.store(true, Relaxed),
+                    0x0D | 0x1B => CHAT.store(false, Relaxed),
+                    _ => {}
+                }
+            }
             if KEY_MODE[vk].load(Relaxed) {
                 if down {
                     // решаем один раз — на новое нажатие (автоповтор Windows решения не меняет)
                     if !was {
-                        let sw = ON.load(Relaxed) && !SHARED.capturing.load(Relaxed) && crate::filter::allowed();
+                        let sw = ON.load(Relaxed)
+                            && !SHARED.capturing.load(Relaxed)
+                            && !CHAT.load(Relaxed)
+                            && crate::filter::allowed();
                         SWALLOW[vk].store(sw, Relaxed);
                     }
                     if SWALLOW[vk].load(Relaxed) {
@@ -221,6 +239,7 @@ fn worker() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     let t0 = Instant::now();
+    let mut lmb_seen = SHARED.lmb_presses.load(Relaxed);
     let mut st = [Slot { vk: 0, armed: false, active: false, was_down: false, held: None, release_at: t0, due: t0 }; MAX];
 
     loop {
@@ -242,8 +261,14 @@ fn worker() {
             continue;
         }
 
-        // кэшируется по активному окну — дёшево
-        let allowed = crate::filter::allowed();
+        // клик мышью закрывает чат (фокус уходит из поля ввода в игру)
+        let lp = SHARED.lmb_presses.load(Relaxed);
+        if lp != lmb_seen {
+            lmb_seen = lp;
+            CHAT.store(false, Relaxed);
+        }
+        // кэшируется по активному окну — дёшево; в чате — пауза
+        let allowed = crate::filter::allowed() && !CHAT.load(Relaxed);
         let game = SHARED.game_clicks.load(Relaxed);
         let min_gap = if SHARED.turbo.load(Relaxed) { clicker::TURBO_GAP_MS } else { clicker::GAME_GAP_MIN_MS };
         let hook = HOOK_OK.load(Relaxed);
