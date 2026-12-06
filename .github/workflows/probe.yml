@@ -7,17 +7,44 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: Шрифты и интерфейс Roblox
+      - name: Интерфейс Roblox
         shell: bash
         run: |
           v=$(curl -s https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer | jq -r .clientVersionUpload)
-          for p in content-fonts.zip content-platform-fonts.zip; do
-            curl -s -o $p "https://setup.rbxcdn.com/$v-$p"
-            echo "::notice::$p: $(unzip -l $p | awk 'NR>3 {print $4"="$1}' | grep -v '^=' | tr '\n' ' ' | cut -c1-3800)"
-          done
-          f=$(unzip -l content-fonts.zip | awk '{print $4}' | grep -i 'families.*builder.*json' | head -1)
-          [ -z "$f" ] && f=$(unzip -l content-fonts.zip | awk '{print $4}' | grep -i 'families.*json' | head -1)
-          echo "::notice::пример $f: $(unzip -p content-fonts.zip "$f" | tr '\r\n' '  ' | cut -c1-1500)"
-          f2=$(unzip -l content-fonts.zip | awk '{print $4}' | grep -i 'families.*json' | grep -i 'source\|gotham\|arial' | head -1)
-          echo "::notice::пример $f2: $(unzip -p content-fonts.zip "$f2" | tr '\r\n' '  ' | cut -c1-800)"
+          curl -s "https://setup.rbxcdn.com/$v-rbxPkgManifest.txt" -o man.txt
+          echo "::notice::manifest: $(grep -i zip man.txt | tr '\r\n' '  ')"
+          for p in content-fonts.zip content-textures2.zip extracontent-luapackages.zip extracontent-scripts.zip content-sounds.zip; do curl -s -o $p "https://setup.rbxcdn.com/$v-$p"; done
+          cat > p.py <<'EOF'
+          import zipfile, re, sys
+          def note(s): print("::notice::" + s.replace("\n"," ").replace("\r"," ")[:3900])
+          z = zipfile.ZipFile("content-fonts.zip")
+          for n in z.namelist():
+              if n.endswith("BuilderSans.json") or n.endswith("SourceSansPro.json") or n.endswith("LegacyArial.json"):
+                  note(n + ": " + z.read(n).decode("utf8","replace"))
+          z = zipfile.ZipFile("content-textures2.zip")
+          names = z.namelist()
+          note("textures2 total %d" % len(names))
+          for key in ["loading", "cursor", "background", "logo", "splash"]:
+              m = [n + "=" + str(z.getinfo(n).file_size) for n in names if key in n.lower()]
+              note(key + ": " + " ".join(m)[:3800])
+          z = zipfile.ZipFile("extracontent-luapackages.zip")
+          names = z.namelist()
+          m = [n + "=" + str(z.getinfo(n).file_size) for n in names if "spritesheet" in n.lower()]
+          note("sprites %d: " % len(m) + " ".join(m)[:3700])
+          pngs = [n for n in names if n.lower().endswith(".png")]
+          note("luapackages png %d, first: " % len(pngs) + " ".join(pngs[:30]))
+          for zn in ["extracontent-luapackages.zip", "extracontent-scripts.zip"]:
+              z = zipfile.ZipFile(zn)
+              for n in z.namelist():
+                  if not n.endswith(".lua") and not n.endswith(".luau"): continue
+                  t = z.read(n).decode("utf8","replace")
+                  if "action_jump" in t or "oof.ogg" in t or "uuhhh" in t:
+                      i = max(t.find("Died"), 0)
+                      note(zn + " " + n + ": " + " | ".join(re.findall(r'rbxasset://sounds/[A-Za-z0-9_./]+', t))[:1500] + " || " + t[i:i+300])
+                  if "img_set_1x" in t and "SpriteSheet" in n:
+                      note("sprite ref " + n + ": " + t[:300])
+          z = zipfile.ZipFile("content-sounds.zip")
+          note("sounds: " + " ".join(z.namelist()))
+          EOF
+          python3 p.py
           true
