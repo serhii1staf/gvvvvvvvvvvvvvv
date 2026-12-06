@@ -59,6 +59,15 @@ pub struct Info {
     /// 0 — нет данных, 1 — ищу, 2 — нашёл, 3 — не нашёл в открытом списке
     pub server_state: u8,
     pub faces: Vec<Img>,
+    // ---- проверка «ещё в игре?» (Roblox при выходе в меню может ничего не писать в лог) ----
+    /// сколько секунд лог не менялся
+    pub log_idle: u64,
+    /// присутствие по API Roblox: -1 — не знаю, 0 — не в сети, 1 — в приложении, 2 — в игре, 3 — Studio
+    pub presence: i8,
+    /// показывает ли API «в игре» для этого аккаунта (проверяем сразу после входа): -1 — не знаю
+    pub presence_ok: i8,
+    /// решили, что игрок уже вышел, хотя строки выхода в логе нет
+    pub left_quiet: bool,
 }
 
 /// Код страны → по-русски (самые частые места серверов Roblox).
@@ -139,6 +148,21 @@ fn fetch_server(info: &mut Info, place: u64, job: &str) -> bool {
     }
     false
 }
+
+/// Присутствие игрока по открытому API Roblox (как в списке друзей):
+/// 0 — не в сети, 1 — в приложении/на сайте, 2 — в игре, 3 — в Studio.
+fn presence(user: u64) -> Option<u64> {
+    let body = serde_json::json!({ "userIds": [user] });
+    let (code, b) = crate::net::post_json("https://presence.roblox.com/v1/presence/users", &[], &body, 8000)?;
+    if code != 200 {
+        return None;
+    }
+    let j: serde_json::Value = serde_json::from_slice(&b).ok()?;
+    j.pointer("/userPresences/0/userPresenceType")?.as_u64()
+}
+
+/// Лог молчит дольше этого — проверяем по API Roblox, не вышел ли игрок в меню.
+const QUIET_SECS: u64 = 150;
 
 /// Аватарки игроков сервера по токенам (thumbnails batch).
 fn faces(tokens: &[String]) -> Vec<Img> {
@@ -314,6 +338,18 @@ const LEAVE_MARKS: [&str; 8] = [
     "Lost connection with reason",
 ];
 
+/// Строка похожа на выход из игры? (для отчёта; строка загрузки игры — точно нет)
+fn is_leave_like(l: &str) -> bool {
+    let low = l.to_lowercase();
+    if low.contains("game_join_loadtime") || low.contains("gamejoinloadtime") || low.contains("! joining game") {
+        return false;
+    }
+    LEAVE_MARKS.iter().any(|m| l.contains(m))
+        || ["leaveugc", "disconnect", "returntoluaapp", "doteleport", "shutdown", "lost connection", "luaapp:", "exitgame", "leaving game"]
+            .iter()
+            .any(|w| low.contains(w))
+}
+
 fn parse_line(st: &mut LogState, line: &str) {
     if line.contains("! Joining game '") {
         // ! Joining game '<jobId>' place <placeId> at <ip>
@@ -426,6 +462,8 @@ struct Logs {
     tails: Vec<Tail>,
     user_id: u64,
     pub file: String,
+    /// полный путь выбранного лога — по времени изменения видно, «живой» ли он
+    pub path: Option<PathBuf>,
 }
 
 impl Logs {
@@ -476,6 +514,7 @@ impl Logs {
             .max_by(|a, b| a.st.last_event.cmp(&b.st.last_event))
             .or_else(|| fresh.first().and_then(|p| self.tails.iter().find(|t| &t.path == p)));
         let mut st = best.map(|t| t.st.clone()).unwrap_or_default();
+        self.path = best.map(|t| t.path.clone());
         self.file = best
             .and_then(|t| t.path.file_name())
             .map(|n| n.to_string_lossy().to_string())
@@ -504,6 +543,24 @@ pub fn report() -> String {
             i.universe_id,
             if i.job_id.is_empty() { "нет" } else { "есть" },
             i.log_file
+        );
+        let _ = writeln!(
+            o,
+            "Проверка выхода: лог молчит {} с · API присутствия Roblox: {} · верю API: {} · вышел без строки в логе: {}\r",
+            i.log_idle,
+            match i.presence {
+                0 => "не в сети",
+                1 => "в приложении/на сайте",
+                2 => "в игре",
+                3 => "в Studio",
+                _ => "не спрашивал/нет ответа",
+            },
+            match i.presence_ok {
+                1 => "да",
+                0 => "нет (API не показывает «в игре» этого аккаунта)",
+                _ => "ещё не проверено",
+            },
+            i.left_quiet
         );
     }
     let _ = writeln!(o, "\r\nПроцессы Roblox / лаунчеров:\r");
@@ -587,19 +644,19 @@ pub fn report() -> String {
                 let pick: Vec<&str> = after
                     .iter()
                     .copied()
-                    .filter(|l| {
-                        let low = l.to_lowercase();
-                        ["leave", "disconnect", "return", "teleport", "shutdown", "close", "lost", "remove", "exit", "destroy", "luaapp", "home"]
-                            .iter()
-                            .any(|w| low.contains(w))
-                    })
+                    .filter(|l| is_leave_like(l))
                     .collect();
                 let _ = writeln!(o, "    после входа строк: {}, похожих на выход: {}\r", after.len(), pick.len());
-                let show: Vec<&str> = if pick.is_empty() { after.iter().rev().take(12).rev().copied().collect() } else { pick.iter().rev().take(25).rev().copied().collect() };
-                for l in show {
+                let mask = |l: &str| -> String {
                     let body = l.splitn(2, " [").nth(1).map(|b| format!("[{b}")).unwrap_or_default();
-                    let masked: String = body.chars().take(90).map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
-                    let _ = writeln!(o, "      {} {masked}\r", stamp(l));
+                    body.chars().take(90).map(|c| if c.is_ascii_digit() { '#' } else { c }).collect()
+                };
+                for l in pick.iter().rev().take(15).rev() {
+                    let _ = writeln!(o, "      {} {}\r", stamp(l), mask(l));
+                }
+                let _ = writeln!(o, "    последние строки лога:\r");
+                for l in after.iter().rev().take(12).rev() {
+                    let _ = writeln!(o, "      {} {}\r", stamp(l), mask(l));
                 }
             }
         }
@@ -772,7 +829,15 @@ fn publish(info: &Info) {
 pub fn spawn(hwnd: isize) {
     HWND.store(hwnd, Relaxed);
     let _ = std::thread::Builder::new().name("rbxinfo".into()).spawn(|| {
-        let mut logs = Logs { tails: Vec::new(), user_id: 0, file: String::new() };
+        let mut logs = Logs { tails: Vec::new(), user_id: 0, file: String::new(), path: None };
+        // выход «молча»: Roblox при возврате в меню иногда ничего не пишет в лог, а процесс живёт.
+        // Тогда спрашиваем открытый API присутствия Roblox. Сначала проверяем, что он вообще
+        // показывает «в игре» для этого аккаунта (сразу после входа, пока лог «живой»),
+        // и только тогда верим его «не в игре».
+        let mut info_presence: (i8, i8) = (-1, -1); // (последний ответ, можно ли верить)
+        let mut presence_job = String::new(); // для какого входа уже проверили «можно ли верить»
+        let mut presence_next = Instant::now();
+        let mut left_quiet = false;
         let mut server_done = String::new();
         let mut server_retry = Instant::now();
         let mut ip_done = String::new();
@@ -803,8 +868,61 @@ pub fn spawn(hwnd: isize) {
                     }
                 }
             }
+            // сколько лог молчит
+            let idle = logs
+                .path
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let since_join = since(&st.joined_at).unwrap_or(u64::MAX);
+            if !st.in_game || st.joined_at != presence_job && idle < QUIET_SECS {
+                // новый вход или вышли по логу — всё заново
+                left_quiet = false;
+            }
+            if st.in_game && st.user_id != 0 && Instant::now() >= presence_next {
+                let calibrate = st.joined_at != presence_job && idle < 60 && since_join < 15 * 60;
+                let quiet = idle >= QUIET_SECS;
+                if calibrate || quiet {
+                    let p = presence(st.user_id).map(|v| v as i8).unwrap_or(-1);
+                    info_presence.0 = p;
+                    if calibrate && p >= 0 {
+                        presence_job = st.joined_at.clone();
+                        info_presence.1 = (p == 2) as i8;
+                    } else if quiet && p == 2 {
+                        // API видит «в игре» — значит ему можно верить и дальше
+                        info_presence.1 = 1;
+                        left_quiet = false;
+                    }
+                    if quiet && info_presence.1 == 1 && (p == 0 || p == 1) {
+                        left_quiet = true;
+                    }
+                    presence_next = Instant::now() + Duration::from_secs(if quiet { 30 } else { 20 });
+                }
+            }
+            if idle < 30 {
+                // лог снова пишется — игрок точно жив в игре (или вышел по строке выхода)
+                left_quiet = false;
+            }
+            if left_quiet {
+                st.in_game = false;
+            }
             let mut changed = first;
             first = false;
+            if info.log_idle / 30 != idle / 30
+                || info.presence != info_presence.0
+                || info.presence_ok != info_presence.1
+                || info.left_quiet != left_quiet
+            {
+                info.log_idle = idle;
+                info.presence = info_presence.0;
+                info.presence_ok = info_presence.1;
+                info.left_quiet = left_quiet;
+                // только для отчёта — окно не перерисовываем
+                publish(&info);
+            }
             if logs.file != info.log_file {
                 info.log_file = logs.file.clone();
                 changed = true;

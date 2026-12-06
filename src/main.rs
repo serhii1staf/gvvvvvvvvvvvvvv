@@ -14,6 +14,7 @@ mod net;
 mod rbxinfo;
 mod ai;
 mod rbxset;
+mod rbxtex;
 mod settings;
 mod sysinfo;
 mod xhair;
@@ -66,6 +67,7 @@ const TIMER_UI: usize = 1;
 const TIMER_CAPTURE: usize = 2;
 const TIMER_ZOOM: usize = 3;
 const WM_APP_RESTARTED: u32 = 0x8000 + 20;
+const WM_APP_TEX: u32 = 0x8000 + 23;
 
 // кликабельные элементы
 const TAB0: u32 = 1; // 1..=9 (9 — страница Roblox, открывается из карточки слева)
@@ -137,6 +139,8 @@ const AI_MREFRESH: u32 = 303;
 const AI_LONG: u32 = 304;
 const AI_BACK: u32 = 305;
 const RBXREPORT: u32 = 306;
+const TEXMAT0: u32 = 310; // 310..=317 — материал
+const TEXPAT0: u32 = 320; // 320..=327 — узор (0 — родная, 7 — своя картинка)
 
 const TAB_CLICKER: u8 = 0;
 const TAB_ZOOM: u8 = 1;
@@ -166,6 +170,10 @@ const AI_QUESTIONS: [(&str, &str); 3] = [
 
 /// Результат перезапуска Roblox из фонового потока.
 static RESTART_MSG: Mutex<String> = Mutex::new(String::new());
+/// результат замены текстуры из фонового потока: (материал, источник, итог)
+static TEX_DONE: Mutex<Option<(String, String, Result<usize, String>)>> = Mutex::new(None);
+/// сколько материалов показывать на вкладке «Графика»
+const TEX_SHOWN: usize = 8;
 
 const CHIPS: [u32; 6] = [1, 10, 50, 100, 500, 1000];
 const BOOST_IDS: [u32; 9] = [BPRIO, BBG, BPOWER, BGPU, BDVR, BFPS, BGM, BWHITE, BMIN];
@@ -280,6 +288,10 @@ struct App {
     /// сообщения вкладок «FPS» и «Прицел»
     boost_msg: String,
     xh_msg: String,
+    /// текстуры материалов: выбранный материал, сообщение, идёт ли запись
+    tex_sel: usize,
+    tex_msg: String,
+    tex_busy: bool,
 }
 
 static APP: AtomicPtr<App> = AtomicPtr::new(null_mut());
@@ -462,6 +474,12 @@ impl App {
             1 => self.r(CX + 218, 410, 110, 32),
             _ => self.r(CX + self.cw() - 230, 410, 230, 32),
         }
+    }
+    fn texmat_rect(&self, i: usize) -> RECT {
+        self.cols(TEX_SHOWN as i32, i, 516, 28)
+    }
+    fn texpat_rect(&self, i: usize) -> RECT {
+        self.cols(8, i, 550, 28)
     }
     // вкладка «FPS»
     fn restart_rect(&self) -> RECT {
@@ -690,6 +708,12 @@ impl App {
                 v.push((RPOTATO, self.rbtn_rect(0)));
                 v.push((RRESET, self.rbtn_rect(1)));
                 v.push((RESTART, self.rbtn_rect(2)));
+                for i in 0..TEX_SHOWN {
+                    v.push((TEXMAT0 + i as u32, self.texmat_rect(i)));
+                }
+                for i in 0..8 {
+                    v.push((TEXPAT0 + i as u32, self.texpat_rect(i)));
+                }
             }
             TAB_AI if self.ai_view == 1 => {
                 for i in 0..ai::PROVIDERS.len() {
@@ -1063,6 +1087,15 @@ impl App {
             }
             XCOLOR0..=265 => self.settings.xh.color = (id - XCOLOR0) as u8,
             XSIZE0..=272 => self.settings.xh.size = (id - XSIZE0) as u8,
+            TEXMAT0..=317 => {
+                self.tex_sel = (id - TEXMAT0) as usize;
+                self.tex_msg.clear();
+            }
+            TEXPAT0..=327 => {
+                self.tex_click((id - TEXPAT0) as usize);
+                self.invalidate();
+                return;
+            }
             XPICK => {
                 if self.pick_xhair_image() {
                     self.settings.xh.style = xhair::STYLE_IMAGE;
@@ -1464,6 +1497,11 @@ impl App {
             self.settings.rbx_cursor = false;
             rbxset::restore_cursor(&game::roblox_exes(self.game.roblox_exe.as_deref()));
         }
+        if !self.settings.tex.is_empty() {
+            rbxtex::restore_all();
+            self.settings.tex.clear();
+            self.tex_msg.clear();
+        }
         self.settings.rbx = game::Rbx::default();
         self.write_rbx(false);
         self.refresh_rbx_live();
@@ -1559,6 +1597,87 @@ impl App {
                     rbxset::set_cursor(&img, &exes);
                 }
             }
+        }
+        // свои текстуры: Roblox обновился — поставить снова (в фоне, чтобы окно не подвисало)
+        if !self.settings.tex.is_empty() {
+            let tex = self.settings.tex.clone();
+            std::thread::spawn(move || reapply_tex(&tex));
+        }
+    }
+
+    // ---------- свои текстуры материалов ----------
+    fn tex_mat(&self) -> &'static str {
+        rbxtex::MATS[self.tex_sel.min(TEX_SHOWN - 1)].0
+    }
+
+    fn tex_src(&self, mat: &str) -> Option<&str> {
+        self.settings.tex.iter().find(|(m, _)| m == mat).map(|(_, s)| s.as_str())
+    }
+
+    /// Какой узор сейчас у материала: 0 — родной, 1..=6 — готовый, 7 — своя картинка.
+    fn tex_pat_of(&self, mat: &str) -> usize {
+        match self.tex_src(mat) {
+            None => 0,
+            Some(src) => rbxtex::PRESETS.iter().position(|(id, _)| *id == src).map(|i| i + 1).unwrap_or(7),
+        }
+    }
+
+    unsafe fn tex_click(&mut self, i: usize) {
+        if self.tex_busy {
+            return;
+        }
+        let mat = self.tex_mat();
+        let name = rbxtex::ru_name(mat);
+        if i == 0 {
+            rbxtex::restore(mat);
+            self.settings.tex.retain(|(m, _)| m != mat);
+            self.save();
+            self.tex_msg = format!("✓ {name} — снова родная текстура (перезапусти Roblox).");
+            return;
+        }
+        let src = if i <= rbxtex::PRESETS.len() {
+            rbxtex::PRESETS[i - 1].0.to_string()
+        } else {
+            match xhair::pick_image(self.hwnd) {
+                Some((path, _)) => path,
+                None => return,
+            }
+        };
+        self.tex_busy = true;
+        self.tex_msg = format!("Рисую текстуру «{}» для материала {name}…", rbxtex::source_name(&src));
+        let hwnd = self.hwnd as isize;
+        let mat = mat.to_string();
+        std::thread::spawn(move || {
+            let res = match rbxtex::source_image(&src) {
+                Some(img) => rbxtex::apply(&mat, &img),
+                None => Err("картинка не открылась — нужен PNG или JPG".into()),
+            };
+            if let Ok(mut d) = TEX_DONE.lock() {
+                *d = Some((mat, src, res));
+            }
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_APP_TEX, 0, 0);
+            }
+        });
+    }
+
+    fn on_tex_done(&mut self) {
+        self.tex_busy = false;
+        let Some((mat, src, res)) = TEX_DONE.lock().ok().and_then(|mut d| d.take()) else { return };
+        let name = rbxtex::ru_name(&mat);
+        match res {
+            Ok(_) => {
+                self.settings.tex.retain(|(m, _)| *m != mat);
+                self.settings.tex.push((mat, src.clone()));
+                self.save();
+                let tail = if boost::roblox_running() {
+                    "Перезапусти Roblox (красная кнопка выше) — и увидишь в игре."
+                } else {
+                    "Заходи в игру — уже стоит."
+                };
+                self.tex_msg = format!("✓ {name} → «{}». {tail}", rbxtex::source_name(&src));
+            }
+            Err(e) => self.tex_msg = format!("Не получилось: {e}"),
         }
     }
 
@@ -1726,6 +1845,7 @@ impl App {
         let hwnd = self.hwnd as isize;
         let cap = if self.settings.fps_cap { Some(self.fps_cap_value()) } else { None };
         let cursor = if self.settings.rbx_cursor { self.cursor_image() } else { None };
+        let tex = self.settings.tex.clone();
         std::thread::spawn(move || {
             let msg = boost::restart_roblox(game::installed_exe(), |exe| {
                 game::apply(&rbx, exe);
@@ -1735,6 +1855,7 @@ impl App {
                 if let Some(img) = &cursor {
                     rbxset::set_cursor(img, &game::roblox_exes(exe));
                 }
+                reapply_tex(&tex);
             });
             if let Ok(mut m) = RESTART_MSG.lock() {
                 *m = msg;
@@ -2457,13 +2578,43 @@ impl App {
             (self.rbx_status.clone(), INK2())
         };
         text(hdc, &st, &self.row(450, 36), f.small, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-        self.note(
-            hdc,
-            "Небо Roblox разрешает сделать только серым, а текстуры на оружие — уже мод игры (за это бан). \
-             Свою картинку-прицел поверх игры — на вкладке «Прицел». «Полный экран»: зум и прицел могут не показываться.",
-            490,
-            50,
-        );
+
+        // ----- свои текстуры материалов -----
+        self.label(hdc, "ТЕКСТУРЫ МАТЕРИАЛОВ · ФАЙЛЫ НА ТВОЁМ ПК, НЕ ОВЕРЛЕЙ, БЕЗ БАНА", 494);
+        for i in 0..TEX_SHOWN {
+            let (m, n) = rbxtex::MATS[i];
+            let t = if self.tex_src(m).is_some() { format!("{n} ✓") } else { n.to_string() };
+            self.option(hdc, TEXMAT0 + i as u32, &self.texmat_rect(i), &t, self.tex_sel == i, f.small);
+        }
+        let cur = self.tex_pat_of(self.tex_mat());
+        for i in 0..8 {
+            let t = match i {
+                0 => "Родная",
+                7 => "Картинка…",
+                _ => rbxtex::PRESETS[i - 1].1,
+            };
+            self.option(hdc, TEXPAT0 + i as u32, &self.texpat_rect(i), t, cur == i, f.small);
+        }
+        let (tm, tc) = if !self.tex_msg.is_empty() {
+            (
+                self.tex_msg.clone(),
+                if self.tex_msg.starts_with('✓') {
+                    GREEN
+                } else if self.tex_msg.starts_with("Не ") {
+                    RED
+                } else {
+                    INK2()
+                },
+            )
+        } else {
+            (
+                "Выбери материал, потом узор — меняется везде, где он есть: детали, стены, оружие из этого материала \
+                 (оружие со своей текстурой от автора игры — нет). Видишь только ты. Графика Roblox — от 3 и выше."
+                    .to_string(),
+                INK2(),
+            )
+        };
+        text(hdc, &tm, &self.row(586, 36), f.small, tc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
     unsafe fn draw_boost(&self, hdc: HDC) {
@@ -3338,6 +3489,17 @@ impl App {
     }
 }
 
+/// Поставить заново свои текстуры, которые Roblox сбросил обновлением.
+fn reapply_tex(tex: &[(String, String)]) {
+    for (m, src) in tex {
+        if rbxtex::missing(m) {
+            if let Some(img) = rbxtex::source_image(src) {
+                let _ = rbxtex::apply(m, &img);
+            }
+        }
+    }
+}
+
 // ---------------- оконная процедура ----------------
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -3360,6 +3522,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if wp as u32 != SIZE_MINIMIZED {
                 a.update_size();
             }
+            0
+        }
+        WM_APP_TEX => {
+            a.on_tex_done();
+            a.invalidate();
             0
         }
         WM_APP_RESTARTED => {
@@ -3832,6 +3999,9 @@ fn main() {
             ai_key_edit,
             boost_msg: String::new(),
             xh_msg: String::new(),
+            tex_sel: 0,
+            tex_msg: String::new(),
+            tex_busy: false,
         });
         APP.store(Box::into_raw(boxed), Relaxed);
         let a = app().unwrap();
