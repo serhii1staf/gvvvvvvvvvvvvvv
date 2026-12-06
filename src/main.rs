@@ -1002,10 +1002,10 @@ impl App {
                 if self.settings.ai_provider != 0 {
                     v.push((AI_PASTE, self.ai_paste_rect()));
                     v.push((AI_GETKEY, self.ai_getkey_rect()));
-                    v.push((AI_MPREV, self.ai_mprev_rect()));
-                    v.push((AI_MNEXT, self.ai_mnext_rect()));
-                    v.push((AI_MREFRESH, self.ai_mrefresh_rect()));
                 }
+                v.push((AI_MPREV, self.ai_mprev_rect()));
+                v.push((AI_MNEXT, self.ai_mnext_rect()));
+                v.push((AI_MREFRESH, self.ai_mrefresh_rect()));
                 v.push((AI_TEST, self.ai_test_rect()));
                 v.push((AI_LONG, self.ai_long_rect()));
                 v.push((AI_AUTO, self.ai_auto_rect()));
@@ -1846,7 +1846,7 @@ impl App {
         if let Ok(mut t) = ai::TEST.lock() {
             t.clear();
         }
-        if pi != 0 && !self.settings.ai_keys[pi].trim().is_empty() && self.ai_models().is_empty() {
+        if (pi == 0 || !self.settings.ai_keys[pi].trim().is_empty()) && self.ai_models().is_empty() {
             ai::fetch_models(self.ai_cfg());
         }
     }
@@ -5102,16 +5102,16 @@ impl App {
         };
         text(hdc, &tt, &tr, f.small, tc, DT_LEFT | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
 
-        if pi == 0 {
-            self.label(hdc, "ШАГ 3 — МОДЕЛЬ: ВЫБИРАЕТСЯ САМА", 330);
-            let r = rect(self.cl(), self.y(352), self.cr(), self.y(392));
-            text(hdc, "Без ключа модель выбирать нельзя — сервер даёт ту, что свободна.", &r, f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        } else {
+        {
             let list = self.ai_models();
             self.label(
                 hdc,
-                &if list.is_empty() {
+                &if list.is_empty() && pi == 0 {
+                    "ШАГ 3 — МОДЕЛЬ (ГРУЖУ СПИСОК БЕСПЛАТНЫХ…)".to_string()
+                } else if list.is_empty() {
                     "ШАГ 3 — МОДЕЛЬ (СПИСОК ПОЯВИТСЯ ПОСЛЕ КЛЮЧА)".to_string()
+                } else if pi == 0 {
+                    format!("ШАГ 3 — МОДЕЛЬ · БЕЗ КЛЮЧА И БЕСПЛАТНО: {}", list.len())
                 } else {
                     format!("ШАГ 3 — МОДЕЛЬ · ДОСТУПНО БЕСПЛАТНО: {}", list.len())
                 },
@@ -5122,10 +5122,14 @@ impl App {
             let mb = self.ai_mbox_rect();
             card(hdc, &mb, CARD(), INK(), self.s(2));
             let name = if self.settings.ai_model.is_empty() {
-                "Авто — самая сильная из доступных (советую)".to_string()
+                if pi == 0 {
+                    "Авто — DeepSeek V4.1 → GPT-OSS 120B → Qwen 397B… (занята — беру следующую)".to_string()
+                } else {
+                    "Авто — самая сильная из доступных (советую)".to_string()
+                }
             } else {
                 let n = list.iter().position(|m| *m == self.settings.ai_model).map_or(String::new(), |i| format!("  ({}/{})", i + 1, list.len()));
-                format!("{}{}", self.settings.ai_model, n)
+                format!("{}{}", ai::model_label(&self.settings.ai_model), n)
             };
             let mr = rect(mb.left + self.s(12), mb.top, mb.right - self.s(12), mb.bottom);
             text(hdc, &name, &mr, f.body, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -5134,7 +5138,12 @@ impl App {
         let hr = rect(self.cl(), self.y(398), self.cr(), self.y(424));
         text(
             hdc,
-            "Лимит есть даже у бесплатных (обычно сотни запросов в день). Кончился — выбери другого провайдера.",
+            if pi == 0 {
+                "Без ключа у каждой модели лимит ~2 запроса в минуту, но моделей много — программа сама переключается. \
+                 Если выбранная занята, отвечает следующая."
+            } else {
+                "Лимит есть даже у бесплатных (обычно сотни запросов в день). Кончился — выбери другого провайдера."
+            },
             &hr,
             f.small,
             INK3(),

@@ -1,5 +1,5 @@
 //! Настоящий ИИ-помощник: большие языковые модели через бесплатные API.
-//! Провайдеры: без ключа (Pollinations), Groq, Google Gemini, OpenRouter, Cerebras — у каждого свой ключ.
+//! Провайдеры: без ключа (OVHcloud, Kilo, Pollinations), Groq, Google Gemini, OpenRouter, Cerebras — у каждого свой ключ.
 //! ИИ видит только характеристики ПК, нагрузку и настройки программы — больше ничего не отправляем.
 //! Он может включать функции программы командами [[apply:…]] и рисовать картинки [[draw:…]] —
 //! только из безопасного списка.
@@ -45,8 +45,8 @@ pub const PROVIDERS: [Provider; 5] = [
         base: "https://text.pollinations.ai/openai",
         prefer: &["openai"],
         key_url: "",
-        info: "Бесплатный открытый сервер Pollinations — ничего вводить не надо. Иногда бывает занят или медленный, \
-               тогда возьми бесплатный ключ у Groq или Gemini (вход через Google, 1 минута).",
+        info: "Сильные бесплатные модели без ключа и регистрации: DeepSeek V4.1, GPT-OSS 120B, Qwen 3.5 397B, Llama 3.3 70B \
+               (OVHcloud, Kilo). Если одна занята — программа сама берёт следующую. Модели видят и картинки (для ИИ-монтажа).",
     },
     Provider {
         name: "Groq",
@@ -258,8 +258,30 @@ fn auto_model(p: &Provider, key: &str) -> Option<String> {
     Some(m)
 }
 
-fn chat_once(url: &str, key: Option<&str>, model: &str, msgs: &serde_json::Value, long: bool) -> Result<String, String> {
-    chat_n(url, key, model, msgs, if long { 2500 } else { 900 }, 0.6)
+/// С ключом: выбранная модель; если она занята/пропала — следующие по силе из списка провайдера.
+fn keyed_chat(p: &Provider, key: &str, chosen: &str, msgs: &serde_json::Value, max_tokens: u32, temp: f32) -> Result<(String, String), String> {
+    let url = format!("{}/chat/completions", p.base);
+    let first = if chosen.is_empty() { auto_model(p, key).unwrap_or_else(|| p.prefer[0].to_string()) } else { chosen.to_string() };
+    let err = match chat_n(&url, Some(key), &first, msgs, max_tokens, temp) {
+        Ok(t) => return Ok((t, first)),
+        Err(e) => e,
+    };
+    if let Ok(mut c) = CHOSEN.lock() {
+        *c = None;
+    }
+    if err.starts_with("ключ не подошёл") || err.starts_with("нет связи") {
+        return Err(err);
+    }
+    let others: Vec<String> = list_models(p, key).unwrap_or_default().into_iter().filter(|m| *m != first).take(4).collect();
+    for m in others {
+        if let Ok(t) = chat_n(&url, Some(key), &m, msgs, max_tokens, temp) {
+            if let Ok(mut c) = CHOSEN.lock() {
+                *c = Some((p.base.to_string(), m.clone()));
+            }
+            return Ok((t, m));
+        }
+    }
+    Err(format!("{first}: {err}"))
 }
 
 fn chat_n(url: &str, key: Option<&str>, model: &str, msgs: &serde_json::Value, max_tokens: u32, temp: f32) -> Result<String, String> {
@@ -403,20 +425,16 @@ fn answer(cfg: &Cfg, context: &str, history: &[Msg], q: &str) -> Result<(String,
                 p.name
             ));
         }
-        let model = if cfg.model.is_empty() {
-            auto_model(p, key).unwrap_or_else(|| p.prefer[0].to_string())
-        } else {
-            cfg.model.clone()
+        let max = if cfg.long { 2500 } else { 900 };
+        return match keyed_chat(p, key, &cfg.model, &msgs, max, 0.6) {
+            Ok((t, m)) => Ok((t, format!("{} · {}", p.name, m))),
+            // ключ не подошёл / лимит кончился — отвечаем бесплатными моделями без ключа, чтобы чат не вставал
+            Err(e) => free_chat("", &msgs, max, 0.6, false)
+                .map(|(t, m)| (t, format!("{m} — {} не ответил: {}", p.name, e.chars().take(80).collect::<String>())))
+                .map_err(|_| e),
         };
-        let r = chat_once(&format!("{}/chat/completions", p.base), Some(key), &model, &msgs, cfg.long);
-        if r.is_err() {
-            if let Ok(mut c) = CHOSEN.lock() {
-                *c = None;
-            }
-        }
-        return r.map(|t| (t, format!("{} · {}", p.name, model)));
     }
-    keyless(&msgs, cfg.long).map_err(|last| {
+    keyless(&cfg.model, &msgs, cfg.long).map_err(|last| {
         format!(
             "Бесплатные серверы без ключа сейчас не отвечают ({last}). Нажми «⚙ Ключ и модель», выбери Groq или \
              Gemini и возьми бесплатный ключ — это 1 минута."
@@ -424,23 +442,155 @@ fn answer(cfg: &Cfg, context: &str, history: &[Msg], q: &str) -> Result<(String,
     })
 }
 
-/// Без ключа: открытые бесплатные серверы по очереди (у каждого свой лимит).
-fn keyless(msgs: &serde_json::Value, long: bool) -> Result<(String, String), String> {
+// ---------- бесплатные модели без ключа ----------
+// OVHcloud AI Endpoints: без ключа 2 запроса в минуту на КАЖДУЮ модель (моделей много — хватает).
+// Kilo Gateway: бесплатные модели (:free) без ключа, 200 запросов в час.
+const OVH: &str = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1";
+const KILO: &str = "https://ai-gateway.kilo.ai/api/v1";
+
+/// «Авто» без ключа: от сильной к попроще.
+const FREE_AUTO: [&str; 8] = [
+    "ovh:DeepSeek-V4.1-Flash-1017",
+    "ovh:gpt-oss-120b",
+    "ovh:Qwen3.5-397B-A17B",
+    "kilo:kilo-auto/free",
+    "ovh:Meta-Llama-3_3-70B-Instruct",
+    "ovh:Qwen3.8-27B",
+    "ovh:Qwen3.6-27B",
+    "ovh:gpt-oss-20b",
+];
+/// Видят картинки (кадры для ИИ-монтажа).
+const FREE_VISION: [&str; 7] = [
+    "ovh:Qwen3.5-397B-A17B",
+    "ovh:Qwen2.5-VL-72B-Instruct",
+    "ovh:Qwen3.8-27B",
+    "ovh:Qwen3.6-27B",
+    "ovh:Mistral-Small-3.2-24B-Instruct-2506",
+    "ovh:qwen3-vl-30b-a3b",
+    "kilo:nvidia/nemotron-3.5-super-vl:free",
+];
+
+/// Модели, которые недавно ответили «занято» (на минуту пропускаем).
+static COOL: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+/// По кругу для картинок — чтобы не упираться в лимит одной модели.
+static ROT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn cooled(m: &str) -> bool {
+    COOL.lock().map(|c| c.iter().any(|(k, t)| k == m && t.elapsed().as_secs() < 65)).unwrap_or(false)
+}
+fn cool(m: &str) {
+    if let Ok(mut c) = COOL.lock() {
+        c.retain(|(k, t)| k != m && t.elapsed().as_secs() < 65);
+        c.push((m.to_string(), Instant::now()));
+    }
+}
+
+/// "ovh:модель" → (адрес, модель, сервис)
+fn free_split(m: &str) -> Option<(&'static str, &str, &'static str)> {
+    if let Some(id) = m.strip_prefix("ovh:") {
+        Some((OVH, id, "OVHcloud"))
+    } else if let Some(id) = m.strip_prefix("kilo:") {
+        Some((KILO, id, "Kilo"))
+    } else {
+        None
+    }
+}
+
+/// Подпись модели для окна: «gpt-oss-120b · OVHcloud».
+pub fn model_label(m: &str) -> String {
+    match free_split(m) {
+        Some((_, id, srv)) => format!("{id} · {srv}"),
+        None => m.to_string(),
+    }
+}
+
+/// Бесплатные модели без ключа по очереди: выбранная → «авто»-список → Pollinations / Hack Club.
+fn free_chat(chosen: &str, msgs: &serde_json::Value, max_tokens: u32, temp: f32, vision: bool) -> Result<(String, String), String> {
+    let mut list: Vec<String> = Vec::new();
+    if !chosen.is_empty() && (!vision || FREE_VISION.contains(&chosen)) {
+        list.push(chosen.to_string());
+    }
+    if vision {
+        let start = ROT.fetch_add(1, Relaxed);
+        for k in 0..FREE_VISION.len() {
+            list.push(FREE_VISION[(start + k) % FREE_VISION.len()].to_string());
+        }
+    } else {
+        list.extend(FREE_AUTO.iter().map(|m| m.to_string()));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    list.retain(|m| if seen.contains(m) { false } else { seen.push(m.clone()); true });
     let mut last = String::new();
-    for (url, model, name) in [
-        ("https://text.pollinations.ai/openai", "openai", "Pollinations (без ключа)"),
-        ("https://ai.hackclub.com/chat/completions", "", "Hack Club AI (без ключа)"),
-    ] {
-        match chat_once(url, None, model, msgs, long) {
-            Ok(t) => return Ok((t, name.to_string())),
-            Err(e) => {
-                if last.is_empty() {
-                    last = e;
+    // сначала те, что не «остывают» после отказа; если остыли все — пробуем и их
+    for pass in 0..2 {
+        for m in &list {
+            if (pass == 0) == cooled(m) {
+                continue;
+            }
+            let Some((base, id, srv)) = free_split(m) else { continue };
+            match chat_n(&format!("{base}/chat/completions"), None, id, msgs, max_tokens, temp) {
+                Ok(t) => return Ok((t, format!("Без ключа · {id} ({srv})"))),
+                Err(e) => {
+                    cool(m);
+                    if last.is_empty() || !e.contains("лимит") {
+                        last = format!("{id}: {e}");
+                    }
                 }
             }
         }
     }
+    if !vision {
+        for (url, model, name) in [
+            ("https://text.pollinations.ai/openai", "openai", "Pollinations (без ключа)"),
+            ("https://ai.hackclub.com/chat/completions", "", "Hack Club AI (без ключа)"),
+        ] {
+            if let Ok(t) = chat_n(url, None, model, msgs, max_tokens, temp) {
+                return Ok((t, name.to_string()));
+            }
+        }
+    }
     Err(last)
+}
+
+/// Без ключа: бесплатные сильные модели по очереди (у каждой свой лимит).
+fn keyless(model: &str, msgs: &serde_json::Value, long: bool) -> Result<(String, String), String> {
+    free_chat(model, msgs, if long { 2500 } else { 900 }, 0.6, false)
+}
+
+/// Список бесплатных моделей без ключа (OVHcloud + бесплатные у Kilo).
+fn list_free() -> Vec<String> {
+    let bad = [
+        "whisper", "tts", "guard", "embed", "diffusion", "olala", "solaria", "clef", "nvr-", "bge", "rerank", "translate",
+        "summar", "speech", "audio",
+    ];
+    let mut out: Vec<String> = FREE_AUTO.iter().map(|m| m.to_string()).collect();
+    if let Some((200, body)) = request("GET", &format!("{OVH}/models"), &[], None, 12000) {
+        if let Ok(j) = serde_json::from_slice::<serde_json::Value>(&body) {
+            for m in j.get("data").and_then(|d| d.as_array()).into_iter().flatten() {
+                if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
+                    let l = id.to_lowercase();
+                    let k = format!("ovh:{id}");
+                    if !bad.iter().any(|b| l.contains(b)) && !out.contains(&k) {
+                        out.push(k);
+                    }
+                }
+            }
+        }
+    }
+    if let Some((200, body)) = request("GET", &format!("{KILO}/models"), &[], None, 15000) {
+        if let Ok(j) = serde_json::from_slice::<serde_json::Value>(&body) {
+            for m in j.get("data").and_then(|d| d.as_array()).into_iter().flatten() {
+                let free = m.get("isFree").and_then(|v| v.as_bool()).unwrap_or(false);
+                if let (true, Some(id)) = (free, m.get("id").and_then(|v| v.as_str())) {
+                    let k = format!("kilo:{id}");
+                    if !out.contains(&k) {
+                        out.push(k);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn b64(data: &[u8]) -> String {
@@ -467,7 +617,7 @@ fn vision_model(p: &Provider) -> Option<&'static str> {
 }
 
 /// Запрос для ИИ-монтажа: своя инструкция, текст и (необязательно) кадры JPEG.
-/// Тот же провайдер/ключ, что в чате; без ключа — бесплатный сервер (с картинками умеет Pollinations).
+/// Тот же провайдер/ключ, что в чате; без ключа — бесплатные модели (картинки смотрят Qwen-VL / Qwen 3.5).
 pub fn complete(cfg: &Cfg, system: &str, user: &str, images: &[Vec<u8>], max_tokens: u32) -> Result<String, String> {
     let content = if images.is_empty() {
         serde_json::Value::String(user.to_string())
@@ -494,20 +644,23 @@ pub fn complete(cfg: &Cfg, system: &str, user: &str, images: &[Vec<u8>], max_tok
         } else {
             cfg.model.clone()
         };
-        let r = chat_n(&format!("{}/chat/completions", p.base), Some(key), &model, &msgs, max_tokens, 0.3);
+        let mut r = chat_n(&format!("{}/chat/completions", p.base), Some(key), &model, &msgs, max_tokens, 0.3);
         if r.is_err() && !images.is_empty() {
             // выбранная модель может не понимать картинки — пробуем ту, что точно понимает
             if let Some(vm) = vision_model(p).filter(|m| *m != model) {
-                return chat_n(&format!("{}/chat/completions", p.base), Some(key), vm, &msgs, max_tokens, 0.3);
+                r = chat_n(&format!("{}/chat/completions", p.base), Some(key), vm, &msgs, max_tokens, 0.3);
             }
+        } else if r.is_err() {
+            r = keyed_chat(p, key, "", &msgs, max_tokens, 0.3).map(|x| x.0);
         }
-        return r;
+        if r.is_ok() {
+            return r;
+        }
+        // с ключом не вышло — бесплатные модели без ключа
+        return free_chat("", &msgs, max_tokens, 0.3, !images.is_empty()).map(|x| x.0).map_err(|_| r.unwrap_err());
     }
-    let mut r = chat_n("https://text.pollinations.ai/openai", None, "openai", &msgs, max_tokens, 0.3);
-    if r.is_err() && images.is_empty() {
-        r = chat_n("https://ai.hackclub.com/chat/completions", None, "", &msgs, max_tokens, 0.3);
-    }
-    r
+    let chosen = if pi == 0 { cfg.model.as_str() } else { "" };
+    free_chat(chosen, &msgs, max_tokens, 0.3, !images.is_empty()).map(|r| r.0)
 }
 
 /// «Проверить»: короткий вопрос — работает ли ключ и модель, и за сколько.
@@ -528,16 +681,11 @@ pub fn test(cfg: Cfg) {
         let pi = cfg.provider.min(PROVIDERS.len() - 1);
         let p = &PROVIDERS[pi];
         let res = if pi == 0 {
-            keyless(&msgs, false)
+            keyless(&cfg.model, &msgs, false)
         } else if cfg.key.trim().is_empty() {
             Err("сначала вставь ключ".into())
         } else {
-            let model = if cfg.model.is_empty() {
-                auto_model(p, &cfg.key).unwrap_or_else(|| p.prefer[0].to_string())
-            } else {
-                cfg.model.clone()
-            };
-            chat_once(&format!("{}/chat/completions", p.base), Some(&cfg.key), &model, &msgs, false).map(|r| (r, model))
+            keyed_chat(p, cfg.key.trim(), &cfg.model, &msgs, 900, 0.6)
         };
         let ms = t0.elapsed().as_millis();
         let text = match res {
@@ -563,7 +711,7 @@ pub fn fetch_models(cfg: Cfg) {
     let _ = std::thread::Builder::new().name("ai-models".into()).spawn(move || {
         let pi = cfg.provider.min(PROVIDERS.len() - 1);
         let list = if pi == 0 {
-            Ok(Vec::new())
+            Ok(list_free())
         } else if cfg.key.trim().is_empty() {
             Err("нужен ключ".to_string())
         } else {
@@ -713,5 +861,32 @@ pub fn self_test(out: &str) {
         Ok(p) => format!(" || DRAW OK {} байт", std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0)),
         Err(e) => format!(" || DRAW FAIL {e}"),
     };
+    // каждая бесплатная модель без ключа по отдельности + картинка
+    let list = list_free();
+    text += &format!(" || FREE {} моделей", list.len());
+    let q = serde_json::json!([{"role": "user", "content": "Ответь одним словом: столица Франции?"}]);
+    for m in FREE_AUTO {
+        let (base, id, _) = free_split(m).unwrap();
+        let t0 = Instant::now();
+        let r = chat_n(&format!("{base}/chat/completions"), None, id, &q, 400, 0.2);
+        text += &format!(
+            " || {m} {} {:.1}s",
+            match r {
+                Ok(t) => format!("OK «{}»", t.chars().take(30).collect::<String>()),
+                Err(e) => format!("FAIL {}", e.chars().take(70).collect::<String>()),
+            },
+            t0.elapsed().as_secs_f32()
+        );
+    }
+    // картинка: красный квадрат 64×64
+    let mut rgb = Vec::new();
+    for _ in 0..64 * 64 {
+        rgb.extend_from_slice(&[220u8, 20, 20]);
+    }
+    let mut jpg = Vec::new();
+    if jpeg_encoder::Encoder::new(&mut jpg, 80).encode(&rgb, 64, 64, jpeg_encoder::ColorType::Rgb).is_ok() {
+        let r = complete(&cfg, "Отвечай одним словом.", "Какого цвета эта картинка?", &[jpg], 400);
+        text += &format!(" || VISION {}", match r { Ok(t) => format!("OK «{}»", t.chars().take(40).collect::<String>()), Err(e) => format!("FAIL {e}") });
+    }
     let _ = std::fs::write(out, text);
 }

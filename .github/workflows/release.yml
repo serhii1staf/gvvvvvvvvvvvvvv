@@ -189,7 +189,12 @@ jobs:
 
           # ИИ-помощник: настоящий запрос к бесплатному серверу без ключа
           Start-Process target\release\AutoClicker.exe -ArgumentList '--ai-test', 'ai-test.txt' -Wait
-          if (Test-Path ai-test.txt) { Write-Host "::notice::ИИ без ключа: $(Get-Content ai-test.txt -Raw)" } else { Write-Host "::warning::ИИ-тест ничего не записал" }
+          if (Test-Path ai-test.txt) {
+            $parts = (Get-Content ai-test.txt -Raw) -split ' \|\| '
+            for ($i = 0; $i -lt $parts.Count; $i += 4) {
+              Write-Host "::notice::ИИ без ключа ($i): $(($parts[$i..([Math]::Min($i + 3, $parts.Count - 1))]) -join ' || ')"
+            }
+          } else { Write-Host "::warning::ИИ-тест ничего не записал" }
 
           $env:AC_TRACE = '1'
           $p = Start-Process target\release\AutoClicker.exe -PassThru
@@ -634,6 +639,13 @@ jobs:
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             Alive "Проверить"
             AppShot "docs/screenshot-ai-test.png"
+            ClickApp 756 372                               # модель ▶ — без ключа тоже можно выбрать (первая — DeepSeek)
+            Start-Sleep -Milliseconds 400; Alive "выбрать модель без ключа"
+            ClickApp 362 301                               # «Проверить» с выбранной моделью
+            for ($k = 0; $k -lt 25; $k++) { Start-Sleep -Seconds 1 }
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Alive "Проверить модель"
+            AppShot "docs/screenshot-ai-model.png"
             ClickApp 469 138                               # провайдер Groq — видно поле для ключа
             Start-Sleep -Milliseconds 400
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null

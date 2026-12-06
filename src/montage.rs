@@ -137,13 +137,15 @@ fn json_part(t: &str, open: char, close: char) -> Option<serde_json::Value> {
 /// Запрос к ИИ с повтором, если бесплатный сервер просит подождать.
 fn ask(cfg: &ai::Cfg, system: &str, user: &str, images: &[Vec<u8>], max_tokens: u32) -> Result<String, String> {
     let mut last = String::new();
-    for attempt in 0..5 {
+    // без ключа модели и так перебираются по кругу — долго ждать незачем
+    let tries = if cfg.provider == 0 && !images.is_empty() { 2 } else { 5 };
+    for attempt in 0..tries {
         match ai::complete(cfg, system, user, images, max_tokens) {
             Ok(t) => return Ok(t),
             Err(e) => {
                 let wait = e.contains("45 секунд") || e.contains("лимит") || e.contains("429") || e.contains("ошибка 5");
                 last = e;
-                if !wait || attempt == 4 {
+                if !wait || attempt + 1 == tries {
                     break;
                 }
                 if attempt == 0 {
@@ -206,7 +208,8 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
     ));
 
     // 3. достать кадры; у каждого — маленький «отпечаток» для оценки движения
-    let vision = cfg.provider != 0 && !cfg.key.trim().is_empty();
+    // без ключа кадры смотрят бесплатные модели Qwen-VL / Qwen 3.5 (OVHcloud), с ключом — модель провайдера
+    let vision = cfg.provider == 0 || !cfg.key.trim().is_empty();
     let mut grabbed: Vec<(usize, f64, Img, Vec<u8>)> = Vec::new();
     for &(fi, t) in &shots {
         if let Ok(img) = clipedit::thumb(&opened[fi], (t * TICKS as f64) as i64) {
@@ -252,9 +255,8 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
 
     if !vision {
         note(
-            "Без ключа ИИ не может смотреть кадры (бесплатный сервер не принимает картинки), поэтому лучшие моменты \
-             ищу сам — по движению и смене картинки. Чтобы ИИ видел убийства и смерти, возьми бесплатный ключ Gemini \
-             или Groq во вкладке «ИИ-помощник» → «⚙ Ключ и модель».",
+            "Ключ для выбранного провайдера не вставлен, поэтому лучшие моменты ищу сам — по движению и смене картинки. \
+             Выбери «Без ключа» во вкладке «ИИ-помощник» → «⚙ Ключ и модель» — тогда кадры посмотрит бесплатная ИИ.",
         );
     } else {
         // 4. ИИ смотрит кадры пачками по 8
