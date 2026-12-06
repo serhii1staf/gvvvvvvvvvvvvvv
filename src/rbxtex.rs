@@ -114,7 +114,8 @@ pub const TARGETS: &[Target] = &[
         id: "s_death",
         name: "Смерть",
         hint: "",
-        files: &["content\\sounds\\oof.ogg", "content\\sounds\\ouch.ogg"],
+        // uuhhh.mp3 — звук смерти, который ищет сам Roblox, но в папке его нет: свой звук кладём и туда
+        files: &["content\\sounds\\oof.ogg", "content\\sounds\\ouch.ogg", "content\\sounds\\uuhhh.mp3"],
         kind: Kind::Sound,
     },
     Target { id: "s_jump", name: "Прыжок", hint: "", files: &["content\\sounds\\action_jump.mp3"], kind: Kind::Sound },
@@ -230,7 +231,11 @@ fn mat_template() -> Vec<u8> {
 
 /// Папка с текстурами есть — значит, материал можно положить (даже если его файла нет).
 fn can_create(t: &Target, root: &Path) -> bool {
-    t.kind == Kind::Mat && root.join("PlatformContent").join("pc").join("textures").is_dir()
+    match t.kind {
+        Kind::Mat => root.join("PlatformContent").join("pc").join("textures").is_dir(),
+        Kind::Sound => root.join("content").join("sounds").is_dir(),
+        _ => false,
+    }
 }
 
 /// Папки всех установленных версий Roblox (у самого Roblox и у Bloxstrap/Fishstrap).
@@ -253,7 +258,8 @@ pub fn roots() -> Vec<PathBuf> {
 
 /// Есть ли файлы этой цели хоть в одной версии.
 pub fn available(t: &Target, roots: &[PathBuf]) -> bool {
-    !RETIRED.contains(&t.id) && roots.iter().any(|r| can_create(t, r) || t.files.iter().any(|f| r.join(f).is_file()))
+    !RETIRED.contains(&t.id)
+        && roots.iter().any(|r| (t.kind == Kind::Mat && can_create(t, r)) || t.files.iter().any(|f| r.join(f).is_file()))
 }
 
 /// Подпись в заголовке DDS (поле «reserved»), чтобы узнавать свои файлы.
@@ -493,14 +499,83 @@ pub fn restore(id: &str) {
     }
 }
 
-/// Для отчёта: что лежит в каждой версии Roblox (родное / наше / сохранён ли оригинал).
+/// Что выбрано в программе (из settings.ini): id → источник.
+fn chosen() -> Vec<(String, String)> {
+    let Some(p) = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("AutoClicker").join("settings.ini")) else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            Some((k.trim().strip_prefix("tex_")?.to_string(), v.trim().to_string()))
+        })
+        .collect()
+}
+
+fn fnv(b: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &x in b {
+        h = (h ^ x as u32).wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+fn ago(t: std::time::SystemTime) -> String {
+    match std::time::SystemTime::now().duration_since(t) {
+        Ok(d) if d.as_secs() < 120 => format!("{} с назад", d.as_secs()),
+        Ok(d) if d.as_secs() < 7200 => format!("{} мин назад", d.as_secs() / 60),
+        Ok(d) if d.as_secs() < 172_800 => format!("{} ч назад", d.as_secs() / 3600),
+        Ok(d) => format!("{} дн назад", d.as_secs() / 86400),
+        Err(_) => "только что".into(),
+    }
+}
+
+/// Записано ли в файл именно то, что сейчас выбрано (а не старый узор).
+fn matches_choice(t: &Target, p: &Path, src: &str, cur: &[u8]) -> Option<bool> {
+    if t.kind == Kind::Sound {
+        let want = if src == MUTE { silent_wav() } else { std::fs::read(src).ok()? };
+        return Some(want == cur);
+    }
+    let o = orig_of(p);
+    let orig = std::fs::read(&o).ok()?;
+    if orig.len() < 128 || &orig[0..4] != b"DDS " {
+        return None;
+    }
+    let img = source_image(src)?;
+    Some(build_dds(&orig, &img).ok()? == cur)
+}
+
+/// Для отчёта: что лежит в каждой версии Roblox (родное / наше / то ли, что выбрано, и видит ли
+/// это уже запущенный Roblox).
 pub fn diag() -> String {
     use std::fmt::Write;
     let mut o = String::new();
     let roots = roots();
+    let chosen = chosen();
+    let started = crate::boost::roblox_started();
+    match started {
+        Some(t) => {
+            let _ = writeln!(o, "  Roblox запущен: {}\r", ago(t));
+        }
+        None => {
+            let _ = writeln!(o, "  Roblox сейчас не запущен\r");
+        }
+    }
+    let _ = writeln!(
+        o,
+        "  выбрано в программе: {}\r",
+        if chosen.is_empty() {
+            "ничего".to_string()
+        } else {
+            chosen.iter().map(|(k, v)| format!("{k}={}", if v == MUTE { "без звука".to_string() } else { source_name(v) })).collect::<Vec<_>>().join(", ")
+        }
+    );
     if roots.is_empty() {
         let _ = writeln!(o, "  версий Roblox не найдено\r");
     }
+    let mut stale = false;
     for r in &roots {
         let _ = writeln!(o, "  {}\r", r.display());
         if let Ok(j) = std::fs::read_to_string(r.join("ClientSettings").join("ClientAppSettings.json")) {
@@ -515,11 +590,17 @@ pub fn diag() -> String {
             let _ = writeln!(o, "    флаги графики: {}\r", if pick.is_empty() { "нет".to_string() } else { pick.join(", ") });
         }
         for t in TARGETS {
-            for f in t.files.iter().take(1) {
+            if RETIRED.contains(&t.id) {
+                continue;
+            }
+            let src = chosen.iter().find(|(k, _)| k == t.id).map(|(_, v)| v.as_str());
+            let n = if t.kind == Kind::Sound { t.files.len() } else { 1 };
+            for f in t.files.iter().take(n) {
                 let p = r.join(f);
+                let fname = Path::new(f).file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
                 if !p.is_file() {
-                    if t.kind == Kind::Mat && !RETIRED.contains(&t.id) {
-                        let _ = writeln!(o, "    {}: файла нет (Roblox качает с сервера), можно положить: {}\r", t.name, can_create(t, r));
+                    if t.kind == Kind::Sound {
+                        let _ = writeln!(o, "    {} ({fname}): файла нет у Roblox{}\r", t.name, if src.is_some() { " — не создан!" } else { "" });
                     }
                     continue;
                 }
@@ -529,19 +610,57 @@ pub fn diag() -> String {
                 } else {
                     String::from_utf8_lossy(&b[..b.len().min(4)]).to_string()
                 };
-                let ours = is_ours(&p, f);
+                let o_path = orig_of(&p);
+                let differs = o_path.exists() && std::fs::read(&o_path).map(|ob| ob != b).unwrap_or(false);
+                let ours = new_of(&p).exists() || is_ours(&p, f) || differs;
+                let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+                let verdict = match (ours, src) {
+                    (true, Some(s)) => match matches_choice(t, &p, s, &b) {
+                        Some(true) => "= выбранное ✓".to_string(),
+                        Some(false) => "НЕ то, что выбрано (лежит старое)!".to_string(),
+                        None => String::new(),
+                    },
+                    (false, Some(_)) => "выбрано, но файл родной!".to_string(),
+                    _ => String::new(),
+                };
+                let late = match (started, mtime) {
+                    (Some(st), Some(mt)) if ours && mt > st => {
+                        stale = true;
+                        ", записан ПОСЛЕ запуска Roblox — он его ещё не видит"
+                    }
+                    _ => "",
+                };
                 let _ = writeln!(
                     o,
-                    "    {}: {} КБ, {head}, {}, оригинал сохранён: {}\r",
+                    "    {} ({fname}): {} КБ, {head}, #{:08x}, {}, оригинал сохранён: {}, записан {}{late} {verdict}\r",
                     t.name,
                     b.len() / 1024,
-                    if new_of(&p).exists() { "НАШ файл (у Roblox его не было)" } else if ours { "НАШ файл" } else { "родной Roblox" },
-                    orig_of(&p).exists()
+                    fnv(&b),
+                    if new_of(&p).exists() { "НАШ (у Roblox его не было)" } else if ours { "НАШ" } else { "родной Roblox" },
+                    o_path.exists(),
+                    mtime.map(ago).unwrap_or_default(),
                 );
             }
         }
     }
+    if stale {
+        let _ = writeln!(o, "  ⚠ Roblox открыт со старыми файлами: закрой его полностью (и в трее) и открой снова.\r");
+    }
     o
+}
+
+/// Есть файлы, которые записаны после запуска открытого Roblox (он их ещё не видит).
+pub fn stale_in_running() -> bool {
+    let Some(st) = crate::boost::roblox_started() else { return false };
+    roots().iter().any(|r| {
+        TARGETS.iter().filter(|t| !RETIRED.contains(&t.id)).any(|t| {
+            t.files.iter().any(|f| {
+                let p = r.join(f);
+                (orig_of(&p).exists() || new_of(&p).exists())
+                    && std::fs::metadata(&p).and_then(|m| m.modified()).map(|m| m > st).unwrap_or(false)
+            })
+        })
+    })
 }
 
 pub fn restore_all() {

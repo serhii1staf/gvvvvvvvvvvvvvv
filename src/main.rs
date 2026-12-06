@@ -15,6 +15,7 @@ mod rbxinfo;
 mod ai;
 mod rbxset;
 mod rbxtex;
+mod rbxui;
 mod settings;
 mod sysinfo;
 mod xhair;
@@ -68,6 +69,7 @@ const TIMER_CAPTURE: usize = 2;
 const TIMER_ZOOM: usize = 3;
 const WM_APP_RESTARTED: u32 = 0x8000 + 20;
 const WM_APP_TEX: u32 = 0x8000 + 23;
+const WM_APP_UI: u32 = 0x8000 + 24;
 
 // кликабельные элементы
 const TAB0: u32 = 1; // 1..=9 (9 — страница Roblox, открывается из карточки слева)
@@ -145,6 +147,18 @@ const TEXBACK: u32 = 330;
 const TEXOPEN: u32 = 331;
 const TEXFIX: u32 = 332;
 const TEXTRY: u32 = 333;
+const UIOPEN: u32 = 334;
+const UIFONT0: u32 = 360; // 360..=367 — шрифт (0 — родной, 7 — свой файл)
+const UITINT0: u32 = 370; // 370..=377 — цвет значков (0 — родной)
+const UITR0: u32 = 380; // 380..=383 — фон меню Roblox
+const UITS0: u32 = 384; // 384..=387 — размер текста меню Roblox
+const UISKY: u32 = 388;
+const UICUR: u32 = 389;
+const UITHEME: u32 = 390;
+const RMOTION: u32 = 214;
+const RWINOPT: u32 = 215;
+const RFSO: u32 = 216;
+const RMOUSE: u32 = 217;
 /// Crossroads — классическая карта Roblox: стандартное небо, пластик с шипами, стандартные звуки.
 const TEST_PLACE: &str = "roblox://experiences/start?placeId=1818";
 const SND0: u32 = 340; // 340..=357 — звук (ряд*3 + 0 родной / 1 без звука / 2 свой файл)
@@ -184,9 +198,13 @@ type TexScan = (Vec<&'static str>, Vec<&'static str>, Vec<(&'static str, Img)>);
 static TEX_SCAN: Mutex<Option<TexScan>> = Mutex::new(None);
 /// графика в настройках самого Roblox (0 — авто/не знаю)
 static TEX_Q: AtomicU32 = AtomicU32::new(0);
+/// результат перекраски значков Roblox из фонового потока: (цвет, итог)
+static UI_DONE: Mutex<Option<(String, Result<usize, String>)>> = Mutex::new(None);
 
 const CHIPS: [u32; 6] = [1, 10, 50, 100, 500, 1000];
 const BOOST_IDS: [u32; 9] = [BPRIO, BBG, BPOWER, BGPU, BDVR, BFPS, BGM, BWHITE, BMIN];
+/// галочки на «Графике» (по две в ряд)
+const GFX_CHECKS: [u32; 10] = [RGRASS, RSKY, RLOD, RDPI, RLIGHT, RFS, RMOTION, RFSO, RWINOPT, RMOUSE];
 
 struct Fonts {
     title: HFONT,
@@ -309,6 +327,14 @@ struct App {
     tex_scan: Option<TexScan>,
     /// готовые картинки-плитки для предпросмотра: (ключ, размер в px, картинка)
     tiles: RefCell<Vec<(String, i32, Img)>>,
+    /// открытый Roblox запущен раньше, чем записаны наши файлы (он их ещё не видит)
+    tex_stale: bool,
+    /// страница «Оформление Roblox»: сообщения, идёт ли перекраска, шрифты для предпросмотра
+    ui_msg: String,
+    tint_msg: String,
+    gbs_msg: String,
+    ui_busy: bool,
+    ui_fonts: Vec<HFONT>,
 }
 
 static APP: AtomicPtr<App> = AtomicPtr::new(null_mut());
@@ -487,13 +513,34 @@ impl App {
     }
     fn rbtn_rect(&self, i: usize) -> RECT {
         match i {
-            0 => self.r(CX, 410, 210, 32),
-            1 => self.r(CX + 218, 410, 110, 32),
-            _ => self.r(CX + self.cw() - 230, 410, 230, 32),
+            0 => self.r(CX, 462, 210, 32),
+            1 => self.r(CX + 218, 462, 110, 32),
+            _ => self.r(CX + self.cw() - 230, 462, 230, 32),
         }
     }
     fn texopen_rect(&self) -> RECT {
-        self.r(CX, 516, 270, 46)
+        self.r(CX, 560, 240, 42)
+    }
+    fn uiopen_rect(&self) -> RECT {
+        self.r(CX + 248, 560, 240, 42)
+    }
+    // страница «Оформление Roblox»
+    fn uifont_rect(&self, i: usize) -> RECT {
+        self.cols(8, i, 126, 40)
+    }
+    fn uitint_rect(&self, i: usize) -> RECT {
+        self.cols(8, i, 226, 34)
+    }
+    fn uirow_rect(&self, row: i32, i: usize) -> RECT {
+        let x0 = CX + 96;
+        let w = (CX + self.cw() - x0 - 18) / 4;
+        self.r(x0 + i as i32 * (w + 6), 318 + row * 31, w, 26)
+    }
+    fn uibtn_rect(&self, i: usize) -> RECT {
+        self.cols(3, i, 438, 34)
+    }
+    fn uirestart_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 170 - 8 - 230, 90, 230, 28)
     }
     // страница «Текстуры и звуки»
     fn texback_rect(&self) -> RECT {
@@ -747,11 +794,28 @@ impl App {
                 v.push((XPICK, self.xpick_rect()));
                 v.push((XCUR, self.xcur_rect()));
             }
+            TAB_GFX if self.gfx_view == 2 => {
+                v.push((TEXBACK, self.texback_rect()));
+                v.push((RESTART, self.uirestart_rect()));
+                for i in 0..8 {
+                    v.push((UIFONT0 + i as u32, self.uifont_rect(i)));
+                    v.push((UITINT0 + i as u32, self.uitint_rect(i)));
+                }
+                for i in 0..4 {
+                    v.push((UITR0 + i as u32, self.uirow_rect(0, i)));
+                    v.push((UITS0 + i as u32, self.uirow_rect(1, i)));
+                }
+                v.push((UISKY, self.uibtn_rect(0)));
+                v.push((UICUR, self.uibtn_rect(1)));
+                v.push((UITHEME, self.uibtn_rect(2)));
+            }
             TAB_GFX if self.gfx_view == 1 => {
                 v.push((TEXBACK, self.texback_rect()));
                 v.push((RBXREPORT, self.texrep_rect()));
                 if self.tex_warn().is_some() {
                     v.push((TEXFIX, self.texfix_rect()));
+                } else if self.tex_stale {
+                    v.push((RESTART, self.texfix_rect()));
                 }
                 if let Some((imgs, snds, _)) = &self.tex_scan {
                     if !imgs.is_empty() || !snds.is_empty() {
@@ -782,13 +846,14 @@ impl App {
                     v.push((RM0 + i as u32, self.rrow_rect(2, i)));
                     v.push((RREN0 + i as u32, self.rrow_rect(3, i)));
                 }
-                for (i, id) in [RGRASS, RSKY, RLOD, RDPI, RLIGHT, RFS].iter().enumerate() {
+                for (i, id) in GFX_CHECKS.iter().enumerate() {
                     v.push((*id, self.rchk_rect(i)));
                 }
                 v.push((RPOTATO, self.rbtn_rect(0)));
                 v.push((RRESET, self.rbtn_rect(1)));
                 v.push((RESTART, self.rbtn_rect(2)));
                 v.push((TEXOPEN, self.texopen_rect()));
+                v.push((UIOPEN, self.uiopen_rect()));
             }
             TAB_AI if self.ai_view == 1 => {
                 for i in 0..ai::PROVIDERS.len() {
@@ -1168,6 +1233,93 @@ impl App {
                 self.tex_rescan();
             }
             TEXBACK => self.gfx_view = 0,
+            UIOPEN => {
+                self.gfx_view = 2;
+                self.ui_msg.clear();
+                self.tint_msg.clear();
+                self.load_ui_fonts();
+            }
+            UIFONT0..=367 => {
+                self.font_click((id - UIFONT0) as usize);
+            }
+            UITINT0..=377 => {
+                self.tint_click((id - UITINT0) as usize);
+            }
+            UITR0..=383 => {
+                let v = (id - UITR0) as usize;
+                self.settings.set_x("ui_transp", if v == 0 { "" } else { ["", "1", "2", "3"][v] });
+                self.gbs_msg = self.sync_gbs();
+            }
+            UITS0..=387 => {
+                let v = (id - UITS0) as usize;
+                self.settings.set_x("ui_text", if v == 0 { "" } else { ["", "1", "2", "3"][v] });
+                self.gbs_msg = self.sync_gbs();
+            }
+            UISKY => {
+                // своё фото — небом: страница текстур, цель «Небо», сразу выбор файла
+                self.gfx_view = 1;
+                self.tex_target = "sky";
+                self.tex_msg.clear();
+                self.tex_rescan();
+                self.tex_click(7);
+            }
+            UICUR => {
+                self.tab = TAB_XHAIR;
+                self.xh_msg = "Выбери прицел или «Картинка…» (своё фото), потом «Курсором в Roblox» — и он станет курсором в игре.".into();
+                self.place_edit();
+            }
+            UITHEME => {
+                open_url("https://www.roblox.com/my/account#!/info");
+                self.ui_msg = "Открыл настройки аккаунта Roblox: там «Тема» — тёмная, светлая или как в Windows. Это бесплатно и официально.".into();
+            }
+            RMOTION => {
+                let on = !self.settings.xon("motion");
+                self.settings.set_x("motion", if on { "1" } else { "" });
+                let m = self.sync_gbs();
+                self.gfx_note(m);
+            }
+            RWINOPT => {
+                if self.settings.xon("winopt") {
+                    boost::win_opt_restore(self.settings.x("winopt_prev"));
+                    self.settings.set_x("winopt", "");
+                    self.settings.set_x("winopt_prev", "");
+                    self.gfx_note("Оптимизация оконных игр — как было.".into());
+                } else {
+                    let prev = boost::win_opt_on();
+                    self.settings.set_x("winopt", "1");
+                    self.settings.set_x("winopt_prev", &prev);
+                    self.gfx_note("✓ Оптимизация оконных игр Windows включена — меньше задержка в окне и без рамки. Перезапусти Roblox.".into());
+                }
+            }
+            RFSO => {
+                let on = !self.settings.xon("fso");
+                let n = boost::set_fso_off(on, &game::roblox_exes(self.game.roblox_exe.as_deref()));
+                self.settings.set_x("fso", if on { "1" } else { "" });
+                self.gfx_note(if !on {
+                    "«Оптимизация во весь экран» для Roblox — снова как в Windows.".into()
+                } else if n > 0 {
+                    "✓ Для Roblox выключена «оптимизация во весь экран» (как в Свойствах → Совместимость). Лучше вместе с «Настоящий полный экран». Перезапусти Roblox.".into()
+                } else {
+                    "Roblox не найден на этом ПК — поставлю, когда он появится.".into()
+                });
+            }
+            RMOUSE => {
+                if self.settings.xon("mouse") {
+                    boost::mouse_restore(self.settings.x("mouse_prev"));
+                    self.settings.set_x("mouse", "");
+                    self.settings.set_x("mouse_prev", "");
+                    self.gfx_note("Мышь — как было (повышенная точность указателя Windows вернулась).".into());
+                } else {
+                    let prev = boost::mouse_precise_on();
+                    if prev.is_empty() {
+                        self.gfx_note("Windows не дала поменять настройку мыши.".into());
+                    } else {
+                        self.settings.set_x("mouse", "1");
+                        self.settings.set_x("mouse_prev", &prev);
+                        self.rbx_status = "✓ Мышь без ускорения: одинаковое движение — одинаковый поворот, прицел точнее. Работает сразу.".into();
+                    }
+                }
+            }
             TEXTRY => {
                 self.tex_msg = if boost::roblox_running() {
                     "Сначала закрой Roblox полностью (или красная кнопка «Перезапустить Roblox» на «Графике»), потом нажми «Проверить» ещё раз — открытый Roblox держит старые текстуры.".into()
@@ -1610,11 +1762,32 @@ impl App {
             self.settings.tex.clear();
             self.tex_msg.clear();
         }
+        // оформление Roblox и доп. настройки графики
+        rbxui::restore_font();
+        rbxui::restore_tint();
+        for k in ["ui_font", "ui_tint", "ui_transp", "ui_text", "motion"] {
+            self.settings.set_x(k, "");
+        }
+        self.ui_msg.clear();
+        self.tint_msg.clear();
+        let gbs_ok = self.gbs_want().is_empty() || rbxset::sync_props(&self.gbs_want()).is_ok();
+        if self.settings.xon("winopt") {
+            boost::win_opt_restore(self.settings.x("winopt_prev"));
+        }
+        if self.settings.xon("fso") {
+            boost::set_fso_off(false, &game::roblox_exes(None));
+        }
+        if self.settings.xon("mouse") {
+            boost::mouse_restore(self.settings.x("mouse_prev"));
+        }
+        for k in ["winopt", "winopt_prev", "fso", "mouse", "mouse_prev"] {
+            self.settings.set_x(k, "");
+        }
         self.settings.rbx = game::Rbx::default();
         self.write_rbx(false);
         self.refresh_rbx_live();
         self.apply_color();
-        self.boost_msg = if cap_ok {
+        self.boost_msg = if cap_ok && gbs_ok {
             "✓ Всё вернул как было — Windows и Roblox как до программы.".into()
         } else {
             "✓ Всё вернул; лимит FPS верну, когда закроешь Roblox.".into()
@@ -1711,10 +1884,159 @@ impl App {
                 }
             }
         }
+        // настройки самого Roblox (меньше движения, меню) — пока он закрыт
+        if !self.gbs_want().is_empty() {
+            let _ = rbxset::sync_props(&self.gbs_want());
+        }
+        if self.settings.xon("fso") {
+            boost::set_fso_off(true, &game::roblox_exes(None));
+        }
+        // шрифт и значки: Roblox обновился (новая папка) — поставить снова
+        let font = self.settings.x("ui_font").to_string();
+        let tint = self.settings.x("ui_tint").to_string();
+        if !font.is_empty() || !tint.is_empty() {
+            std::thread::spawn(move || reapply_ui(&font, &tint));
+        }
         // свои текстуры: Roblox обновился — поставить снова (в фоне, чтобы окно не подвисало)
         if !self.settings.tex.is_empty() {
             let tex = self.settings.tex.clone();
             std::thread::spawn(move || reapply_tex(&tex));
+        }
+    }
+
+
+    // ---------- оформление Roblox ----------
+    /// Настройки самого Roblox, которые мы ведём: (тип, имя, значение; None — вернуть как было).
+    fn gbs_want(&self) -> Vec<(&'static str, &'static str, Option<String>)> {
+        let st = &self.settings;
+        let tr = match st.x("ui_transp") {
+            "1" => Some("1"),
+            "2" => Some("0.5"),
+            "3" => Some("0"),
+            _ => None,
+        };
+        let ts = match st.x("ui_text") {
+            "1" => Some("1"),
+            "2" => Some("2"),
+            "3" => Some("4"),
+            _ => None,
+        };
+        let mut v: Vec<(&'static str, &'static str, Option<String>)> = vec![
+            ("bool", "ReducedMotion", st.xon("motion").then(|| "true".to_string())),
+            ("float", "PreferredTransparency", tr.map(String::from)),
+            ("token", "PreferredTextSize", ts.map(String::from)),
+        ];
+        v.retain(|(_, n, val)| val.is_some() || rbxset::prop_changed(n));
+        v
+    }
+
+    /// Записать настройки Roblox сейчас (если Roblox закрыт). Возвращает сообщение.
+    fn sync_gbs(&mut self) -> String {
+        let want = self.gbs_want();
+        if want.is_empty() {
+            return "✓ Как в самом Roblox.".into();
+        }
+        match rbxset::sync_props(&want) {
+            Ok(_) => "✓ Записал в настройки Roblox — увидишь при следующем запуске Roblox.".into(),
+            Err(e) => e,
+        }
+    }
+
+    /// Шрифты Roblox для предпросмотра на кнопках (Windows грузит их только для этой программы).
+    unsafe fn load_ui_fonts(&mut self) {
+        for f in self.ui_fonts.drain(..) {
+            if !f.is_null() {
+                DeleteObject(f);
+            }
+        }
+        for (id, _, _, _, face) in rbxui::FONT_PRESETS.iter() {
+            let mut h: HFONT = null_mut();
+            if let Some(path) = rbxui::font_file(id) {
+                let w = wide(&path.to_string_lossy());
+                if AddFontResourceExW(w.as_ptr(), FR_PRIVATE, std::ptr::null()) > 0 {
+                    let px = if *id == "pixel" { self.s(9) } else { self.s(15) };
+                    h = font(px, FW_NORMAL as i32, false, face);
+                }
+            }
+            self.ui_fonts.push(h);
+        }
+    }
+
+    unsafe fn font_click(&mut self, i: usize) {
+        if i == 0 {
+            rbxui::restore_font();
+            self.settings.set_x("ui_font", "");
+            self.ui_msg = "✓ Шрифт Roblox — снова родной (перезапусти Roblox).".into();
+            return;
+        }
+        let src = if i <= rbxui::FONT_PRESETS.len() {
+            rbxui::FONT_PRESETS[i - 1].0.to_string()
+        } else {
+            match xhair::pick_file(self.hwnd, "Шрифты (TTF, OTF)\0*.ttf;*.otf\0Все файлы\0*.*\0\0", "Свой шрифт для Roblox") {
+                Some(p) => p,
+                None => return,
+            }
+        };
+        self.ui_msg = match rbxui::apply_font(&src) {
+            Ok(_) => {
+                self.settings.set_x("ui_font", &src);
+                format!("✓ Шрифт Roblox → «{}». {}", rbxui::font_name(&src), self.restart_hint())
+            }
+            Err(e) => format!("Не получилось: {e}"),
+        };
+    }
+
+    unsafe fn tint_click(&mut self, i: usize) {
+        if self.ui_busy {
+            return;
+        }
+        if i == 0 {
+            rbxui::restore_tint();
+            self.settings.set_x("ui_tint", "");
+            self.tint_msg = "✓ Значки Roblox — снова родные (перезапусти Roblox).".into();
+            return;
+        }
+        let Some(t) = rbxui::TINTS.get(i - 1) else { return };
+        let id = t.0.to_string();
+        self.tint_msg = format!("Перекрашиваю значки Roblox: {}…", t.1);
+        self.ui_busy = true;
+        let hwnd = self.hwnd as isize;
+        std::thread::spawn(move || {
+            let res = rbxui::apply_tint(&id);
+            if let Ok(mut d) = UI_DONE.lock() {
+                *d = Some((id, res));
+            }
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_APP_UI, 0, 0);
+            }
+        });
+    }
+
+    fn on_ui_done(&mut self) {
+        self.ui_busy = false;
+        let Some((id, res)) = UI_DONE.lock().ok().and_then(|mut d| d.take()) else { return };
+        self.tint_msg = match res {
+            Ok(n) => {
+                self.settings.set_x("ui_tint", &id);
+                self.save();
+                format!("✓ Значки Roblox → {} ({n} картинок). {}", rbxui::tint_name(&id), self.restart_hint())
+            }
+            Err(e) => format!("Не получилось: {e}"),
+        };
+    }
+
+    /// Сообщение на «Графике» на ~10 секунд (поверх состояния Roblox).
+    fn gfx_note(&mut self, m: String) {
+        self.restart_msg = m;
+        self.msg_until = self.ticks + 100;
+    }
+
+    /// Хвост сообщения: что сделать, чтобы увидеть изменения.
+    fn restart_hint(&self) -> &'static str {
+        if boost::roblox_running() {
+            "Roblox открыт — он увидит это только после перезапуска: кнопка «↻ Перезапустить Roblox»."
+        } else {
+            "Заходи в Roblox — уже стоит."
         }
     }
 
@@ -1858,7 +2180,7 @@ impl App {
                 let tail = if failed.iter().any(|r| game::is_xbox(r)) {
                     "Но твой Roblox из Microsoft Store/Xbox (C:\\XboxGames) Windows не дала изменить — запускай Roblox кнопкой «Проверить в Crossroads» (она открывает обычный Roblox, где всё стоит)."
                 } else if boost::roblox_running() {
-                    "Перезапусти Roblox (красная кнопка на «Графике») — и будет в игре."
+                    "Roblox открыт — он читает файлы только при запуске, поэтому покажет это после перезапуска (красная кнопка справа)."
                 } else {
                     "Заходи в игру — уже стоит."
                 };
@@ -1867,6 +2189,7 @@ impl App {
             }
             Err(e) => format!("Не получилось: {e}"),
         };
+        self.tex_stale = rbxtex::stale_in_running();
         if sound {
             self.snd_msg = msg;
         } else {
@@ -2074,8 +2397,13 @@ impl App {
         let cap = if self.settings.fps_cap { Some(self.fps_cap_value()) } else { None };
         let cursor = if self.settings.rbx_cursor { self.cursor_image() } else { None };
         let tex = self.settings.tex.clone();
+        let gbs = self.gbs_want();
+        let font = self.settings.x("ui_font").to_string();
+        let tint = self.settings.x("ui_tint").to_string();
         std::thread::spawn(move || {
             let msg = boost::restart_roblox(game::installed_exe(), |exe| {
+                let _ = rbxset::sync_props(&gbs);
+                reapply_ui(&font, &tint);
                 game::apply(&rbx, exe);
                 if let Some(c) = cap {
                     let _ = rbxset::set_fps_cap(c);
@@ -2780,13 +3108,18 @@ impl App {
                 self.option(hdc, id0 + i as u32, &self.rrow_rect(row as i32, i), o, *cur as usize == i, f.small);
             }
         }
-        let checks: [(u32, &str, bool); 6] = [
+        let st = &self.settings;
+        let checks: [(u32, &str, bool); 10] = [
             (RGRASS, "Без травы", r.no_grass),
             (RSKY, "Серое небо", r.gray_sky),
             (RLOD, "Простые модели (FPS)", r.low_detail),
             (RDPI, "Без масштаба Windows (FPS)", r.no_dpi),
             (RLIGHT, "Заморозить освещение (FPS)", r.pause_light),
             (RFS, "Настоящий полный экран (Alt+Enter)", r.exclusive_fs),
+            (RMOTION, "Меньше движения и тряски камеры", st.xon("motion")),
+            (RFSO, "Без «оптимизации во весь экран»", st.xon("fso")),
+            (RWINOPT, "Оптимизация оконных игр (Windows)", st.xon("winopt")),
+            (RMOUSE, "Мышь без ускорения (точнее прицел)", st.xon("mouse")),
         ];
         for (i, (id, t, on)) in checks.iter().enumerate() {
             self.checkbox(hdc, *id, &self.rchk_rect(i), t, *on);
@@ -2808,14 +3141,24 @@ impl App {
         } else {
             (self.rbx_status.clone(), INK2())
         };
-        text(hdc, &st, &self.row(450, 36), f.small, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        text(hdc, &st, &self.row(500, 34), f.small, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
 
-        // ----- свои текстуры и звуки (отдельная страница) -----
-        self.label(hdc, "ТЕКСТУРЫ И ЗВУКИ ROBLOX · ФАЙЛЫ НА ТВОЁМ ПК, НЕ ОВЕРЛЕЙ", 494);
+        // ----- свои текстуры, звуки и оформление (отдельные страницы) -----
+        self.label(hdc, "ТЕКСТУРЫ, ЗВУКИ И ОФОРМЛЕНИЕ ROBLOX · ФАЙЛЫ НА ТВОЁМ ПК, БЕЗ БАНА", 540);
         self.action_btn(hdc, TEXOPEN, &self.texopen_rect(), "Текстуры и звуки  →", false);
+        self.action_btn(hdc, UIOPEN, &self.uiopen_rect(), "Оформление Roblox  →", false);
         let n = self.settings.tex.len();
-        let sum = if n == 0 {
-            "Пластик, шипы, небо и звуки персонажа — с проверкой в Crossroads.".to_string()
+        let mut ui: Vec<String> = Vec::new();
+        if !self.settings.x("ui_font").is_empty() {
+            ui.push(format!("шрифт {}", rbxui::font_name(self.settings.x("ui_font"))));
+        }
+        if !self.settings.x("ui_tint").is_empty() {
+            ui.push(format!("значки {}", rbxui::tint_name(self.settings.x("ui_tint")).to_lowercase()));
+        }
+        let sum = if n == 0 && ui.is_empty() {
+            "Пластик, небо, звуки; шрифт и цвет значков Roblox, меню. Видишь только ты.".to_string()
+        } else if n == 0 {
+            format!("Сейчас: {}", ui.join(" · "))
         } else {
             let list: Vec<String> = self
                 .settings
@@ -2826,17 +3169,99 @@ impl App {
                     format!("{} → {what}", Self::tex_name(id))
                 })
                 .collect();
-            format!("Сейчас: {}", list.join(" · "))
+            let mut all = list;
+            all.extend(ui);
+            format!("Сейчас: {}", all.join(" · "))
         };
-        let o = self.texopen_rect();
-        let sr = rect(o.right + self.s(14) + self.s(5 * 46), o.top - self.s(2), self.cr(), o.bottom + self.s(2));
+        let o = self.uiopen_rect();
+        let sr = rect(o.right + self.s(12), o.top - self.s(3), self.cr(), o.bottom + self.s(3));
         text(hdc, &sum, &sr, f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+
+    /// Страница «Оформление Roblox» (на вкладке «Графика»).
+    unsafe fn draw_ui_page(&self, hdc: HDC) {
+        let f = &self.fonts;
+        let st = &self.settings;
+        self.label(hdc, "ШРИФТ ROBLOX · МЕНЮ, ЧАТ И ТЕКСТ В ИГРАХ", 96);
+        self.action_btn(hdc, RESTART, &self.uirestart_rect(), self.restart_label(), true);
+        self.action_btn(hdc, TEXBACK, &self.texback_rect(), "← Назад к графике", false);
+        let font = st.x("ui_font");
+        let fcur = if font.is_empty() {
+            0
+        } else {
+            rbxui::FONT_PRESETS.iter().position(|p| p.0 == font).map(|i| i + 1).unwrap_or(7)
+        };
+        for i in 0..8 {
+            let (name, hf) = match i {
+                0 => ("Родной".to_string(), f.small),
+                7 => (if fcur == 7 { format!("Свой ✓") } else { "Свой…".to_string() }, f.small),
+                _ => {
+                    let h = self.ui_fonts.get(i - 1).copied().unwrap_or(null_mut());
+                    (rbxui::FONT_PRESETS[i - 1].1.to_string(), if h.is_null() { f.small } else { h })
+                }
+            };
+            self.option(hdc, UIFONT0 + i as u32, &self.uifont_rect(i), &name, fcur == i, hf);
+        }
+        let (m, c) = self.msg_color(&self.ui_msg, "Весь текст Roblox — этим шрифтом (кнопки сами показывают, как он выглядит). «Свой…» — любой TTF/OTF.");
+        text(hdc, &m, &self.row(172, 34), f.small, c, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+
+        self.label(hdc, "ЦВЕТ ЗНАЧКОВ · МЕНЮ ESC, ВЕРХНЯЯ ПАНЕЛЬ, КНОПКИ ROBLOX", 206);
+        let tint = st.x("ui_tint");
+        let tcur = if tint.is_empty() { 0 } else { rbxui::TINTS.iter().position(|t| t.0 == tint).map(|i| i + 1).unwrap_or(0) };
+        for i in 0..8 {
+            let r = self.uitint_rect(i);
+            let name = if i == 0 { "Родной" } else { rbxui::TINTS[i - 1].1 };
+            self.option(hdc, UITINT0 + i as u32, &r, name, tcur == i, f.small);
+            if i > 0 {
+                let c = rbxui::TINTS[i - 1].2;
+                let sw = rect(r.left + self.s(6), r.bottom - self.s(7), r.right - self.s(6), r.bottom - self.s(3));
+                fill(hdc, &sw, rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
+            }
+        }
+        let (m, c) = self.msg_color(&self.tint_msg, "Белые значки интерфейса Roblox станут цветными. Цветные (Robux и т.п.) не трогаю.");
+        text(hdc, &m, &self.row(264, 34), f.small, c, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+
+        self.label(hdc, "МЕНЮ ROBLOX · ТО ЖЕ, ЧТО «ESC → НАСТРОЙКИ» В САМОМ ROBLOX", 298);
+        let tr = st.x("ui_transp").parse::<usize>().unwrap_or(0).min(3);
+        let ts = st.x("ui_text").parse::<usize>().unwrap_or(0).min(3);
+        let rows: [(&str, u32, usize, [&str; 4]); 2] = [
+            ("Фон меню", UITR0, tr, ["Как в Roblox", "Прозрачный", "Плотнее", "Сплошной"]),
+            ("Текст меню", UITS0, ts, ["Как в Roblox", "Обычный", "Крупный", "Самый крупный"]),
+        ];
+        for (row, (name, id0, cur, opts)) in rows.iter().enumerate() {
+            let c0 = self.uirow_rect(row as i32, 0);
+            let lr = rect(self.cl(), c0.top, c0.left - self.s(4), c0.bottom);
+            text(hdc, name, &lr, f.body, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            for (i, o) in opts.iter().enumerate() {
+                self.option(hdc, id0 + i as u32, &self.uirow_rect(row as i32, i), o, *cur == i, f.small);
+            }
+        }
+        let (m, c) = self.msg_color(&self.gbs_msg, "Пишу в настройки самого Roblox, пока он закрыт (открыт — поставлю после перезапуска).");
+        text(hdc, &m, &self.row(382, 34), f.small, c, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+
+        self.label(hdc, "СВОИ ФОТО И ТЕМА", 418);
+        self.action_btn(hdc, UISKY, &self.uibtn_rect(0), "Своё фото — небом", false);
+        self.action_btn(hdc, UICUR, &self.uibtn_rect(1), "Своя картинка — курсором", false);
+        self.action_btn(hdc, UITHEME, &self.uibtn_rect(2), "Тёмная/светлая тема ↗", false);
+        let (m, c) = if !self.restart_msg.is_empty() {
+            (self.restart_msg.clone(), if self.restart_msg.starts_with('✓') { GREEN } else { INK2() })
+        } else {
+            self.msg_color(&self.ui_msg_theme(), "")
+        };
+        text(hdc, &m, &self.row(480, 34), f.small, c, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         self.note(
             hdc,
-            "Видишь только ты: программа меняет файлы в папке Roblox на твоём ПК, как моды Bloxstrap. «Вернуть всё как было» вернёт родное.",
-            572,
-            36,
+            "Честно: платные темы, фон и цвета самого приложения Roblox хранятся на серверах Roblox — поменять их можно только взломом клиента, а это бан. \
+             Здесь всё, что можно безопасно: файлы шрифтов, значков, неба и курсора на твоём ПК (как моды Bloxstrap) и настройки, которые есть в самом Roblox. \
+             Видишь только ты. «Вернуть всё как было» на вкладке «FPS» вернёт родное.",
+            520,
+            66,
         );
+    }
+
+    /// Подсказка под кнопками «Свои фото и тема».
+    fn ui_msg_theme(&self) -> String {
+        "Небо — в играх со стандартным небом (Crossroads). Курсор — на вкладке «Прицел». Тема — в настройках аккаунта Roblox.".into()
     }
 
     /// Страница «Текстуры и звуки» (на вкладке «Графика»).
@@ -2870,6 +3295,17 @@ impl App {
             let fr = self.texfix_rect();
             text(hdc, &w, &rect(self.cl(), fr.top, fr.left - self.s(8), fr.bottom), f.small, RED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             self.action_btn(hdc, TEXFIX, &fr, "Включить текстуры (Сред)", true);
+        } else if self.tex_stale {
+            let fr = self.texfix_rect();
+            text(
+                hdc,
+                "Roblox открыт со СТАРЫМИ файлами — он читает их только при запуске. Перезапусти:",
+                &rect(self.cl(), fr.top, fr.left - self.s(8), fr.bottom),
+                f.small,
+                RED,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            self.action_btn(hdc, RESTART, &fr, self.restart_label(), true);
         } else {
             let hint = rbxtex::target(self.tex_target).map(|t| t.hint).unwrap_or("");
             if !hint.is_empty() {
@@ -2925,9 +3361,9 @@ impl App {
         text(hdc, &sm, &self.row(470, 34), f.small, sc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         self.note(
             hdc,
-            "Честно: с ПК Roblox берёт только стандартное небо, пластик, шипы и звуки персонажа. Металл, дерево, бетон, а также своё небо и звуки игры \
-             он качает со своих серверов — их не меняет ни эта программа, ни Bloxstrap. В Warfare Tycoon, MWT, Ground War почти всё своё — там разницы не будет. \
-             Видно в классических играх вроде Crossroads. Это файлы на твоём ПК, не мод клиента — бана нет.",
+            "Честно: с ПК Roblox берёт только стандартное небо, пластик (Plastic, не SmoothPlastic), шипы и звуки персонажа; узор смешивается с цветом детали. \
+             Металл, дерево, бетон, своё небо и звуки игры он качает со своих серверов — их не меняет ни эта программа, ни Bloxstrap (в Warfare Tycoon, MWT почти всё своё). \
+             Roblox читает файлы только при запуске: сменил узор — перезапусти Roblox. Проверяй в Crossroads. Бана нет.",
             512,
             72,
         );
@@ -2940,6 +3376,8 @@ impl App {
             Some("Графика «Мин» (или «Максимум FPS») — на минимуме Roblox вообще не рисует текстуры!".into())
         } else if self.settings.rbx.quality == 0 && (1..=3).contains(&q) {
             Some(format!("В Roblox графика {q} из 10 — на такой Roblox не рисует текстуры материалов!"))
+        } else if self.settings.rbx.quality == 0 && q == 0 {
+            Some("Графика Roblox на «Авто» — Roblox может сам поставить минимум, и текстур не будет.".into())
         } else {
             None
         }
@@ -2965,6 +3403,9 @@ impl App {
 
     /// Картинки страницы текстур и полоски-примера на «Графике».
     unsafe fn draw_tex_images(&self, px: &mut Px) {
+        if self.gfx_view == 2 {
+            return;
+        }
         if self.gfx_view == 1 {
             if self.tex_scan.as_ref().map(|(i, _, _)| i.is_empty()).unwrap_or(true) {
                 return;
@@ -2976,15 +3417,6 @@ impl App {
                     if let Some(img) = self.tile(&k, side) {
                         px.image(&img, ir.left, ir.top, false);
                     }
-                }
-            }
-        } else {
-            // полоска узоров рядом с кнопкой — сразу видно, что это
-            let o = self.texopen_rect();
-            let side = self.s(40);
-            for (k, (p, _)) in rbxtex::PRESETS.iter().take(5).enumerate() {
-                if let Some(img) = self.tile(&format!("p:{p}"), side) {
-                    px.image(&img, o.right + self.s(14) + k as i32 * self.s(46), o.top + self.s(3), false);
                 }
             }
         }
@@ -3784,6 +4216,7 @@ impl App {
             TAB_CLICKER => self.draw_clicker(hdc, &hk),
             TAB_ZOOM => self.draw_zoom(hdc),
             TAB_GFX if self.gfx_view == 1 => self.draw_tex_page(hdc),
+            TAB_GFX if self.gfx_view == 2 => self.draw_ui_page(hdc),
             TAB_GFX => self.draw_gfx(hdc),
             TAB_BOOST => self.draw_boost(hdc),
             TAB_XHAIR => self.draw_xhair(hdc),
@@ -3870,6 +4303,16 @@ impl App {
     }
 }
 
+/// Поставить заново шрифт и цвет значков, если Roblox обновился (новая папка версии без них).
+fn reapply_ui(font: &str, tint: &str) {
+    if !font.is_empty() && rbxui::font_missing() {
+        let _ = rbxui::apply_font(font);
+    }
+    if !tint.is_empty() && rbxui::tint_missing() {
+        let _ = rbxui::apply_tint(tint);
+    }
+}
+
 /// Поставить заново свои текстуры, которые Roblox сбросил обновлением.
 fn reapply_tex(tex: &[(String, String)]) {
     for (m, src) in tex {
@@ -3901,6 +4344,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if wp as u32 != SIZE_MINIMIZED {
                 a.update_size();
             }
+            0
+        }
+        WM_APP_UI => {
+            a.on_ui_done();
+            a.invalidate();
             0
         }
         WM_APP_TEX => {
@@ -4067,6 +4515,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.white_fix_tick();
                     if a.ticks % 20 == 7 {
                         a.smart_tick();
+                    }
+                    if a.ticks % 20 == 11 && a.tab == TAB_GFX && a.gfx_view >= 1 {
+                        let st = rbxtex::stale_in_running();
+                        if st != a.tex_stale {
+                            a.tex_stale = st;
+                            a.invalidate();
+                        }
                     }
                     a.update_xhair();
                     if a.ticks % 10 == 5 {
@@ -4415,6 +4870,12 @@ fn main() {
             gfx_view: 0,
             tex_scan: None,
             tiles: RefCell::new(Vec::new()),
+            tex_stale: false,
+            ui_msg: String::new(),
+            tint_msg: String::new(),
+            gbs_msg: String::new(),
+            ui_busy: false,
+            ui_fonts: Vec::new(),
         });
         APP.store(Box::into_raw(boxed), Relaxed);
         let a = app().unwrap();

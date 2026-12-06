@@ -56,6 +56,26 @@ pub struct Settings {
     pub rbx_cursor: bool,
     /// свои текстуры материалов Roblox: (папка материала, узор или путь к картинке)
     pub tex: Vec<(String, String)>,
+    /// прочие настройки (в файле — строки x_ключ=значение): оформление Roblox, доп. графика,
+    /// прежние значения Windows для «Вернуть всё как было»
+    pub extra: Vec<(String, String)>,
+}
+
+impl Settings {
+    /// Значение доп. настройки ("" — не задано).
+    pub fn x(&self, k: &str) -> &str {
+        self.extra.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str()).unwrap_or("")
+    }
+    pub fn xon(&self, k: &str) -> bool {
+        self.x(k) == "1"
+    }
+    /// Задать доп. настройку ("" — убрать).
+    pub fn set_x(&mut self, k: &str, v: &str) {
+        self.extra.retain(|(a, _)| a != k);
+        if !v.is_empty() {
+            self.extra.push((k.to_string(), v.to_string()));
+        }
+    }
 }
 
 fn path() -> Option<PathBuf> {
@@ -88,6 +108,7 @@ pub fn load() -> Settings {
         ai_auto: true,
         rbx_cursor: false,
         tex: Vec::new(),
+        extra: Vec::new(),
     };
     let Some(p) = path() else { return s };
     let Ok(text) = std::fs::read_to_string(p) else { return s };
@@ -122,6 +143,12 @@ pub fn load() -> Settings {
         if let Some(i) = k.strip_prefix("ai_key").and_then(|n| n.parse::<usize>().ok()) {
             if i < 5 {
                 s.ai_keys[i] = v.to_string();
+            }
+            continue;
+        }
+        if let Some(m) = k.strip_prefix("x_") {
+            if !m.is_empty() && !v.is_empty() {
+                s.extra.push((m.to_string(), v.to_string()));
             }
             continue;
         }
@@ -268,6 +295,9 @@ pub fn save(s: &Settings) {
     }
     for (m, src) in &s.tex {
         text += &format!("tex_{m}={src}\r\n");
+    }
+    for (k, v) in &s.extra {
+        text += &format!("x_{k}={v}\r\n");
     }
     let _ = std::fs::write(p, text);
 }

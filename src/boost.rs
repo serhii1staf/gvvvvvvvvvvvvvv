@@ -688,3 +688,149 @@ pub fn kick_redraw(h: HWND) {
         );
     }
 }
+
+// ---------------- когда запущен Roblox (чтобы понять, видит ли он новые файлы) ----------------
+
+/// Время запуска самого старого открытого Roblox (None — Roblox не запущен).
+/// Roblox читает текстуры и звуки один раз при старте — всё, что записано позже, он увидит
+/// только после перезапуска.
+pub fn roblox_started() -> Option<std::time::SystemTime> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let mut best: Option<std::time::SystemTime> = None;
+    for (pid, name) in processes() {
+        if !ROBLOX_EXES.contains(&name.as_str()) {
+            continue;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                continue;
+            }
+            let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+            if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
+                let v = ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64;
+                if v > 116_444_736_000_000_000 {
+                    let t = std::time::UNIX_EPOCH + Duration::from_nanos((v - 116_444_736_000_000_000) * 100);
+                    if best.map_or(true, |b| t < b) {
+                        best = Some(t);
+                    }
+                }
+            }
+            CloseHandle(h);
+        }
+    }
+    best
+}
+
+// ---------------- доп. настройки Windows для игр (всё в реестре текущего пользователя) ----------------
+
+const DX_GLOBAL: &str = "DirectXUserGlobalSettings";
+const SWAP_KEY: &str = "SwapEffectUpgradeEnable";
+
+/// «Оптимизация оконных игр» (Windows 11: Параметры → Дисплей → Графика → Доп. параметры).
+/// Меньше задержка и выше FPS в оконном/безрамочном режиме. Возвращает, как было ("-" — не задано).
+pub fn win_opt_on() -> String {
+    let cur = reg_get_sz(GPU_KEY, DX_GLOBAL);
+    let mut parts: Vec<String> = cur
+        .as_deref()
+        .unwrap_or("")
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.starts_with(SWAP_KEY))
+        .collect();
+    parts.push(format!("{SWAP_KEY}=1"));
+    let val = parts.join(";") + ";";
+    reg_set_sz(GPU_KEY, DX_GLOBAL, &val);
+    cur.unwrap_or_else(|| "-".into())
+}
+
+pub fn win_opt_restore(prev: &str) {
+    if prev.is_empty() {
+        return;
+    }
+    if prev == "-" {
+        reg_delete(GPU_KEY, DX_GLOBAL);
+    } else {
+        reg_set_sz(GPU_KEY, DX_GLOBAL, prev);
+    }
+}
+
+pub fn win_opt_is_on() -> bool {
+    reg_get_sz(GPU_KEY, DX_GLOBAL).map_or(false, |v| v.contains(&format!("{SWAP_KEY}=1")))
+}
+
+const LAYERS: &str = "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers";
+const FSO: &str = "DISABLEDXMAXIMIZEDWINDOWEDMODE";
+
+/// «Отключить оптимизацию во весь экран» для Roblox (как галочка в Свойствах exe → Совместимость).
+/// Вместе с «Настоящим полным экраном» даёт честный полноэкранный режим. Возвращает, сколько exe.
+pub fn set_fso_off(on: bool, exes: &[PathBuf]) -> usize {
+    let mut n = 0;
+    for exe in exes {
+        let name = exe.to_string_lossy().to_string();
+        let cur = reg_get_sz(LAYERS, &name);
+        let has = cur.as_deref().map_or(false, |c| c.split_whitespace().any(|t| t == FSO));
+        if on {
+            if has {
+                n += 1;
+                continue;
+            }
+            let val = match cur.as_deref().map(str::trim) {
+                Some(c) if !c.is_empty() => {
+                    if c.starts_with('~') {
+                        format!("{c} {FSO}")
+                    } else {
+                        format!("~ {c} {FSO}")
+                    }
+                }
+                _ => format!("~ {FSO}"),
+            };
+            if reg_set_sz(LAYERS, &name, &val) {
+                n += 1;
+            }
+        } else if has {
+            let rest: Vec<&str> = cur.as_deref().unwrap_or("").split_whitespace().filter(|t| *t != FSO).collect();
+            if rest.iter().all(|t| *t == "~") {
+                reg_delete(LAYERS, &name);
+            } else {
+                reg_set_sz(LAYERS, &name, &rest.join(" "));
+            }
+        }
+    }
+    n
+}
+
+/// «Повышенная точность указателя» Windows выключена — мышь без ускорения, прицел точнее.
+/// Возвращает, как было: "порог1,порог2,ускорение".
+pub fn mouse_precise_on() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    let mut cur = [6i32, 10, 1];
+    unsafe {
+        if SystemParametersInfoW(3 /* SPI_GETMOUSE */, 0, cur.as_mut_ptr() as _, 0) == 0 {
+            return String::new();
+        }
+        let mut off = [0i32, 0, 0];
+        SystemParametersInfoW(4 /* SPI_SETMOUSE */, 0, off.as_mut_ptr() as _, 3 /* в профиль + всем окнам */);
+    }
+    format!("{},{},{}", cur[0], cur[1], cur[2])
+}
+
+pub fn mouse_restore(prev: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    let v: Vec<i32> = prev.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    if v.len() != 3 {
+        return;
+    }
+    let mut m = [v[0], v[1], v[2]];
+    unsafe {
+        SystemParametersInfoW(4, 0, m.as_mut_ptr() as _, 3);
+    }
+}
+
+pub fn mouse_accel_on() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    let mut cur = [0i32; 3];
+    unsafe { SystemParametersInfoW(3, 0, cur.as_mut_ptr() as _, 0) != 0 && cur[2] != 0 }
+}

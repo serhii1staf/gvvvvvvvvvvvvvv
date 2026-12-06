@@ -111,7 +111,7 @@ jobs:
           try {
             $rv = (Invoke-RestMethod 'https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer' -TimeoutSec 20).clientVersionUpload
             Add-Type -AssemblyName System.IO.Compression.FileSystem
-            foreach ($pk in @(@('content-textures3.zip', 'PlatformContent\pc\textures'), @('content-sounds.zip', 'content\sounds'))) {
+            foreach ($pk in @(@('content-textures3.zip', 'PlatformContent\pc\textures'), @('content-sounds.zip', 'content\sounds'), @('content-fonts.zip', 'content\fonts'), @('extracontent-luapackages.zip', 'ExtraContent\LuaPackages'))) {
               $zf = Join-Path $env:TEMP $pk[0]
               Invoke-WebRequest "https://setup.rbxcdn.com/$rv-$($pk[0])" -OutFile $zf -TimeoutSec 60
               $za = [IO.Compression.ZipFile]::OpenRead($zf)
@@ -141,6 +141,11 @@ jobs:
           $xdds = Join-Path $xb 'PlatformContent\pc\textures\plastic\diffuse.dds'
           Copy-Item $dds $xdds
           $oofHash = (Get-FileHash $oof).Hash
+          # шрифты и значки интерфейса Roblox (страница «Оформление Roblox»)
+          $famj = Join-Path $rbv 'content\fonts\families\BuilderSans.json'
+          $sprite = Join-Path $rbv 'ExtraContent\LuaPackages\Packages\_Index\FoundationImages\FoundationImages\SpriteSheets\img_set_1x_1.png'
+          $famHash = if (Test-Path $famj) { (Get-FileHash $famj).Hash } else { '' }
+          $spriteHash = if (Test-Path $sprite) { (Get-FileHash $sprite).Hash } else { '' }
           $sky = Join-Path $rbv 'PlatformContent\pc\textures\sky\sky512_bk.tex'
           [IO.File]::WriteAllText($rbjson, '{ "FFlagUserOwnFlag": "True" }')
           # лог Roblox (как его пишет сам Roblox): официальный аккаунт Roblox (id 1) зашёл в Crossroads (place 1818)
@@ -432,7 +437,7 @@ jobs:
             if ($j -notmatch '"DFIntDebugFRMQualityLevelOverride":\s*"1"' -or $j -notmatch 'FIntFRMMaxGrassDistance' -or $j -notmatch 'FFlagUserOwnFlag') {
               Write-Host "::error::Флаги Roblox записаны неправильно"; exit 1
             }
-            ClickApp 535 426                               # «Сбросить»
+            ClickApp 535 478                               # «Сбросить»
             Start-Sleep -Milliseconds 400
             $j = Get-Content $rbjson -Raw
             if ($j -match 'DFIntDebugFRMQualityLevelOverride' -or $j -notmatch 'FFlagUserOwnFlag') {
@@ -440,7 +445,7 @@ jobs:
             }
             Write-Host "::notice::Roblox: флаги из allowlist записываются и сбрасываются, чужие флаги не трогаются"
             ClickApp 302 129                               # цвета «Обычные»
-            ClickApp 367 426                               # «Максимум FPS»
+            ClickApp 367 478                               # «Максимум FPS»
             Start-Sleep -Milliseconds 400
             $j = Get-Content $rbjson -Raw
             if ($j -notmatch 'DFFlagDisableDPIScale' -or $j -notmatch 'DFFlagDebugPauseVoxelizer' -or $j -notmatch 'FFlagUserOwnFlag') {
@@ -448,7 +453,7 @@ jobs:
             }
             Write-Host "::notice::«Максимум FPS»: $($j -replace '\s+', ' ')"
             # текстуры и звуки: страница с предпросмотром, «Пластик» → «Золото», смерть — без звука
-            ClickApp 397 539                               # «Текстуры и звуки →»
+            ClickApp 382 581                               # «Текстуры и звуки →»
             Start-Sleep -Seconds 2                         # поиск файлов Roblox в фоне
             ClickApp 302 141                               # «Пластик»
             ClickApp 389 236                               # плитка «Золото»
@@ -469,7 +474,7 @@ jobs:
             Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$dds`"", 'docs/texture-plastic-gold.png' -Wait
             if (Test-Path $sky) {
               ClickApp 476 141                             # «Небо»
-              ClickApp 649 236                             # плитка «Звёзды» (у неба свои цвета)
+              ClickApp 737 236                             # плитка «Звёзды» (у неба свои цвета, 6-я плитка)
               Start-Sleep -Seconds 4
               Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$sky.autoclicker-orig`"", 'docs/texture-sky-orig.png' -Wait
               Start-Process target\release\AutoClicker.exe -ArgumentList '--dds-png', "`"$sky`"", 'docs/texture-sky-stars.png' -Wait
@@ -494,6 +499,41 @@ jobs:
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             Start-Sleep -Milliseconds 300
             AppShot "docs/screenshot-textures.png"
+            ClickApp 875 104                               # «← Назад к графике»
+            Start-Sleep -Milliseconds 300
+            # доп. графика: «Меньше движения» (Roblox «открыт» — запишется при перезапуске)
+            ClickApp 272 415                               # «Меньше движения и тряски камеры»
+            Start-Sleep -Milliseconds 300
+            # ---- 6а. «Оформление Roblox»: шрифт, цвет значков, меню ----
+            ClickApp 630 581                               # «Оформление Roblox →»
+            Start-Sleep -Seconds 1
+            if (Test-Path $famj) {
+              ClickApp 389 146                             # шрифт «Montserrat»
+              Start-Sleep -Seconds 1
+              $fj = Get-Content $famj -Raw
+              if ($fj -notmatch 'Montserrat-Regular\.ttf' -or -not (Test-Path "$famj.autoclicker-orig")) {
+                Write-Host "::error::Шрифт Roblox не заменён: $($fj -replace '\s+', ' ')"; exit 1
+              }
+              Write-Host "::notice::Шрифт Roblox → Montserrat (BuilderSans.json переписан, оригинал сохранён)"
+            } else { Write-Host "::warning::Нет файлов шрифтов Roblox — проверка шрифта пропущена" }
+            if (Test-Path $sprite) {
+              ClickApp 389 243                             # значки «Голубой»
+              $ok = $false
+              for ($k = 0; $k -lt 40; $k++) {
+                Start-Sleep -Milliseconds 500
+                if ((Test-Path "$sprite.autoclicker-orig") -and (Get-FileHash $sprite).Hash -ne $spriteHash) { $ok = $true; break }
+              }
+              if (-not $ok) { Write-Host "::error::Значки Roblox не перекрашены"; exit 1 }
+              Start-Sleep -Seconds 6
+              Copy-Item "$sprite.autoclicker-orig" docs/ui-icons-orig.png
+              Copy-Item $sprite docs/ui-icons-blue.png
+              Write-Host "::notice::Значки Roblox перекрашены в голубой (оригиналы сохранены)"
+            } else { Write-Host "::warning::Нет картинок значков Roblox — проверка пропущена" }
+            ClickApp 876 331                               # «Фон меню: Сплошной»
+            Start-Sleep -Milliseconds 400
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            Start-Sleep -Milliseconds 300
+            AppShot "docs/screenshot-ui.png"
             ClickApp 875 104                               # «← Назад к графике»
             Start-Sleep -Milliseconds 300
 
@@ -595,6 +635,8 @@ jobs:
             $x = Get-Content $gbs -Raw
             Write-Host "::notice::Лимит FPS после перезапуска: $([regex]::Match($x, 'FramerateCap\">[^<]*').Value)"
             if ($x -notmatch 'FramerateCap">(1[4-9][0-9]|[2-3][0-9][0-9])<') { Write-Host "::error::Лимит FPS в настройках Roblox не снят"; exit 1 }
+            if ($x -notmatch 'PreferredTransparency">0<' -or $x -notmatch 'ReducedMotion">true<') { Write-Host "::error::Настройки меню Roblox не записаны при перезапуске: $x"; exit 1 }
+            Write-Host "::notice::При перезапуске записаны настройки Roblox: фон меню сплошной, меньше движения"
             ClickApp 848 139                               # «Вернуть всё как было»
             Start-Sleep -Seconds 1
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
@@ -616,6 +658,11 @@ jobs:
               Write-Host "::error::«Вернуть всё» не вернул родной звук"; exit 1
             }
             Write-Host "::notice::«Вернуть всё как было»: родная текстура материала на месте"
+            if ($famHash -and ((Get-FileHash $famj).Hash -ne $famHash -or (Test-Path "$famj.autoclicker-orig"))) { Write-Host "::error::«Вернуть всё» не вернул шрифт Roblox"; exit 1 }
+            if ($spriteHash -and ((Get-FileHash $sprite).Hash -ne $spriteHash -or (Test-Path "$sprite.autoclicker-orig"))) { Write-Host "::error::«Вернуть всё» не вернул значки Roblox"; exit 1 }
+            $x = Get-Content $gbs -Raw
+            if ($x -match 'PreferredTransparency' -or $x -match 'ReducedMotion') { Write-Host "::error::«Вернуть всё» не вернул настройки меню Roblox: $x"; exit 1 }
+            Write-Host "::notice::«Вернуть всё как было»: шрифт, значки и настройки меню Roblox — родные"
             # выход из игры в меню Roblox: программа должна понять, что ты уже не в игре
             $cilog = Join-Path $rblogs '0.650.0.6500000_20261205T100000Z_Player_CI000_last.log'
             [IO.File]::AppendAllLines($cilog, [string[]]@("$(Ts 400),0.000000,1a2b,6 [FLog::SingleSurfaceApp] returnToLuaApp: returning to home"))
@@ -624,7 +671,7 @@ jobs:
             if ($r2 -notmatch 'в_игре=false') { Write-Host "::error::Выход из игры не распознан: $(($r2 -replace '\s+', ' ').Substring(0, [Math]::Min(1500, ($r2 -replace '\s+', ' ').Length)))"; exit 1 }
             Write-Host "::notice::Выход из игры (возврат в меню Roblox) распознан"
             Tab 3
-            ClickApp 535 426                               # «Сбросить»
+            ClickApp 535 478                               # «Сбросить»
             Tab 0
             Stop-Process -Id $rbp.Id -Force -ErrorAction SilentlyContinue
             "ok=1" >> $env:GITHUB_OUTPUT

@@ -612,6 +612,18 @@ pub fn report() -> String {
         crate::rbxset::saved_quality().map_or("не знаю".to_string(), |q| if q == 0 { "авто".into() } else { format!("{q} из 10") }),
         crate::rbxtex::diag()
     );
+    let _ = writeln!(o, "\r\nОформление Roblox (шрифт, значки):\r{}", crate::rbxui::diag());
+    let props: Vec<String> = ["FramerateCap", "SavedQualityLevel", "GraphicsQualityLevel", "ReducedMotion", "PreferredTransparency", "PreferredTextSize"]
+        .iter()
+        .map(|k| format!("{k}={}", crate::rbxset::prop_now(k).unwrap_or_else(|| "-".into())))
+        .collect();
+    let _ = writeln!(o, "Настройки самого Roblox (GlobalBasicSettings): {}\r", props.join(", "));
+    let _ = writeln!(
+        o,
+        "Windows: оптимизация оконных игр {}, ускорение мыши {}\r",
+        if crate::boost::win_opt_is_on() { "вкл" } else { "выкл" },
+        if crate::boost::mouse_accel_on() { "вкл" } else { "выкл" }
+    );
     let _ = writeln!(o, "\r\nПроцессы Roblox / лаунчеров:\r");
     let procs = crate::boost::roblox_launches();
     if procs.is_empty() {
