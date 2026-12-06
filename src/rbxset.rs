@@ -45,6 +45,21 @@ fn settings_files() -> Vec<PathBuf> {
     out
 }
 
+/// Графика в настройках самого Roblox (Esc → Настройки): 0 — авто, 1..10 — деления.
+pub fn saved_quality() -> Option<u32> {
+    const Q: &str = "name=\"SavedQualityLevel\">";
+    for f in settings_files() {
+        let Ok(text) = std::fs::read_to_string(&f) else { continue };
+        if let Some(i) = text.find(Q) {
+            let v: String = text[i + Q.len()..].chars().take_while(|c| *c != '<').collect();
+            if let Ok(n) = v.trim().parse::<u32>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
 const KEY: &str = "name=\"FramerateCap\">";
 
 fn read_cap(text: &str) -> Option<i32> {

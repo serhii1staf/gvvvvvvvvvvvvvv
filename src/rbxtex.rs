@@ -53,7 +53,7 @@ pub const TARGETS: &[Target] = &[
     Target {
         id: "plastic",
         name: "Пластик",
-        hint: "Самый частый материал Roblox: блоки, стены, машины и оружие из пластика во всех играх.",
+        hint: "Материал Plastic (зернистый): блоки, стены, оружие из него. SmoothPlastic (гладкий) не меняется — у него нет текстуры.",
         files: &["PlatformContent\\pc\\textures\\plastic\\diffuse.dds"],
         kind: Kind::Dds,
     },
@@ -67,7 +67,7 @@ pub const TARGETS: &[Target] = &[
     Target {
         id: "sky",
         name: "Небо",
-        hint: "Небо по умолчанию — в играх, где автор не поставил своё небо.",
+        hint: "Стандартное небо — в играх без своего неба (например, Crossroads). Проще всего проверить на нём.",
         files: &[
             "PlatformContent\\pc\\textures\\sky\\sky512_bk.tex",
             "PlatformContent\\pc\\textures\\sky\\sky512_dn.tex",
@@ -149,13 +149,21 @@ pub fn available(t: &Target, roots: &[PathBuf]) -> bool {
 }
 
 /// Подпись в заголовке DDS (поле «reserved»), чтобы узнавать свои файлы.
-const SIG: &[u8; 4] = b"ACLK";
+const SIG: &[u8; 4] = b"ACL2";
+/// Подпись файлов 2.9.0–2.9.1 (картинка растягивалась на весь столбик) — такие ставим заново.
+const OLD_SIG: &[u8; 4] = b"ACLK";
+
+fn has_old_sig(p: &Path) -> bool {
+    use std::io::Read;
+    let mut b = [0u8; 36];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b[0..4] == b"DDS " && &b[32..36] == OLD_SIG
+}
 
 /// Это наш файл (а не родной Roblox)? Наш DDS — по подписи; любой — если совпадает с копией
 /// в папке модов лаунчера (лаунчер сам кладёт её в новую версию Roblox).
 fn is_ours(p: &Path, rel: &str) -> bool {
     let Ok(b) = std::fs::read(p) else { return false };
-    if b.len() >= 36 && &b[0..4] == b"DDS " && &b[32..36] == SIG {
+    if b.len() >= 36 && &b[0..4] == b"DDS " && (&b[32..36] == SIG || &b[32..36] == OLD_SIG) {
         return true;
     }
     crate::game::mod_dirs().iter().any(|md| {
@@ -170,7 +178,7 @@ pub fn missing(id: &str) -> bool {
     roots().iter().any(|r| {
         t.files.iter().any(|f| {
             let p = r.join(f);
-            p.is_file() && !orig_of(&p).exists() && !is_ours(&p, f)
+            p.is_file() && ((!orig_of(&p).exists() && !is_ours(&p, f)) || has_old_sig(&p))
         })
     })
 }
@@ -301,6 +309,12 @@ fn png_full(img: &Img) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// DDS-файл → PNG (верхний уровень), для проверки в CI.
+pub fn dds_png(path: &str) -> Option<Vec<u8>> {
+    let img = decode_dds(&std::fs::read(path).ok()?)?;
+    png_full(&img)
+}
+
 /// Тишина: WAV 0,2 с (Roblox узнаёт формат по содержимому файла).
 fn silent_wav() -> Vec<u8> {
     let n: u32 = 4410;
@@ -345,6 +359,54 @@ pub fn restore(id: &str) {
             }
         }
     }
+}
+
+/// Для отчёта: что лежит в каждой версии Roblox (родное / наше / сохранён ли оригинал).
+pub fn diag() -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    let roots = roots();
+    if roots.is_empty() {
+        let _ = writeln!(o, "  версий Roblox не найдено\r");
+    }
+    for r in &roots {
+        let _ = writeln!(o, "  {}\r", r.display());
+        if let Ok(j) = std::fs::read_to_string(r.join("ClientSettings").join("ClientAppSettings.json")) {
+            let pick: Vec<String> = ["DFIntDebugFRMQualityLevelOverride", "DFIntTextureQualityOverride"]
+                .iter()
+                .filter_map(|k| {
+                    let i = j.find(k)? + k.len();
+                    let v: String = j[i..].chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+                    Some(format!("{k}={v}"))
+                })
+                .collect();
+            let _ = writeln!(o, "    флаги графики: {}\r", if pick.is_empty() { "нет".to_string() } else { pick.join(", ") });
+        }
+        for t in TARGETS {
+            for f in t.files.iter().take(1) {
+                let p = r.join(f);
+                if !p.is_file() {
+                    continue;
+                }
+                let b = std::fs::read(&p).unwrap_or_default();
+                let head = if b.len() >= 128 && &b[0..4] == b"DDS " {
+                    format!("DDS {}×{} {}", u32_at(&b, 16), u32_at(&b, 12), String::from_utf8_lossy(&b[84..88]))
+                } else {
+                    String::from_utf8_lossy(&b[..b.len().min(4)]).to_string()
+                };
+                let ours = is_ours(&p, f);
+                let _ = writeln!(
+                    o,
+                    "    {}: {} КБ, {head}, {}, оригинал сохранён: {}\r",
+                    t.name,
+                    b.len() / 1024,
+                    if ours { "НАШ файл" } else { "родной Roblox" },
+                    orig_of(&p).exists()
+                );
+            }
+        }
+    }
+    o
 }
 
 pub fn restore_all() {
@@ -605,7 +667,24 @@ fn build_dds(orig: &[u8], img: &Img) -> Result<Vec<u8>, String> {
     hdr[84..88].copy_from_slice(if d.bc1 { b"DXT1" } else { b"DXT5" });
     put(&mut hdr, 108, 0x1000 | if d.mips > 1 { 0x400008 } else { 0 });
     out.extend_from_slice(&hdr);
-    let base = cover(img, d.w as i32, d.h as i32);
+    // У нового Roblox текстура пластика — столбик из 16 квадратов 128×128 (для «плитки Ванга»).
+    // Растягивать картинку на весь столбик нельзя — кладём её целиком в каждый квадрат.
+    let (w, h) = (d.w as i32, d.h as i32);
+    let base = if h > w && h % w == 0 {
+        let sq = cover(img, w, w);
+        Img { w, h, px: (0..h / w).flat_map(|_| sq.px.iter().copied()).collect() }
+    } else if w > h && w % h == 0 {
+        let sq = cover(img, h, h);
+        let mut px = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for _ in 0..w / h {
+                px.extend_from_slice(&sq.px[(y * h) as usize..((y + 1) * h) as usize]);
+            }
+        }
+        Img { w, h, px }
+    } else {
+        cover(img, w, h)
+    };
     for m in 0..d.mips {
         let (mw, mh) = ((d.w >> m).max(1) as i32, (d.h >> m).max(1) as i32);
         let lvl = if m == 0 { base.clone() } else { cover(&base, mw, mh) };
