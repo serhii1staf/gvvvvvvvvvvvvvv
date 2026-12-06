@@ -452,6 +452,17 @@ jobs:
             ClickApp 387 139                               # подтверждение
             Start-Sleep -Seconds 4
             $rbp.Refresh()
+            if (-not $rbp.HasExited) {
+              # диагностика: что на переднем плане и как выглядит окно
+              $fg = [W]::GetForegroundWindow()
+              $fp = (Get-Process | Where-Object { $_.MainWindowHandle -eq $fg } | Select-Object -First 1).ProcessName
+              Write-Host "::warning::Перезапуск с первого раза не сработал (на переднем плане: $fp; наше окно: $($fg -eq $h)) — пробую ещё раз"
+              AppShot "docs/screenshot-restart-try1.png"
+              ClickApp 387 139
+              ClickApp 387 139
+              Start-Sleep -Seconds 4
+              $rbp.Refresh()
+            }
             if (-not $rbp.HasExited) { Write-Host "::error::«Перезапустить Roblox» не закрыл Roblox"; exit 1 }
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-restart.png"

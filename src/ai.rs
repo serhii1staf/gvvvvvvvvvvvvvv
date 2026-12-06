@@ -509,21 +509,33 @@ fn url_encode(s: &str) -> String {
 }
 
 /// Нарисовать картинку по описанию (бесплатно, Pollinations) и сохранить в %APPDATA%\AutoClicker.
+/// Бесплатный сервер без ключа пускает примерно раз в 15 секунд и иногда занят — поэтому до 4 попыток.
 fn draw_now(prompt: &str) -> Result<String, String> {
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() % 100000).unwrap_or(1);
-    let url = format!(
-        "https://image.pollinations.ai/prompt/{}?width=512&height=512&nologo=true&seed={seed}",
-        url_encode(prompt.trim())
-    );
-    let Some((code, bytes)) = request("GET", &url, &[], None, 90000) else {
-        return Err("нет связи с сервером картинок".into());
+    let enc = url_encode(prompt.trim());
+    let tries = [
+        (0u64, format!("https://image.pollinations.ai/prompt/{enc}?width=512&height=512&nologo=true&seed={seed}")),
+        (6, format!("https://image.pollinations.ai/prompt/{enc}?width=512&height=512&model=flux&seed={seed}")),
+        (16, format!("https://image.pollinations.ai/prompt/{enc}?width=512&height=512&model=turbo&seed={}", seed + 1)),
+        (20, format!("https://image.pollinations.ai/prompt/{enc}")),
+    ];
+    let mut last = String::from("нет связи с сервером картинок");
+    let mut got: Option<Vec<u8>> = None;
+    for (wait, url) in tries {
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        match request("GET", &url, &[], None, 90000) {
+            Some((200, bytes)) if bytes.len() >= 1000 && crate::rbxinfo::decode_image(&bytes).is_some() => {
+                got = Some(bytes);
+                break;
+            }
+            Some((200, _)) => last = "пришла не картинка".into(),
+            Some((code, _)) => last = format!("сервер картинок занят ({code})"),
+            None => {}
+        }
+    }
+    let Some(bytes) = got else {
+        return Err(format!("{last} — попробуй ещё раз через минуту"));
     };
-    if code != 200 || bytes.len() < 1000 {
-        return Err(format!("сервер картинок не ответил ({code})"));
-    }
-    if crate::rbxinfo::decode_image(&bytes).is_none() {
-        return Err("пришла не картинка".into());
-    }
     let dir = std::path::PathBuf::from(std::env::var_os("APPDATA").ok_or("нет APPDATA")?).join("AutoClicker");
     let _ = std::fs::create_dir_all(&dir);
     let ext = if bytes.starts_with(&[0x89, b'P']) { "png" } else { "jpg" };
@@ -533,7 +545,7 @@ fn draw_now(prompt: &str) -> Result<String, String> {
 }
 
 pub fn draw(prompt: String) {
-    push(Role::Note, "Рисую картинку… (10–40 секунд)");
+    push(Role::Note, "Рисую картинку… (обычно 10–40 секунд, если сервер занят — до пары минут)");
     let _ = std::thread::Builder::new().name("ai-draw".into()).spawn(move || {
         let r = draw_now(&prompt);
         if let Ok(mut d) = DRAWN.lock() {
