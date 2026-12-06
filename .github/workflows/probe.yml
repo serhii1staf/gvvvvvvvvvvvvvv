@@ -13,28 +13,11 @@ jobs:
           v=$(curl -s https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer | jq -r .clientVersionUpload)
           curl -s "https://setup.rbxcdn.com/$v-rbxPkgManifest.txt" -o man.txt
           echo "::notice::manifest: $(grep -i zip man.txt | tr '\r\n' '  ')"
-          for p in extracontent-luapackages.zip content-sounds.zip; do curl -s -o $p "https://setup.rbxcdn.com/$v-$p"; done
-          cat > p.py <<'EOF'
-          import zipfile, re, sys
-          def note(s): print("::notice::" + s.replace("\n"," ").replace("\r"," ")[:3900])
-          z = zipfile.ZipFile("extracontent-luapackages.zip")
-          names = z.namelist()
-          m = [n + "=" + str(z.getinfo(n).file_size) for n in names if "spritesheet" in n.lower()]
-          note("sprites %d: " % len(m) + " ".join(m)[:3700])
-          pngs = [n for n in names if n.lower().endswith(".png")]
-          note("luapackages png %d, first: " % len(pngs) + " ".join(pngs[:30]))
-          for zn in ["extracontent-luapackages.zip"]:
-              z = zipfile.ZipFile(zn)
-              for n in z.namelist():
-                  if not n.endswith(".lua") and not n.endswith(".luau"): continue
-                  t = z.read(n).decode("utf8","replace")
-                  if "action_jump" in t or "oof.ogg" in t or "uuhhh" in t:
-                      i = max(t.find("Died"), 0)
-                      note(zn + " " + n + ": " + " | ".join(re.findall(r'rbxasset://sounds/[A-Za-z0-9_./]+', t))[:1500] + " || " + t[i:i+300])
-                  if "img_set_1x" in t and ("FoundationImages" in n or "UIBlox" in n) and n.count("/")<9 and "sp" not in globals():
-                      globals()["sp"]=1; note("sprite ref " + n + ": " + t[:600])
-          z = zipfile.ZipFile("content-sounds.zip")
-          note("sounds: " + " ".join(z.namelist()))
-          EOF
-          python3 p.py
+          curl -s -o app.zip "https://setup.rbxcdn.com/$v-RobloxApp.zip"
+          unzip -o -q app.zip RobloxPlayerBeta.exe
+          echo "::notice::sounds: $(strings -n 6 RobloxPlayerBeta.exe | grep -o 'rbxasset://sounds/[A-Za-z0-9_./-]*' | sort -u | tr '\n' ' ')"
+          echo "::notice::sounds16: $(strings -el -n 6 RobloxPlayerBeta.exe | grep -o 'sounds/[A-Za-z0-9_./-]*' | sort -u | tr '\n' ' ' | cut -c1-2000)"
+          echo "::notice::died: $(strings -n 6 RobloxPlayerBeta.exe | grep -i -o '.\{0,120\}uuhhh.\{0,60\}\|.\{0,100\}oof\.ogg.\{0,60\}' | head -5 | tr '\n' ' ')"
+          echo "::notice::fonts: $(strings -n 6 RobloxPlayerBeta.exe | grep -o 'rbxasset://fonts/[A-Za-z0-9_./-]*' | sort -u | tr '\n' ' ' | cut -c1-2000)"
+          echo "::notice::plastic: $(strings -n 6 RobloxPlayerBeta.exe | grep -i 'plastic' | sort -u | head -40 | tr '\n' ' ' | cut -c1-3000)"
           true
