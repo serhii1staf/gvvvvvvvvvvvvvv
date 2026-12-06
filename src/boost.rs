@@ -352,6 +352,45 @@ fn shell_open(target: &str) -> bool {
     }
 }
 
+/// id сервера (gameId=<guid>) из командной строки Roblox, если запускали «на конкретный сервер».
+fn job_id(cmd: &str) -> Option<String> {
+    let low = cmd.to_lowercase();
+    for key in ["gameid%3d", "gameid=", "gameinstanceid%3d", "gameinstanceid="] {
+        if let Some(i) = low.find(key) {
+            let g: String = low[i + key.len()..].chars().take_while(|c| c.is_ascii_hexdigit() || *c == '-').collect();
+            if g.len() == 36 {
+                return Some(g);
+            }
+        }
+    }
+    None
+}
+
+/// Запущенные Roblox (и лаунчеры вроде Bloxstrap): имя процесса, placeId и id сервера из командной строки.
+/// Саму командную строку наружу не отдаём — в ней билет входа.
+pub fn roblox_launches() -> Vec<(String, Option<u64>, Option<String>)> {
+    let mut v = Vec::new();
+    for (pid, name) in processes() {
+        let interesting = ROBLOX_EXES.contains(&name.as_str()) || name.contains("roblox") || name.contains("strap");
+        if !interesting {
+            continue;
+        }
+        let (mut place, mut job) = (None, None);
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !h.is_null() {
+                if let Some(c) = command_line(h) {
+                    place = place_id(&c);
+                    job = job_id(&c);
+                }
+                CloseHandle(h);
+            }
+        }
+        v.push((name, place, job));
+    }
+    v
+}
+
 pub fn roblox_running() -> bool {
     processes().iter().any(|(_, e)| ROBLOX_EXES.contains(&e.as_str()))
 }

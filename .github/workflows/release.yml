@@ -460,6 +460,12 @@ jobs:
             Start-Sleep -Milliseconds 300
 
             Alive "прицел «Выкл»"
+            Start-Process target\release\AutoClicker.exe -ArgumentList '--rbx-report', 'rbx-report.txt' -Wait
+            if (Test-Path rbx-report.txt) {
+              $rr = Get-Content rbx-report.txt -Raw
+              Write-Host "::notice::Отчёт Roblox: $(($rr -replace '\s+', ' ').Substring(0, [Math]::Min(900, ($rr -replace '\s+', ' ').Length)))"
+              if ($rr -notmatch 'Joining game: [1-9]') { Write-Host "::error::Отчёт не нашёл вход в игру в тестовом логе"; exit 1 }
+            } else { Write-Host "::error::Отчёт Roblox не записан"; exit 1 }
             # ---- 7. вкладка «FPS»: ускорение и перезапуск Roblox ----
             Tab 4
             Start-Sleep -Milliseconds 2500                 # ускорение пересчитывается раз в 2 с
