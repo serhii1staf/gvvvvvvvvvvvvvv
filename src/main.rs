@@ -2971,7 +2971,7 @@ impl App {
             let on = i == pi;
             let has = i == 0 || !self.settings.ai_keys[i].trim().is_empty();
             let t = format!("{}{}", if has && i != 0 { "✓ " } else { "" }, pr.name);
-            self.option(hdc, AI_PROV0 + i as u32, &r, "", on, f.body);
+            self.option(hdc, AI_PROV0 + i as u32, &r, " ", on, f.body);
             let half = (r.bottom - r.top) / 2;
             let r1 = rect(r.left + self.s(6), r.top + self.s(3), r.right - self.s(6), r.top + half + self.s(3));
             let r2 = rect(r.left + self.s(6), r.top + half - self.s(1), r.right - self.s(6), r.bottom - self.s(3));
@@ -2979,7 +2979,6 @@ impl App {
             text(hdc, &t, &r1, f.body, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             text(hdc, pr.sub, &r2, f.small, if on { SEL_TEXT() } else { INK2() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
-        trace("set: providers");
         let ir = rect(self.cl(), self.s(168), self.cr(), self.s(204));
         text(hdc, p.info, &ir, f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
 
@@ -2993,7 +2992,6 @@ impl App {
             self.option(hdc, AI_PASTE, &self.ai_paste_rect(), "Вставить", false, f.body);
             self.action_btn(hdc, AI_GETKEY, &self.ai_getkey_rect(), &format!("Получить ключ {} ↗", p.name), self.settings.ai_keys[pi].trim().is_empty());
         }
-        trace("set: step2");
         let testing = ai::TESTING.load(Relaxed);
         self.action_btn(hdc, AI_TEST, &self.ai_test_rect(), if testing { "Проверяю…" } else { "✔ Проверить" }, pi != 0 && !self.settings.ai_keys[pi].trim().is_empty());
         let t = ai::TEST.lock().map(|t| t.clone()).unwrap_or_default();
@@ -3008,9 +3006,7 @@ impl App {
         } else {
             (t, INK2())
         };
-        trace(&format!("set: test text {tt:?}"));
         text(hdc, &tt, &tr, f.small, tc, DT_LEFT | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
-        trace("set: test drawn");
 
         if pi == 0 {
             self.label(hdc, "ШАГ 3 — МОДЕЛЬ: ВЫБИРАЕТСЯ САМА", 330);
@@ -3059,7 +3055,6 @@ impl App {
             "ИИ сам включает функции программы (только безопасные, всё можно вернуть на вкладке «FPS»)",
             self.settings.ai_auto,
         );
-        trace("set: back");
         self.action_btn(hdc, AI_BACK, &self.ai_back_rect(), "← Готово, к чату", true);
         let nr = rect(self.ai_back_rect().right + self.s(14), self.s(524), self.cr(), self.s(570));
         text(
