@@ -25,11 +25,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Пауза «кнопка отпущена» в игровом режиме: от 1 кадра (60 FPS = 16,7 мс) с запасом.
-const GAME_GAP_MIN_MS: u64 = 20;
-const GAME_GAP_MAX_MS: u64 = 40;
+pub(crate) const GAME_GAP_MIN_MS: u64 = 20;
+pub(crate) const GAME_GAP_MAX_MS: u64 = 40;
 /// «Турбо»: пауза 8 мс — до ~60 кликов в секунду. Игра с FPS 120+ видит каждый клик,
 /// при 60 FPS часть кликов может склеиться (это предел самой игры, не автокликера).
-const TURBO_GAP_MS: u64 = 8;
+pub(crate) const TURBO_GAP_MS: u64 = 8;
 
 /// Метка наших собственных кликов (dwExtraInfo). Окно и хук игнорируют такие события.
 pub const MAGIC: usize = 0x4143_4C4B; // "ACLK"
@@ -243,7 +243,7 @@ fn send(inputs: &[INPUT]) {
 }
 
 /// Обычный клик: нажать + отпустить.
-fn click(button: u8) {
+pub(crate) fn click(button: u8) {
     let (d, u) = flags_for(button);
     send(&[mouse(d), mouse(u)]);
 }
@@ -256,7 +256,7 @@ fn reclick(button: u8) {
 }
 
 /// Сдвиг мыши на dx пикселей (туда и сразу обратно — на глаз не видно, прицел не сбивается).
-fn nudge(dx: i32) {
+pub(crate) fn nudge(dx: i32) {
     let mut i = mouse(MOUSEEVENTF_MOVE);
     unsafe {
         i.Anonymous.mi.dx = dx;
@@ -264,7 +264,7 @@ fn nudge(dx: i32) {
     send(&[i]);
 }
 
-fn press(button: u8, down: bool) {
+pub(crate) fn press(button: u8, down: bool) {
     let (d, u) = flags_for(button);
     send(&[mouse(if down { d } else { u })]);
 }

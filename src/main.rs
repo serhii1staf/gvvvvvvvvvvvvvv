@@ -10,6 +10,7 @@ mod game;
 mod gfx;
 mod indicator;
 mod keys;
+mod keyclick;
 mod net;
 mod rbxinfo;
 mod ai;
@@ -74,6 +75,8 @@ const WIN_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 const ID_EDIT: usize = 100;
 const ID_AI_EDIT: usize = 101;
 const ID_AI_KEY: usize = 102;
+/// поля «мс» на странице «Клики на клавишах»: 110..=115
+const ID_KB0: usize = 110;
 const TIMER_UI: usize = 1;
 const TIMER_CAPTURE: usize = 2;
 const TIMER_ZOOM: usize = 3;
@@ -126,6 +129,17 @@ const BGM: u32 = 238;
 const UNDO: u32 = 239;
 /// «Замерить FPS»
 const FPS_TEST: u32 = 460;
+// вкладка «Кликер» → страница «Клики на клавишах»
+const KB_VIEW: u32 = 470;
+const KB_BACK: u32 = 471;
+const KB_ON: u32 = 472;
+const KB_ADD: u32 = 473;
+const KB_KEY0: u32 = 474; // 474..=479 — сменить клавишу
+const KB_BTN0: u32 = 480; // 480..=497 — кнопка мыши (ряд*3 + 0 левая / 1 правая / 2 средняя)
+const KB_DEL0: u32 = 500; // 500..=505 — убрать
+const KB_DEL_END: u32 = KB_DEL0 + keyclick::MAX as u32 - 1;
+const KB_KEY_END: u32 = KB_KEY0 + keyclick::MAX as u32 - 1;
+const KB_BTN_END: u32 = KB_BTN0 + 3 * keyclick::MAX as u32 - 1;
 const THEME: u32 = 240;
 const RBXPROF: u32 = 241;
 const RBXGAME: u32 = 242;
@@ -442,6 +456,13 @@ struct App {
     gbs_msg: String,
     ui_busy: bool,
     ui_fonts: Vec<HFONT>,
+    /// вкладка «Кликер»: 0 — главная, 1 — «Клики на клавишах»
+    click_view: u8,
+    /// клики на клавишах: список, поля «мс», сообщение, что показано (для перерисовки)
+    kb: Vec<keyclick::Bind>,
+    kb_edits: [HWND; keyclick::MAX],
+    kb_msg: String,
+    kb_seen: (u32, u64),
 }
 
 static APP: AtomicPtr<App> = AtomicPtr::new(null_mut());
@@ -617,6 +638,37 @@ impl App {
     }
     fn turbo_rect(&self) -> RECT {
         self.r(CX + self.cw() / 2 + 3, 474, self.cw() / 2 - 3, 24)
+    }
+    // страница «Клики на клавишах»
+    fn kb_view_rect(&self) -> RECT {
+        self.r(CX, 552, self.cw(), 36)
+    }
+    fn kb_back_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 170, 88, 170, 28)
+    }
+    fn kb_on_rect(&self) -> RECT {
+        self.r(CX, 126, self.cw(), 24)
+    }
+    fn kb_y(&self, i: usize) -> i32 {
+        204 + i as i32 * 44
+    }
+    fn kb_key_rect(&self, i: usize) -> RECT {
+        self.r(CX, self.kb_y(i), 160, 38)
+    }
+    fn kb_btn_rect(&self, i: usize, b: usize) -> RECT {
+        self.r(CX + 168 + b as i32 * 68, self.kb_y(i), 62, 38)
+    }
+    fn kb_ms_rect(&self, i: usize) -> RECT {
+        self.r(CX + 376, self.kb_y(i), 120, 38)
+    }
+    fn kb_rate_rect(&self, i: usize) -> RECT {
+        self.r(CX + 508, self.kb_y(i), self.cw() - 508 - 50, 38)
+    }
+    fn kb_del_rect(&self, i: usize) -> RECT {
+        self.r(CX + self.cw() - 40, self.kb_y(i), 40, 38)
+    }
+    fn kb_add_rect(&self) -> RECT {
+        self.r(CX, self.kb_y(self.kb.len()), 240, 34)
     }
     // вкладка «Графика»
     fn gcol_rect(&self, i: usize) -> RECT {
@@ -892,7 +944,22 @@ impl App {
             v.push((TAB0 + i as u32, self.tab_rect(i)));
         }
         match self.tab {
+            TAB_CLICKER if self.click_view == 1 => {
+                v.push((KB_BACK, self.kb_back_rect()));
+                v.push((KB_ON, self.kb_on_rect()));
+                for i in 0..self.kb.len() {
+                    v.push((KB_KEY0 + i as u32, self.kb_key_rect(i)));
+                    for b in 0..3 {
+                        v.push((KB_BTN0 + (i * 3 + b) as u32, self.kb_btn_rect(i, b)));
+                    }
+                    v.push((KB_DEL0 + i as u32, self.kb_del_rect(i)));
+                }
+                if self.kb.len() < keyclick::MAX {
+                    v.push((KB_ADD, self.kb_add_rect()));
+                }
+            }
             TAB_CLICKER => {
+                v.push((KB_VIEW, self.kb_view_rect()));
                 for i in 0..CHIPS.len() {
                     v.push((CHIP0 + i as u32, self.chip_rect(i)));
                 }
@@ -1158,7 +1225,30 @@ impl App {
         );
         SendMessageW(self.edit, WM_SETFONT, self.fonts.num as usize, 1);
         SendMessageW(self.edit, EM_SETMARGINS, EC_LEFTMARGIN as usize, 0);
-        ShowWindow(self.edit, if self.tab == TAB_CLICKER { SW_SHOW } else { SW_HIDE });
+        ShowWindow(self.edit, if self.tab == TAB_CLICKER && self.click_view == 0 { SW_SHOW } else { SW_HIDE });
+        for (i, e) in self.kb_edits.iter().enumerate() {
+            if e.is_null() {
+                continue;
+            }
+            if self.tab == TAB_CLICKER && self.click_view == 1 && i < self.kb.len() {
+                let mr = self.kb_ms_rect(i);
+                let eh = self.s(24);
+                SetWindowPos(
+                    *e,
+                    null_mut(),
+                    mr.left + self.s(12),
+                    mr.top + (mr.bottom - mr.top - eh) / 2 + self.s(1),
+                    mr.right - mr.left - self.s(56),
+                    eh,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                SendMessageW(*e, WM_SETFONT, self.fonts.body_b as usize, 1);
+                SendMessageW(*e, EM_SETMARGINS, EC_LEFTMARGIN as usize, 0);
+                ShowWindow(*e, SW_SHOW);
+            } else {
+                ShowWindow(*e, SW_HIDE);
+            }
+        }
         if !self.ai_edit.is_null() {
             let ir = self.ai_input_rect();
             let eh = self.s(24);
@@ -1248,6 +1338,7 @@ impl App {
         match id {
             TAB0..=9 => {
                 self.tab = (id - TAB0) as u8;
+                self.click_view = 0;
                 if self.tab == TAB_REC {
                     self.rec_files = rec::recent(REC_NMAX);
                     self.rec_sel.retain(|p| p.exists());
@@ -1272,6 +1363,60 @@ impl App {
                 } else {
                     self.start_capture();
                     self.cap_target = 0;
+                }
+            }
+            KB_VIEW => {
+                self.click_view = 1;
+                self.kb_msg.clear();
+                self.place_edit();
+            }
+            KB_BACK => {
+                self.click_view = 0;
+                if self.capturing {
+                    self.stop_capture();
+                }
+                self.place_edit();
+            }
+            KB_ON => {
+                let on = !keyclick::ON.load(Relaxed);
+                keyclick::ON.store(on, Relaxed);
+                self.settings.set_x("kb_on", if on { "1" } else { "" });
+                self.kb_msg.clear();
+                self.save();
+            }
+            KB_ADD => {
+                if self.kb.len() < keyclick::MAX {
+                    self.kb.push(keyclick::Bind::new());
+                    self.kb_apply(true);
+                    self.kb_capture(self.kb.len() - 1);
+                }
+            }
+            KB_KEY0..=KB_KEY_END => {
+                let i = (id - KB_KEY0) as usize;
+                if i < self.kb.len() {
+                    if self.capturing && self.cap_target == 10 + i as u8 {
+                        self.stop_capture();
+                    } else {
+                        self.kb_capture(i);
+                    }
+                }
+            }
+            KB_BTN0..=KB_BTN_END => {
+                let i = ((id - KB_BTN0) / 3) as usize;
+                if i < self.kb.len() {
+                    self.kb[i].button = ((id - KB_BTN0) % 3) as u8;
+                    self.kb_apply(false);
+                }
+            }
+            KB_DEL0..=KB_DEL_END => {
+                let i = (id - KB_DEL0) as usize;
+                if i < self.kb.len() {
+                    if self.capturing {
+                        self.stop_capture();
+                    }
+                    self.kb.remove(i);
+                    self.kb_msg.clear();
+                    self.kb_apply(true);
                 }
             }
             TRIG0..=32 => SHARED.trigger.store((id - TRIG0) as u8, Relaxed),
@@ -3103,6 +3248,36 @@ impl App {
                     self.stop_capture(); // Esc — отмена
                     return;
                 }
+                if self.cap_target >= 10 {
+                    // клики на клавишах: клавиатура и боковые кнопки мыши (ЛКМ / ПКМ нельзя)
+                    let i = (self.cap_target - 10) as usize;
+                    if !keys::allowed(vk) {
+                        continue;
+                    }
+                    if i < self.kb.len() {
+                        if self.kb.iter().enumerate().any(|(j, b)| j != i && b.vk == vk) {
+                            self.kb_msg = format!("{} уже назначена — выбери другую клавишу", keys::name(vk));
+                        } else if vk == SHARED.hotkey.load(Relaxed) {
+                            self.kb_msg = format!("{} — это клавиша вкл/выкл кликера, выбери другую", keys::name(vk));
+                        } else {
+                            self.kb[i].vk = vk;
+                            if !keyclick::ON.load(Relaxed) {
+                                keyclick::ON.store(true, Relaxed);
+                                self.settings.set_x("kb_on", "1");
+                            }
+                            let b = self.kb[i];
+                            self.kb_msg = format!(
+                                "✓ Держишь {} — кликает {} каждые {} мс",
+                                keys::name(vk),
+                                keyclick::button_name(b.button),
+                                b.ms
+                            );
+                            self.kb_apply(false);
+                        }
+                    }
+                    self.stop_capture();
+                    return;
+                }
                 if self.cap_target != 0 {
                     // клавиши записи: только клавиатура (кнопки мыши Windows так не ловит)
                     if vk > 6 && keys::allowed(vk) {
@@ -3493,6 +3668,10 @@ impl App {
     }
 
     unsafe fn draw_clicker(&self, hdc: HDC, hk: &str) {
+        if self.click_view == 1 {
+            self.draw_keys(hdc);
+            return;
+        }
         let f = &self.fonts;
         self.label(hdc, "ИНТЕРВАЛ МЕЖДУ КЛИКАМИ", 96);
         let fr = self.field_rect();
@@ -3583,14 +3762,148 @@ impl App {
             self.checkbox(hdc, TURBO, &self.turbo_rect(), "Турбо: до ~60 кликов в секунду", SHARED.turbo.load(Relaxed));
         }
         let note = if gc {
-            "Игровые клики — нажатие и отпускание с паузой, как живой палец: Roblox их точно видит (обычно до ~25/с). \
-             «Турбо» — до ~60/с, но игре нужно 120+ FPS, иначе часть кликов склеится. Без игровых кликов 1 мс — до ~1000/с, \
-             для игр это бесполезно. Процессор кликер не грузит."
+            "Игровые клики — нажатие и отпускание с паузой, как живой палец: Roblox их точно видит (до ~25/с; \
+             «Турбо» — до ~60/с, если в игре 120+ FPS). Без них 1 мс — до ~1000/с, но игры столько не принимают."
         } else {
             "Без игровых кликов: 1 мс — до ~1000 кликов в секунду (для кликер-сайтов и программ). \
-             Игры столько не принимают — для Roblox включи «Игровые клики». Процессор кликер не грузит."
+             Игры столько не принимают — для Roblox включи «Игровые клики»."
         };
-        self.note(hdc, note, 504, 64);
+        self.note(hdc, note, 504, 40);
+
+        // ---- клики на клавишах: строка-кнопка на свою страницу ----
+        let kr = self.kb_view_rect();
+        let hov = self.hover == KB_VIEW;
+        card(hdc, &kr, if hov { CARD_HOVER() } else { CARD() }, INK3(), self.s(2));
+        let on = keyclick::ON.load(Relaxed) && self.kb.iter().any(|b| b.vk != 0);
+        let dx = kr.left + self.s(14);
+        disc(hdc, dx + self.s(5), (kr.top + kr.bottom) / 2, self.s(5), if on { GREEN } else { LINE() }, INK2());
+        let t1 = rect(dx + self.s(18), kr.top, dx + self.s(200), kr.bottom);
+        text(hdc, "Клики на клавишах", &t1, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let sum = if self.kb.iter().all(|b| b.vk == 0) {
+            "держишь клавишу — программа кликает мышью сама".to_string()
+        } else {
+            let list = self
+                .kb
+                .iter()
+                .filter(|b| b.vk != 0)
+                .map(|b| format!("{} → {} {} мс", keys::name(b.vk), keyclick::button_name(b.button), b.ms))
+                .collect::<Vec<_>>()
+                .join(",  ");
+            format!("{} · {list}", if on { "вкл" } else { "выкл" })
+        };
+        let t2 = rect(dx + self.s(196), kr.top, kr.right - self.s(120), kr.bottom);
+        text(hdc, &sum, &t2, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let t3 = rect(kr.right - self.s(118), kr.top, kr.right - self.s(14), kr.bottom);
+        text(hdc, "Настроить  ›", &t3, f.body, if hov { INK() } else { INK2() }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    /// Страница «Клики на клавишах»: клавиша → кнопка мыши + задержка в мс.
+    unsafe fn draw_keys(&self, hdc: HDC) {
+        let f = &self.fonts;
+        self.label(hdc, "КЛИКИ НА КЛАВИШАХ", 96);
+        self.option(hdc, KB_BACK, &self.kb_back_rect(), "‹  Назад к кликеру", false, f.small);
+        let on = keyclick::ON.load(Relaxed);
+        self.checkbox(hdc, KB_ON, &self.kb_on_rect(), "Включено: держу клавишу — программа сама кликает мышью", on);
+        self.note(
+            hdc,
+            "Назначь клавиши, которыми пользуешься в игре, и задержку между кликами в мс. Пока держишь клавишу, \
+             программа кликает выбранной кнопкой мыши — самому жать ЛКМ / ПКМ не надо. Сама клавиша работает в игре как обычно.",
+            156,
+            40,
+        );
+        let active = keyclick::ACTIVE.load(Relaxed);
+        let gc = SHARED.game_clicks.load(Relaxed);
+        let cap = if SHARED.turbo.load(Relaxed) { 60.0 } else { 25.0 };
+        for (i, b) in self.kb.iter().enumerate() {
+            let kr = self.kb_key_rect(i);
+            if self.capturing && self.cap_target == 10 + i as u8 {
+                card(hdc, &kr, CARD_HOVER(), RED, self.s(2));
+                text(hdc, "Нажми клавишу…", &kr, f.body_b, RED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                let live = on && b.vk != 0 && b.vk == active;
+                let bg = if self.hover == KB_KEY0 + i as u32 { CARD_HOVER() } else { CARD() };
+                card(hdc, &kr, bg, if live { RED } else { INK() }, self.s(3));
+                if live {
+                    self.glow(&kr, 10, RED, if dark() { 0.3 } else { 0.16 });
+                }
+                let (t, c) = if b.vk == 0 { ("нажми, чтобы задать".to_string(), INK3()) } else { (keys::name(b.vk), INK()) };
+                let fnt = if b.vk == 0 { f.small } else { f.body_b };
+                text(hdc, &t, &kr, fnt, c, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+            for (j, t) in ["ЛКМ", "ПКМ", "СКМ"].iter().enumerate() {
+                self.option(hdc, KB_BTN0 + (i * 3 + j) as u32, &self.kb_btn_rect(i, j), t, b.button == j as u8, f.body);
+            }
+            let mr = self.kb_ms_rect(i);
+            card(hdc, &mr, CARD(), INK(), self.s(3));
+            let unit = rect(mr.right - self.s(40), mr.top, mr.right - self.s(10), mr.bottom);
+            text(hdc, "мс", &unit, f.body_b, INK2(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            let per = 1000.0 / b.ms.max(1) as f64;
+            let rate = if per >= 10.0 { format!("{}", per.round() as u64) } else { format!("{:.1}", per).replace('.', ",") };
+            let info = if gc && per > cap {
+                format!("≈ {rate}/с, игра примет до ~{}", cap as u32)
+            } else {
+                format!("≈ {rate} {} в секунду", if per >= 5.0 || per < 1.0 { "кликов" } else { "клика" })
+            };
+            text(hdc, &info, &self.kb_rate_rect(i), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            self.option(hdc, KB_DEL0 + i as u32, &self.kb_del_rect(i), "×", false, f.body_b);
+        }
+        let n = self.kb.len();
+        if n < keyclick::MAX {
+            let t = if n == 0 { "+  Добавить первую клавишу" } else { "+  Добавить клавишу" };
+            self.action_btn(hdc, KB_ADD, &self.kb_add_rect(), t, n == 0);
+        }
+        let status = if !self.kb_msg.is_empty() {
+            self.kb_msg.clone()
+        } else if n == 0 {
+            "Нажми «Добавить», потом клавишу (или боковую кнопку мыши), выбери кнопку мыши и впиши задержку.".to_string()
+        } else if !on {
+            "Выключено — поставь галочку сверху.".to_string()
+        } else if active != 0 {
+            let c = keyclick::CLICKS.load(Relaxed);
+            format!("Кликает: держишь {} · всего {} {}", keys::name(active), group(c), plural(c, "клик", "клика", "кликов"))
+        } else {
+            "Готово: держи назначенную клавишу в игре — пойдут клики.".to_string()
+        };
+        let sr = self.row(474, 20);
+        let sc = if active != 0 && on { RED } else { INK() };
+        text(hdc, &status, &sr, f.body_b, sc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        self.note(
+            hdc,
+            "Работает в любой игре и программе (кроме окна автокликера), даже когда кликер выключен. \
+             «Только в игре» и пауза, когда виден курсор (вкладка «Где»), действуют и здесь. «Игровые клики» и «Турбо» — \
+             как на главной странице. Кнопку мыши, которую ты держишь сам, программа не трогает.",
+            502,
+            60,
+        );
+    }
+
+    /// Передать список потоку, сохранить; refill — заново заполнить и расставить поля «мс».
+    unsafe fn kb_apply(&mut self, refill: bool) {
+        keyclick::set(&self.kb);
+        let s = keyclick::format(&self.kb);
+        self.settings.set_x("kb", &s);
+        self.save();
+        if refill {
+            self.kb_fill();
+            self.place_edit();
+        }
+    }
+
+    unsafe fn kb_fill(&self) {
+        for (i, e) in self.kb_edits.iter().enumerate() {
+            let v = self.kb.get(i).map(|b| b.ms.to_string()).unwrap_or_default();
+            let w = wide(&v);
+            SetWindowTextW(*e, w.as_ptr());
+        }
+    }
+
+    unsafe fn kb_capture(&mut self, i: usize) {
+        if self.capturing {
+            self.stop_capture();
+        }
+        self.kb_msg.clear();
+        self.start_capture();
+        self.cap_target = 10 + i as u8;
     }
 
     unsafe fn draw_zoom(&self, hdc: HDC) {
@@ -5795,6 +6108,11 @@ impl App {
                     format!("{:.1}", rate).replace('.', ",")
                 )
             }
+        } else if keyclick::ON.load(Relaxed) && self.kb.iter().any(|b| b.vk != 0) {
+            match keyclick::ACTIVE.load(Relaxed) {
+                0 => "Выключено · клики на клавишах готовы".to_string(),
+                vk => format!("Клики на клавише {} · кликает", keys::name(vk)),
+            }
         } else {
             "Выключено".to_string()
         };
@@ -6038,7 +6356,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SHARED.picking.store(false, Relaxed);
                 a.invalidate();
             }
-            if a.capturing && id != KEYBOX && !(REC_HK0..=REC_HK0 + 1).contains(&id) {
+            if a.capturing && id != KEYBOX && !(REC_HK0..=REC_HK0 + 1).contains(&id) && !(KB_KEY0..=KB_KEY_END).contains(&id) {
                 a.stop_capture();
             }
             if id == ED_BAR {
@@ -6055,6 +6373,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_COMMAND => {
             if lo(wp) as usize == ID_AI_KEY && hi(wp) == EN_CHANGE {
                 a.on_key_edit();
+                return 0;
+            }
+            let cid = lo(wp) as usize;
+            if (ID_KB0..ID_KB0 + keyclick::MAX).contains(&cid) {
+                let i = cid - ID_KB0;
+                let code = hi(wp);
+                if code == EN_CHANGE {
+                    let mut buf = [0u16; 16];
+                    let n = GetWindowTextW(a.kb_edits[i], buf.as_mut_ptr(), buf.len() as i32);
+                    let s = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                    if let Ok(v) = s.trim().parse::<u32>() {
+                        let v = v.min(MAX_INTERVAL);
+                        if v >= 1 && i < a.kb.len() && a.kb[i].ms != v {
+                            a.kb[i].ms = v;
+                            a.kb_msg.clear();
+                            a.kb_apply(false);
+                            a.invalidate();
+                        }
+                    }
+                } else if code == EN_KILLFOCUS {
+                    a.kb_fill();
+                }
                 return 0;
             }
             if lo(wp) as usize == ID_EDIT {
@@ -6095,6 +6435,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.ticks = a.ticks.wrapping_add(1);
                     overlay::tick(a.rec_ovl(), rec::elapsed().unwrap_or(0), a.ticks);
                     a.fps_test_tick();
+                    // клики на клавишах: перерисовать, когда клавиша зажата / отпущена (и счётчик на их странице)
+                    let kb_now = (
+                        keyclick::ACTIVE.load(Relaxed),
+                        if a.tab == TAB_CLICKER && a.click_view == 1 { keyclick::CLICKS.load(Relaxed) / 5 } else { 0 },
+                    );
+                    if kb_now != a.kb_seen {
+                        a.kb_seen = kb_now;
+                        a.invalidate();
+                    }
                     // запись: окно игры закрылось — сохраняем; время записи на кнопке — раз в секунду
                     if rec::recording() {
                         rec::poll();
@@ -6458,9 +6807,28 @@ fn main() {
             null_mut(),
         );
         SendMessageW(ai_key_edit, EM_LIMITTEXT, 300, 0);
+        let kb_edits: [HWND; keyclick::MAX] = std::array::from_fn(|i| {
+            let e = CreateWindowExW(
+                0,
+                edit_cls.as_ptr(),
+                null_mut(),
+                WS_CHILD | ES_NUMBER as u32 | ES_AUTOHSCROLL as u32,
+                0,
+                0,
+                10,
+                10,
+                hwnd,
+                (ID_KB0 + i) as _,
+                hinst,
+                null_mut(),
+            );
+            SendMessageW(e, EM_LIMITTEXT, 6, 0);
+            e
+        });
         let kcue = wide("нажми сюда и Ctrl+V — вставь ключ");
         SendMessageW(ai_key_edit, 0x1501 /* EM_SETCUEBANNER */, 1, kcue.as_ptr() as isize);
 
+        let kb_list = keyclick::parse(settings.x("kb"));
         let boxed = Box::new(App {
             hwnd,
             edit,
@@ -6539,6 +6907,11 @@ fn main() {
             ai_max: Cell::new(0),
             ai_view: 0,
             ai_key_edit,
+            click_view: 0,
+            kb: kb_list,
+            kb_edits,
+            kb_msg: String::new(),
+            kb_seen: (0, 0),
             boost_msg: String::new(),
             xh_msg: String::new(),
             tex_target: "plastic",
@@ -6560,6 +6933,9 @@ fn main() {
         a.update_size();
         a.place_edit();
         a.set_edit_value(SHARED.interval_ms.load(Relaxed));
+        keyclick::ON.store(a.settings.xon("kb_on"), Relaxed);
+        keyclick::set(&a.kb);
+        a.kb_fill();
         a.refresh_indicator();
         // своя картинка прицела (если файл пропал — прицел просто не покажется)
         if !a.settings.xh_img.is_empty() {
@@ -6579,6 +6955,7 @@ fn main() {
         SHARED.hwnd.store(hwnd as isize, Relaxed);
         clicker::spawn_hook();
         let worker = clicker::spawn();
+        keyclick::spawn();
 
         SetTimer(hwnd, TIMER_UI, 100, None);
         // запись: события и горячие клавиши F7 (запись) / F8 (скриншот)

@@ -428,6 +428,63 @@ jobs:
             ClickApp 434 171               # вернуть «Круг-прицел»
             Tab 0
             Start-Sleep -Milliseconds 300
+
+            # ---- 5б. клики на клавишах: держу Q -> программа сама кликает ЛКМ (задержка 60 мс) ----
+            try {
+              ClickApp 610 570               # «Клики на клавишах — Настроить»
+              Start-Sleep -Milliseconds 300
+              ClickApp 382 221               # «+ Добавить первую клавишу» -> сразу ждёт клавишу
+              Start-Sleep -Milliseconds 300
+              Press 0x51                     # Q
+              Start-Sleep -Milliseconds 400
+              ClickApp 690 223               # поле «мс» первой клавиши
+              Press 0x23                     # End
+              for ($k = 0; $k -lt 6; $k++) { Press 0x08 }
+              Press 0x36; Press 0x30         # 60
+              Start-Sleep -Milliseconds 300
+              [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+              Start-Sleep -Milliseconds 200
+              AppShot "docs/screenshot-keys.png"
+              $ini = Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw
+              if ($ini -notmatch 'x_kb=81:0:60') { Write-Host "::error::Клики на клавишах: настройка не сохранилась: $((($ini -split "`r?`n") | Where-Object { $_ -like 'x_kb*' }) -join ' ')"; exit 1 }
+              GameFront
+              [W]::SetCursorPos($gcx, $gcy) | Out-Null
+              ClickAt $gcx $gcy              # активировать «игру»
+              Start-Sleep -Milliseconds 300
+              $k0 = GameClicks; $kp0 = GamePolled
+              [W]::keybd_event(0x51, 0, 0, [UIntPtr]::Zero)      # держу Q
+              Start-Sleep -Milliseconds 1500
+              AppShot "docs/screenshot-keys-live.png"
+              [W]::keybd_event(0x51, 0, 2, [UIntPtr]::Zero)      # отпустил
+              Start-Sleep -Milliseconds 400
+              $k1 = GameClicks; $kp1 = GamePolled
+              Start-Sleep -Milliseconds 600
+              $k2 = GameClicks
+              if (([W]::GetAsyncKeyState(1) -band 0x8000) -ne 0) { Write-Host "::error::Клики на клавишах: ЛКМ осталась зажатой"; exit 1 }
+              if (($k1 - $k0) -lt 12) { Write-Host "::error::Клики на клавишах: за 1,5 с держания Q до игры дошло мало кликов: $($k1 - $k0)"; exit 1 }
+              if (($kp1 - $kp0) -lt 10) { Write-Host "::error::Клики на клавишах: опрос раз в кадр заметил мало кликов: $($kp1 - $kp0)"; exit 1 }
+              if ($k2 -ne $k1) { Write-Host "::error::Клики на клавишах: после отпускания Q клики продолжились ($($k2 - $k1))"; exit 1 }
+              Write-Host "::notice::Клики на клавишах: держал Q 1,5 с — до игры дошло $($k1 - $k0) кликов ЛКМ (опрос раз в кадр: $($kp1 - $kp0)), после отпускания — стоп"
+              ClickApp 400 138               # выключить клики на клавишах
+              Start-Sleep -Milliseconds 300
+              GameFront
+              ClickAt $gcx $gcy
+              $k3 = GameClicks
+              [W]::keybd_event(0x51, 0, 0, [UIntPtr]::Zero)
+              Start-Sleep -Milliseconds 800
+              [W]::keybd_event(0x51, 0, 2, [UIntPtr]::Zero)
+              Start-Sleep -Milliseconds 300
+              $k4 = GameClicks
+              if ($k4 -ne $k3) { Write-Host "::error::Клики на клавишах: выключено, а Q всё равно кликает ($($k4 - $k3))"; exit 1 }
+              ClickApp 873 102               # «Назад к кликеру»
+              Start-Sleep -Milliseconds 300
+              [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+              Start-Sleep -Milliseconds 200
+              AppShot "docs/screenshot-clicker-keys.png"
+              Alive "клики на клавишах"
+            } catch {
+              Write-Host "::error::Клики на клавишах: $($_.Exception.Message)"; exit 1
+            }
             Stop-Process -Id $game.Id -Force -ErrorAction SilentlyContinue
 
             # ---- 6. вкладка «Графика»: индикатор игры, цвета, флаги Roblox ----
