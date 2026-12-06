@@ -162,6 +162,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
                         post(WM_APP_PICKED, 0);
                         return 1;
                     }
+                    crate::rec::mark(crate::rec::MARK_SHOT);
                     let swallow = should_swallow_lmb();
                     SHARED.lmb_swallowed.store(swallow, Relaxed);
                     SHARED.phys_lmb.store(true, Relaxed);
@@ -181,6 +182,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
                     }
                 }
                 WM_RBUTTONDOWN => {
+                    crate::rec::mark(crate::rec::MARK_AIM);
                     SHARED.phys_rmb.store(true, Relaxed);
                     post(WM_APP_RMB, 1);
                 }

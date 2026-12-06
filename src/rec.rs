@@ -72,6 +72,88 @@ static STARTING: AtomicBool = AtomicBool::new(false);
 /// пока запускалась — уже попросили остановить
 static STOP_REQ: AtomicBool = AtomicBool::new(false);
 
+// ---------- отметки для ИИ-монтажа: когда игрок стрелял и целился ----------
+// Время считаем от первого кадра видео (0 — начало ролика). Сам хук мыши только кладёт отметку
+// (try_lock — никогда не ждёт), файл пишется после сохранения записи.
+
+/// ЛКМ в игре (выстрел)
+pub const MARK_SHOT: u8 = 1;
+/// ПКМ в игре (прицеливание / прицел снайперки)
+pub const MARK_AIM: u8 = 2;
+static MARK_T0: Mutex<Option<Instant>> = Mutex::new(None);
+static MARK_HWND: AtomicIsize = AtomicIsize::new(0);
+static MARKS: Mutex<Vec<(f32, u8)>> = Mutex::new(Vec::new());
+
+/// Вызывается из хука мыши: игрок нажал кнопку. Учитываем, только если идёт запись и активно окно игры.
+pub fn mark(kind: u8) {
+    let h = MARK_HWND.load(Relaxed);
+    if h == 0 {
+        return;
+    }
+    let fg = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize;
+    if fg != h {
+        return;
+    }
+    let Ok(t0) = MARK_T0.try_lock() else { return };
+    let Some(t0) = *t0 else { return };
+    if let Ok(mut m) = MARKS.try_lock() {
+        if m.len() < 50_000 {
+            m.push((t0.elapsed().as_secs_f32(), kind));
+        }
+    }
+}
+
+/// Где лежат отметки записи: %APPDATA%\AutoClicker\marks\<имя файла>.txt (рядом с видео ничего лишнего).
+fn marks_path(video: &Path) -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")?;
+    let name = video.file_name()?.to_string_lossy().into_owned();
+    Some(PathBuf::from(base).join("AutoClicker").join("marks").join(format!("{name}.txt")))
+}
+
+fn save_marks(video: &Path, marks: &[(f32, u8)]) {
+    let Some(p) = marks_path(video) else { return };
+    if marks.is_empty() {
+        return;
+    }
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let mut t = String::with_capacity(marks.len() * 10);
+    for (s, k) in marks {
+        t += &format!("{s:.3} {k}\n");
+    }
+    let _ = std::fs::write(p, t);
+}
+
+/// Отметки записи (секунда от начала видео, вид): выстрелы и прицеливания. Пусто — запись старая/без мыши.
+pub fn load_marks(video: &Path) -> Vec<(f64, u8)> {
+    let Some(p) = marks_path(video) else { return Vec::new() };
+    let Ok(t) = std::fs::read_to_string(p) else { return Vec::new() };
+    t.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let s: f64 = it.next()?.parse().ok()?;
+            let k: u8 = it.next()?.parse().ok()?;
+            Some((s, k))
+        })
+        .collect()
+}
+
+/// Перенести отметки в новый файл из кусков записей (обрезка / склейка): (запись, начало, конец) по порядку, секунды.
+pub fn carry_marks(parts: &[(PathBuf, f64, f64)], out: &Path) {
+    let mut v: Vec<(f32, u8)> = Vec::new();
+    let mut off = 0.0;
+    for (p, a, b) in parts {
+        for (t, k) in load_marks(p) {
+            if t >= *a && t < *b {
+                v.push(((off + t - a) as f32, k));
+            }
+        }
+        off += b - a;
+    }
+    save_marks(out, &v);
+}
+
 pub fn set_notify(hwnd: isize) {
     NOTIFY.store(hwnd, Relaxed);
 }
@@ -282,6 +364,14 @@ impl GraphicsCaptureApiHandler for Handler {
                 return Err(msg);
             }
             if self.sh.frames.fetch_add(1, Relaxed) == 0 {
+                // первый кадр видео — от него считаем время отметок (выстрелов)
+                if let Ok(mut m) = MARKS.lock() {
+                    m.clear();
+                }
+                if let Ok(mut t) = MARK_T0.lock() {
+                    *t = Some(Instant::now());
+                }
+                MARK_HWND.store(self.sh.hwnd, Relaxed);
                 push(Event::Started(self.sh.hwnd));
             }
         }
@@ -509,6 +599,11 @@ pub fn stop() {
     }
     let Some(mut s) = SESSION.lock().ok().and_then(|mut g| g.take()) else { return };
     FINISHING.store(true, Relaxed);
+    MARK_HWND.store(0, Relaxed);
+    if let Ok(mut t) = MARK_T0.lock() {
+        *t = None;
+    }
+    let marks = MARKS.lock().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default();
     std::thread::spawn(move || {
         let secs = s.started.elapsed().as_secs();
         s.sh.stop_audio.store(true, Relaxed);
@@ -534,6 +629,7 @@ pub fn stop() {
         } else if let Err(e) = fin {
             Event::Failed(format!("Не получилось дописать файл: {e}"))
         } else {
+            save_marks(&s.path, &marks);
             Event::Saved(s.path.clone(), secs)
         };
         FINISHING.store(false, Relaxed);

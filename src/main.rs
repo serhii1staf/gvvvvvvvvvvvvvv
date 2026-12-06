@@ -215,10 +215,16 @@ const REC_OVL: u32 = 449;
 /// «✨ ИИ-монтаж» в списке записей и в редакторе
 const REC_AIMT: u32 = 450;
 const ED_AIMT: u32 = 428;
+/// «Показать в папке» в редакторе
+const ED_DIR: u32 = 429;
+/// 451..=456 — «папка» на карточке записи: открыть Проводник с выделенным файлом
+const REC_DIR0: u32 = 451;
 /// сколько последних записей показывать
 const REC_NMAX: usize = 6;
 /// плавное появление окна и экран загрузки
 const TIMER_FADE: usize = 4;
+/// плавная смена масштаба окна
+const TIMER_SCALE: usize = 7;
 const SPLASH_MS: f32 = 800.0;
 const FADE_MS: f32 = 360.0;
 /// горячие клавиши записи (RegisterHotKey)
@@ -340,6 +346,23 @@ struct App {
     edit_brush: HBRUSH,
     texture: Vec<u32>,
     tex_size: (i32, i32),
+    /// бумага с запасом под весь экран (растягивание окна её не пересчитывает) и для какого масштаба/темы
+    paper_base: Vec<u32>,
+    paper_dim: (i32, i32),
+    paper_key: (i32, bool),
+    /// буфер кадра окна (DIB) — один на всё время, пересоздаётся только при смене размера
+    back_bmp: HBITMAP,
+    back_bits: *mut core::ffi::c_void,
+    back_size: (i32, i32),
+    /// окно двигают/тянут мышкой (модальный цикл Windows): двигают — не перерисовываем вовсе
+    sizemove: Cell<bool>,
+    sized: Cell<bool>,
+    deferred: Cell<bool>,
+    /// плавная смена масштаба (развернул окно): (с какого, до какого, когда начали)
+    scale_anim: Option<(f32, f32, std::time::Instant)>,
+    dpi_seen: f32,
+    /// раскладка чата ИИ (высоты сообщений) — пересчитывается только когда чат или ширина поменялись
+    ai_layout: RefCell<(u64, Vec<(i32, i32)>, i32)>,
     /// логический размер клиентской области
     lw: i32,
     lh: i32,
@@ -789,19 +812,23 @@ impl App {
         self.r(CX + self.cw() - 220, 116, 220, 46)
     }
     // вкладка «ИИ-помощник»
-    fn ai_chat_rect(&self) -> RECT {
-        self.row(114, 360)
+    /// окно выше обычного — чат ИИ растёт вниз (всё под ним сдвигается)
+    fn ai_dy(&self) -> i32 {
+        (self.lh - H0).max(0)
     }
-    /// панель ИИ-монтажа вверху чата (кадры, шкала, что делает ИИ)
+    fn ai_chat_rect(&self) -> RECT {
+        self.row(114, 360 + self.ai_dy())
+    }
+    /// панель ИИ-монтажа вверху чата (кадры, шкала, к какой модели обращаемся, что она думает)
     fn ai_live_box(&self) -> RECT {
         let cr = self.ai_chat_rect();
-        rect(cr.left + self.s(10), cr.top + self.s(10), cr.right - self.s(10), cr.top + self.s(136))
+        rect(cr.left + self.s(10), cr.top + self.s(10), cr.right - self.s(10), cr.top + self.s(224))
     }
     fn ai_live_prev(&self) -> RECT {
         let b = self.ai_live_box();
-        rect(b.left, b.top, b.left + self.s(224), b.bottom)
+        rect(b.left, b.top, b.left + self.s(300), b.top + self.s(168))
     }
-    /// клетка 4×2 в окне кадров: кадры, которые сейчас смотрит ИИ
+    /// клетка 4×2 в окне кадров: кадры, которые сейчас смотрит ИИ (снизу — полоска «что увидел»)
     fn ai_live_cell(&self, k: usize) -> RECT {
         let p = self.ai_live_prev();
         let g = self.s(4);
@@ -813,22 +840,22 @@ impl App {
         rect(l, t, l + cw, t + ch)
     }
     fn ai_q_rect(&self, i: usize) -> RECT {
-        self.cols(4, i, 482, 30)
+        self.cols(4, i, 482 + self.ai_dy(), 30)
     }
     fn ai_input_rect(&self) -> RECT {
-        self.r(CX, 522, self.cw() - 150, 40)
+        self.r(CX, 522 + self.ai_dy(), self.cw() - 150, 40)
     }
     fn ai_send_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 142, 522, 142, 40)
+        self.r(CX + self.cw() - 142, 522 + self.ai_dy(), 142, 40)
     }
     fn ai_settings_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 250, 572, 250, 36)
+        self.r(CX + self.cw() - 250, 572 + self.ai_dy(), 250, 36)
     }
     fn ai_auto_rect(&self) -> RECT {
         if self.ai_view == 1 {
             self.row(476, 22)
         } else {
-            self.row(614, 22)
+            self.row(614 + self.ai_dy(), 22)
         }
     }
     // «Ключ и модель»
@@ -1010,6 +1037,7 @@ impl App {
             }
             TAB_REC if self.rec_view == 1 => {
                 v.push((ED_BACK, self.ed_back_rect()));
+                v.push((ED_DIR, self.ed_dir_rect()));
                 if self.ed_dur > 0 {
                     v.push((ED_BAR, self.ed_bar_rect()));
                     v.push((ED_PLAY, self.ed_play_rect()));
@@ -1039,6 +1067,7 @@ impl App {
                 v.push((REC_JOIN, self.rec_join_rect()));
                 v.push((REC_AIMT, self.rec_aimt_rect()));
                 for i in 0..self.rec_files.len().min(self.rec_n()) {
+                    v.push((REC_DIR0 + i as u32, self.rec_dir_rect(i)));
                     v.push((REC_SEL0 + i as u32, self.rec_sel_rect(i)));
                     v.push((REC_FILE0 + i as u32, self.rec_file_rect(i)));
                 }
@@ -1206,6 +1235,11 @@ impl App {
     }
 
     fn invalidate(&self) {
+        // окно двигают мышкой — картинка та же, перерисуем, когда отпустят (иначе перетаскивание лагает)
+        if self.sizemove.get() && !self.sized.get() {
+            self.deferred.set(true);
+            return;
+        }
         unsafe {
             InvalidateRect(self.hwnd, null_mut(), 0);
         }
@@ -1218,20 +1252,73 @@ impl App {
         if cr.right <= 0 || cr.bottom <= 0 {
             return; // свёрнуто
         }
-        // окно больше обычного (развёрнуто на весь экран) — всё крупнее, а не пустые поля
+        // окно больше обычного (развёрнуто на весь экран) — всё крупнее, а не пустые поля; шаг 2 % — плавно
         let dpi = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
         let z = (cr.right as f32 / dpi / W0 as f32).min(cr.bottom as f32 / dpi / H0 as f32).clamp(1.0, 2.0);
-        let sc = dpi * (z * 20.0).floor() / 20.0;
-        let changed = (sc - self.scale).abs() > 0.001;
+        let target = dpi * (z * 50.0).floor() / 50.0;
+        let dpi_same = (dpi - self.dpi_seen).abs() < 0.001;
+        self.dpi_seen = dpi;
+        // развернул / прилепил к краю — крупнеет плавно; тянешь мышкой или окно уменьшается — сразу
+        let grow = target - self.scale > 0.06;
+        if grow && dpi_same && !self.sizemove.get() && self.boot.elapsed().as_millis() > 1500 {
+            let from = self.scale;
+            self.scale_anim = Some((from, target, std::time::Instant::now()));
+            SetTimer(self.hwnd, TIMER_SCALE, 15, None);
+            self.apply_scale(from, false);
+        } else {
+            if self.scale_anim.take().is_some() {
+                KillTimer(self.hwnd, TIMER_SCALE);
+            }
+            let live = self.sizemove.get();
+            self.apply_scale(target, !live);
+        }
+    }
+
+    /// Поставить масштаб и пересчитать логический размер. `full` — с пересчётом всего (плеер и т. п.),
+    /// иначе — только шрифты и картинки (на каждом шаге растягивания/анимации).
+    unsafe fn apply_scale(&mut self, sc: f32, full: bool) {
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(self.hwnd, &mut cr);
+        if cr.right <= 0 || cr.bottom <= 0 {
+            return;
+        }
+        let changed = (sc - self.scale).abs() > 0.0001;
         self.scale = sc;
-        self.lw = (cr.right as f32 / self.scale).round() as i32;
-        self.lh = (cr.bottom as f32 / self.scale).round() as i32;
-        if changed {
+        self.lw = (cr.right as f32 / sc).round() as i32;
+        self.lh = (cr.bottom as f32 / sc).round() as i32;
+        if changed && full {
             self.rebuild();
+        } else if changed {
+            self.fonts.delete();
+            self.fonts = Fonts::new(self.scale);
+            self.texture.clear();
+            self.scale_rbx_images();
+            self.place_edit();
+            self.invalidate();
         } else {
             self.place_edit();
             self.invalidate();
         }
+    }
+
+    /// Шаг плавной смены масштаба (~0,22 с, замедление к концу).
+    unsafe fn scale_tick(&mut self) {
+        let Some((a, b, t0)) = self.scale_anim else {
+            KillTimer(self.hwnd, TIMER_SCALE);
+            return;
+        };
+        let t = (t0.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            self.scale_anim = None;
+            KillTimer(self.hwnd, TIMER_SCALE);
+            self.apply_scale(b, true);
+            self.texture.clear();
+            self.invalidate();
+            return;
+        }
+        let e = 1.0 - (1.0 - t).powi(3);
+        let sc = ((a + (b - a) * e) * 100.0).round() / 100.0;
+        self.apply_scale(sc, false);
     }
 
     unsafe fn place_edit(&self) {
@@ -1875,6 +1962,16 @@ impl App {
                 let _ = std::fs::create_dir_all(&d);
                 open_url(&d.to_string_lossy());
             }
+            REC_DIR0..=456 => {
+                if let Some(p) = self.rec_files.get((id - REC_DIR0) as usize).cloned() {
+                    show_in_folder(&p);
+                }
+            }
+            ED_DIR => {
+                if let Some(p) = self.ed_path.clone() {
+                    show_in_folder(&p);
+                }
+            }
             REC_FILE0..=416 => {
                 if let Some(p) = self.rec_files.get((id - REC_FILE0) as usize).cloned() {
                     self.open_editor(p);
@@ -2212,6 +2309,7 @@ impl App {
         // ИИ нарисовал картинку — ставим её прицелом
         let drawn = ai::DRAWN.lock().ok().and_then(|mut d| d.take());
         trace(&format!("on_ai drawn={:?} test={:?}", drawn, ai::TEST.lock().map(|t| t.clone()).unwrap_or_default()));
+        let had_drawn = drawn.is_some();
         if let Some(r) = drawn {
             match r {
                 Ok(path) => match xhair::load_image(&path) {
@@ -2240,10 +2338,13 @@ impl App {
                 Err(e) => ai::push(ai::Role::Note, format!("⚠ Не нарисовалось: {e}")),
             }
         }
+        let mut changed = had_drawn;
         if montage::take_done().is_some() {
             self.rec_files = rec::recent(REC_NMAX);
+            changed = true;
         }
         let mut acts: Vec<String> = ai::ACTIONS.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
+        changed |= !acts.is_empty();
         if let Some(i) = acts.iter().position(|a| a.starts_with("montage:")) {
             let idea = acts.remove(i)[8..].trim().to_string();
             // монтаж безопасен (только новый файл рядом с записями) — делаем сразу
@@ -2280,7 +2381,10 @@ impl App {
                 );
             }
         }
-        self.invalidate();
+        // во время монтажа сообщения приходят часто — перерисовываем, только если это видно
+        if changed || self.tab == TAB_AI || self.tab == TAB_REC {
+            self.invalidate();
+        }
     }
 
     unsafe fn run_ai_action(&mut self, id: &str) {
@@ -3412,26 +3516,40 @@ impl App {
         let (cw, ch) = (cr.right.max(1), cr.bottom.max(1));
 
         if self.texture.is_empty() || self.tex_size != (cw, ch) {
-            self.texture = paper_texture(cw, ch, self.s(HEADER), self.scale);
+            self.texture = self.paper(cw, ch);
             self.tex_size = (cw, ch);
         }
 
-        // буфер — DIB, чтобы поверх GDI рисовать свечения и картинки прямо в пикселях
+        // буфер — DIB, чтобы поверх GDI рисовать свечения и картинки прямо в пикселях; один на всё время
         let mem = CreateCompatibleDC(hdc);
-        let mut bi: BITMAPINFO = std::mem::zeroed();
-        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bi.bmiHeader.biWidth = cw;
-        bi.bmiHeader.biHeight = -ch;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB;
-        let mut bits: *mut core::ffi::c_void = null_mut();
-        let bmp = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if bmp.is_null() || bits.is_null() {
-            DeleteDC(mem);
-            return;
+        if self.back_bmp.is_null() || self.back_bits.is_null() || self.back_size != (cw, ch) {
+            if !self.back_bmp.is_null() {
+                DeleteObject(self.back_bmp);
+                self.back_bmp = null_mut();
+                self.back_bits = null_mut();
+            }
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = cw;
+            bi.bmiHeader.biHeight = -ch;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut core::ffi::c_void = null_mut();
+            let bmp = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp);
+                }
+                DeleteDC(mem);
+                return;
+            }
+            self.back_bmp = bmp;
+            self.back_bits = bits;
+            self.back_size = (cw, ch);
         }
-        let old = SelectObject(mem, bmp);
+        let bits = self.back_bits;
+        let old = SelectObject(mem, self.back_bmp);
         let n = (cw * ch) as usize;
         let buf = std::slice::from_raw_parts_mut(bits as *mut u32, n);
         buf.copy_from_slice(&self.texture[..n]);
@@ -3468,8 +3586,37 @@ impl App {
 
         BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old);
-        DeleteObject(bmp);
         DeleteDC(mem);
+    }
+
+    /// Фон под окно cw×ch: кусок заранее сделанной бумаги (с запасом под весь экран), без пересчёта
+    /// при каждом растягивании. Пока масштаб плавно меняется — бумага от ближайшего шага (0,1).
+    unsafe fn paper(&mut self, cw: i32, ch: i32) -> Vec<u32> {
+        let moving = self.scale_anim.is_some() || (self.sizemove.get() && self.sized.get());
+        let q = if moving { ((self.scale * 10.0).round() * 10.0) as i32 } else { (self.scale * 100.0).round() as i32 };
+        let key = (q, dark());
+        if self.paper_base.is_empty() || self.paper_key != key || self.paper_dim.0 < cw || self.paper_dim.1 < ch {
+            // с запасом: до размера экрана, на котором окно (развернуть — без пересчёта)
+            let mut mw = cw;
+            let mut mh = ch;
+            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+                mw = mw.max(mi.rcWork.right - mi.rcWork.left);
+                mh = mh.max(mi.rcWork.bottom - mi.rcWork.top);
+            }
+            if self.paper_key == key {
+                mw = mw.max(self.paper_dim.0);
+                mh = mh.max(self.paper_dim.1);
+            }
+            let sc = q as f32 / 100.0;
+            self.paper_base = paper_base(mw, mh, (HEADER as f32 * sc).round() as i32, sc);
+            self.paper_dim = (mw, mh);
+            self.paper_key = key;
+        }
+        let sc = q as f32 / 100.0;
+        paper_crop(&self.paper_base, self.paper_dim.0, cw, ch, (HEADER as f32 * sc).round() as i32, sc)
     }
 
     unsafe fn label(&self, hdc: HDC, txt: &str, y: i32) {
@@ -3547,6 +3694,8 @@ impl App {
                     let ins = self.s(2);
                     for (k, (img, _)) in lv.sheet.iter().enumerate().take(8) {
                         let c = self.ai_live_cell(k);
+                        // снизу клетки — полоска с тем, что ИИ увидел
+                        let c = rect(c.left, c.top, c.right, c.bottom - self.s(16));
                         let im = img.fit(c.right - c.left - ins * 2, c.bottom - c.top - ins * 2);
                         if im.w > 0 {
                             px.image(&im, (c.left + c.right - im.w) / 2, (c.top + c.bottom - im.h) / 2, false);
@@ -4788,6 +4937,14 @@ impl App {
         let top = r.top + self.s(4);
         rect(cb.right, top, cb.right + h * 16 / 9, top + h)
     }
+    /// кнопка «папка» справа на карточке записи
+    fn rec_dir_rect(&self, i: usize) -> RECT {
+        let r = self.rec_file_rect(i);
+        rect(r.right - self.s(118), r.top + self.s(6), r.right - self.s(8), r.bottom - self.s(6))
+    }
+    fn ed_dir_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 150 - 8 - 160, 90, 160, 28)
+    }
     /// квадратик «в склейку» слева на карточке записи
     fn rec_sel_rect(&self, i: usize) -> RECT {
         let r = self.rec_file_rect(i);
@@ -5348,7 +5505,7 @@ impl App {
             let th = self.rec_thumb_rect(i);
             fill(hdc, &th, rgb(24, 21, 18));
             let info = thumbs::get(p);
-            let tr = rect(th.right + self.s(10), r.top + self.s(3), r.right - self.s(190), r.top + (r.bottom - r.top) * 11 / 20);
+            let tr = rect(th.right + self.s(10), r.top + self.s(3), r.right - self.s(300), r.top + (r.bottom - r.top) * 11 / 20);
             text(hdc, &rec::file_label(p), &tr, f.body, INK(), DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
             let sub = match &info {
                 Some(i) => {
@@ -5369,8 +5526,16 @@ impl App {
             };
             let sr = rect(tr.left, tr.bottom + self.s(1), tr.right, r.bottom - self.s(2));
             text(hdc, &sub, &sr, f.small, INK3(), DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
-            let ar = rect(r.right - self.s(190), r.top, r.right - self.s(10), r.bottom);
+            let dr = self.rec_dir_rect(i);
+            let ar = rect(r.right - self.s(300), r.top, dr.left - self.s(10), r.bottom);
             text(hdc, "▶ смотреть · ✂ обрезать ›", &ar, f.small, INK2(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            // «папка»: где лежит этот файл
+            let dh = self.hover == REC_DIR0 + i as u32;
+            card(hdc, &dr, if dh { SEL() } else { CARD_HOVER() }, if dh { SEL() } else { LINE() }, 0);
+            let tc = if dh { SEL_TEXT() } else { INK() };
+            let ic = rect(dr.left + self.s(9), dr.top, dr.left + self.s(29), dr.bottom);
+            folder_icon(hdc, &ic, tc, self.scale);
+            text(hdc, "В папке", &rect(ic.right + self.s(6), dr.top, dr.right - self.s(4), dr.bottom), f.small, tc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
     }
 
@@ -5384,6 +5549,15 @@ impl App {
             .unwrap_or_default();
         self.label(hdc, &format!("РЕДАКТОР · {name}"), 96);
         self.option(hdc, ED_BACK, &self.ed_back_rect(), "← К записям", false, f.small);
+        {
+            let dr = self.ed_dir_rect();
+            self.option(hdc, ED_DIR, &dr, "", false, f.small);
+            let dh = self.hover == ED_DIR;
+            let tc = if dh { SEL_TEXT() } else { INK() };
+            let ic = rect(dr.left + self.s(12), dr.top, dr.left + self.s(32), dr.bottom);
+            folder_icon(hdc, &ic, tc, self.scale);
+            text(hdc, "Показать в папке", &rect(ic.right + self.s(6), dr.top, dr.right - self.s(4), dr.bottom), f.small, tc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
         let pr = self.ed_prev_rect();
         fill(hdc, &pr, rgb(16, 14, 12));
         if self.ed_img.is_none() {
@@ -5672,18 +5846,42 @@ impl App {
         let bw = inner * 4 / 5;
         let ip = self.s(10); // поля внутри «пузыря»
         let gap = self.s(8);
-        let mut blocks: Vec<(i32, i32)> = Vec::with_capacity(msgs.len()); // (ширина, высота)
-        let mut total = 0;
-        for m in &msgs {
-            let font = if m.role == ai::Role::Note { f.small } else { f.body };
-            let maxw = if m.role == ai::Role::Note { inner } else { bw - ip * 2 };
-            let one = text_width(hdc, &m.text, font);
-            let w = if m.text.contains('\n') { maxw } else { one.min(maxw) + self.s(2) };
-            let h = self.text_h(hdc, &m.text, font, w);
-            let (bwid, bh) = if m.role == ai::Role::Note { (w, h + self.s(4)) } else { (w + ip * 2, h + ip * 2 - self.s(2)) };
-            blocks.push((bwid, bh));
-            total += bh + gap;
-        }
+        // высоты сообщений меряем только когда чат или ширина поменялись (иначе каждая перерисовка
+        // заново меряет весь чат — окно тормозит, особенно во время монтажа)
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            inner.hash(&mut h);
+            self.scale.to_bits().hash(&mut h);
+            for m in &msgs {
+                (m.role == ai::Role::Note, m.role == ai::Role::User).hash(&mut h);
+                m.text.hash(&mut h);
+            }
+            h.finish()
+        };
+        let cached = {
+            let c = self.ai_layout.borrow();
+            if c.0 == key && c.1.len() == msgs.len() { Some((c.1.clone(), c.2)) } else { None }
+        };
+        let (blocks, total) = match cached {
+            Some(v) => v,
+            None => {
+                let mut blocks: Vec<(i32, i32)> = Vec::with_capacity(msgs.len()); // (ширина, высота)
+                let mut total = 0;
+                for m in &msgs {
+                    let font = if m.role == ai::Role::Note { f.small } else { f.body };
+                    let maxw = if m.role == ai::Role::Note { inner } else { bw - ip * 2 };
+                    let one = text_width(hdc, &m.text, font);
+                    let w = if m.text.contains('\n') { maxw } else { one.min(maxw) + self.s(2) };
+                    let h = self.text_h(hdc, &m.text, font, w);
+                    let (bwid, bh) = if m.role == ai::Role::Note { (w, h + self.s(4)) } else { (w + ip * 2, h + ip * 2 - self.s(2)) };
+                    blocks.push((bwid, bh));
+                    total += bh + gap;
+                }
+                *self.ai_layout.borrow_mut() = (key, blocks.clone(), total);
+                (blocks, total)
+            }
+        };
         let area = cr.bottom - ct - pad * 2;
         let maxs = (total - area).max(0);
         self.ai_max.set(maxs);
@@ -5743,7 +5941,7 @@ impl App {
         let pi = self.settings.ai_provider.min(ai::PROVIDERS.len() - 1);
         let has_key = pi == 0 || !self.settings.ai_keys[pi].trim().is_empty();
         let sr = self.ai_settings_rect();
-        let kr = rect(self.cl(), self.y(570), sr.left - self.s(12), self.y(610));
+        let kr = rect(self.cl(), self.y(570 + self.ai_dy()), sr.left - self.s(12), self.y(610 + self.ai_dy()));
         let model = if self.settings.ai_model.is_empty() { "модель: авто".to_string() } else { ai::model_label(&self.settings.ai_model) };
         let kt = if pi == 0 {
             format!(
@@ -5766,11 +5964,13 @@ impl App {
     }
 
     /// Панель ИИ-монтажа (GDI-часть; кадры рисуются в draw_images). Возвращает, где начинается чат.
+    /// Слева — кадры, которые ИИ смотрит, с подписью «что увидел»; справа — этап, к какой модели и какому
+    /// серверу обращаемся (и сколько ждём), что ИИ думает, шкала всей записи; снизу — что нашлось / вошло в ролик.
     unsafe fn draw_live(&self, hdc: HDC, lv: &montage::Live) -> i32 {
         let f = &self.fonts;
         let b = self.ai_live_box();
         let pb = self.ai_live_prev();
-        fill(hdc, &pb, rgb(20, 18, 16));
+        let s = |v: i32| self.s(v);
         let kc = |k: u8| match k {
             montage::MK_KILL => RED,
             montage::MK_DEATH => rgb(150, 150, 160),
@@ -5780,16 +5980,42 @@ impl App {
             9 => rgb(84, 78, 70),
             _ => rgb(230, 226, 214),
         };
+        const SHOT: u32 = rgb(236, 230, 216);
+        const LOOK: u32 = rgb(96, 168, 232);
+        fill(hdc, &pb, rgb(20, 18, 16));
         if !lv.sheet.is_empty() {
             for (k, (_, kind)) in lv.sheet.iter().enumerate().take(8) {
-                fill(hdc, &self.ai_live_cell(k), kc(*kind));
+                let c = self.ai_live_cell(k);
+                fill(hdc, &c, rgb(34, 31, 27));
+                let strip = rect(c.left, c.bottom - s(16), c.right, c.bottom);
+                fill(hdc, &strip, if *kind == 0 { rgb(64, 58, 50) } else { kc(*kind) });
+                let note = lv.sheet_notes.get(k).cloned().unwrap_or_default();
+                let word = if *kind == 0 {
+                    "думает…".to_string()
+                } else {
+                    note.split(':').next().unwrap_or("").trim().to_string()
+                };
+                let light = matches!(*kind, 0 | 9 | montage::MK_KILL | montage::MK_HUD);
+                let tc = if light { rgb(250, 246, 238) } else { rgb(26, 22, 18) };
+                text(hdc, &word, &rect(strip.left + s(2), strip.top, strip.right - s(2), strip.bottom), f.small, tc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
         } else if lv.frame.is_none() {
             let t = if lv.done { "" } else { "кадры появятся здесь" };
             text(hdc, t, &pb, f.small, rgb(170, 160, 140), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
-        let rx = pb.right + self.s(14);
+        let cap = if !lv.sheet.is_empty() {
+            "кадры, которые ИИ смотрит сейчас, и что он увидел"
+        } else if lv.frame.is_some() {
+            "кадр, который сейчас смотрит программа"
+        } else {
+            ""
+        };
+        text(hdc, cap, &rect(pb.left, pb.bottom + s(2), pb.right, pb.bottom + s(20)), f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        let rx = pb.right + s(14);
         let rr = b.right;
+        let mut y = b.top;
+        // этап и сколько уже идёт
         let sc = if lv.stage.starts_with('✓') {
             GREEN
         } else if lv.stage.starts_with('⚠') {
@@ -5797,62 +6023,142 @@ impl App {
         } else {
             INK()
         };
-        text(hdc, &lv.stage, &rect(rx, b.top, rr, b.top + self.s(22)), f.body_b, sc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        text(
-            hdc,
-            &lv.detail,
-            &rect(rx, b.top + self.s(24), rr, b.top + self.s(70)),
-            f.small,
-            INK2(),
-            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
+        let el = lv.started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        let et = if lv.done || lv.started.is_none() { String::new() } else { format!("идёт {}:{:02}", el / 60, el % 60) };
+        let ew = if et.is_empty() { 0 } else { text_width(hdc, &et, f.small) + s(8) };
+        text(hdc, &lv.stage, &rect(rx, y, rr - ew, y + s(22)), f.body_b, sc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(hdc, &et, &rect(rr - ew, y, rr, y + s(22)), f.small, INK3(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        y += s(24);
+        // к какой модели обращаемся прямо сейчас
+        let short = |m: &str| -> String {
+            let m = m.rsplit('/').next().unwrap_or(m);
+            m.trim_end_matches(":free").trim_end_matches("-Instruct").to_string()
+        };
+        let calls: Vec<ai::Call> = ai::CALLS.lock().map(|c| c.clone()).unwrap_or_default();
+        if let Some(c) = calls.last() {
+            let (dot, line) = match c.state {
+                0 => (AMBER, format!("Спрашиваю {} ({}) — жду ответ {} с", short(&c.model), c.srv, c.t0.elapsed().as_secs())),
+                1 => (GREEN, format!("Ответила {} ({}) за {:.1} с", short(&c.model), c.srv, c.secs).replace('.', ",")),
+                _ => (RED, format!("{} ({}) не ответила: {} — пробую другую", short(&c.model), c.srv, c.why)),
+            };
+            let q = s(8);
+            let my = y + s(9);
+            fill(hdc, &rect(rx, my - q / 2, rx + q, my - q / 2 + q), dot);
+            text(hdc, &line, &rect(rx + q + s(6), y, rr, y + s(18)), f.small, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            y += s(18);
+            let prev: Vec<String> = calls
+                .iter()
+                .rev()
+                .skip(1)
+                .take(4)
+                .map(|c| match c.state {
+                    1 => format!("✓ {} {:.0} с", short(&c.model), c.secs),
+                    2 => format!("✗ {}: {}", short(&c.model), c.why),
+                    _ => format!("… {}", short(&c.model)),
+                })
+                .collect();
+            if !prev.is_empty() {
+                text(hdc, &format!("до этого: {}", prev.join(" · ")), &rect(rx, y, rr, y + s(16)), f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+            y += s(16);
+        } else {
+            let t = if lv.done { "" } else { "ИИ ещё не спрашивал — программа сама смотрит запись" };
+            text(hdc, t, &rect(rx, y, rr, y + s(18)), f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += s(34);
+        }
+        // что ИИ думает / что сейчас происходит
+        text(hdc, &lv.detail, &rect(rx, y + s(2), rr, y + s(38)), f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+        y += s(40);
         // прогресс
-        let py = b.top + self.s(76);
         let pw = rr - rx;
-        fill(hdc, &rect(rx, py, rr, py + self.s(5)), LINE());
-        fill(hdc, &rect(rx, py, rx + (pw as f32 * lv.progress.clamp(0.0, 1.0)) as i32, py + self.s(5)), GREEN);
-        // шкала всей записи: серые столбики — активность, цветные черты — найденные моменты, зелёное — что вошло в ролик
-        let (ty, tb) = (b.top + self.s(90), b.bottom - self.s(14));
+        fill(hdc, &rect(rx, y, rr, y + s(5)), LINE());
+        fill(hdc, &rect(rx, y, rx + (pw as f32 * lv.progress.clamp(0.0, 1.0)) as i32, y + s(5)), GREEN);
+        y += s(10);
+        // шкала всей записи
+        let (ty, tb) = (y, y + s(44));
         fill(hdc, &rect(rx, ty, rr, tb), rgb(28, 25, 22));
         if lv.total > 0.0 {
             let xof = |t: f64| rx + ((t / lv.total).clamp(0.0, 1.0) * (pw - 1) as f64) as i32;
-            let h = tb - ty - self.s(4);
+            let h = tb - ty - s(4);
             for (t, v) in &lv.activity {
                 let x = xof(*t);
                 let bh = (h * (*v as i32).min(10) / 10).max(1);
                 fill(hdc, &rect(x, tb - bh, x + 1, tb), rgb(120, 112, 100));
             }
             for (a, z) in &lv.plan {
-                fill(hdc, &rect(xof(*a), tb - self.s(4), xof(*z).max(xof(*a) + 2), tb), GREEN);
+                fill(hdc, &rect(xof(*a), tb - s(5), xof(*z).max(xof(*a) + 2), tb), GREEN);
+            }
+            for t in &lv.shots {
+                let x = xof(*t);
+                fill(hdc, &rect(x, ty, x + 1, ty + s(6)), SHOT);
             }
             for (t, k) in &lv.marks {
                 let x = xof(*t);
-                fill(hdc, &rect(x, ty, x + self.s(2), tb), kc(*k));
+                fill(hdc, &rect(x, ty + s(7), x + s(2), tb), kc(*k));
+            }
+            for t in &lv.look {
+                let x = xof(*t);
+                fill(hdc, &rect(x - 1, ty, x + 2, ty + s(4)), LOOK);
+                fill(hdc, &rect(x - 1, tb - s(4), x + 2, tb), LOOK);
             }
         }
         // подписи цветов
         let mut lx = rx;
-        let (ly0, ly1) = (tb + self.s(1), b.bottom + self.s(3));
+        let (ly0, ly1) = (tb + s(1), tb + s(17));
         for (t, c) in [
             ("убийство", RED),
-            ("смерть", rgb(150, 150, 160)),
-            ("лента/надпись", rgb(240, 120, 30)),
-            ("бой", AMBER),
+            ("выстрел", SHOT),
+            ("ИИ смотрит", LOOK),
             ("в ролике", GREEN),
+            ("надпись", rgb(240, 120, 30)),
+            ("смерть", rgb(150, 150, 160)),
+            ("бой", AMBER),
         ] {
-            let q = self.s(7);
+            let q = s(7);
             let my = (ly0 + ly1) / 2;
-            if lx + q + self.s(4) + text_width(hdc, t, f.small) > rr {
+            if lx + q + s(4) + text_width(hdc, t, f.small) > rr {
                 break;
             }
             fill(hdc, &rect(lx, my - q / 2, lx + q, my - q / 2 + q), c);
-            lx += q + self.s(4);
+            lx += q + s(4);
             text(hdc, t, &rect(lx, ly0, rr, ly1), f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            lx += text_width(hdc, t, f.small) + self.s(12);
+            lx += text_width(hdc, t, f.small) + s(12);
         }
-        let y = b.bottom + self.s(6);
-        hline_dotted(hdc, b.left, b.right, y, LINE(), self.s(3));
-        y + self.s(2)
+        // снизу во всю ширину: что нашлось (или что вошло в ролик)
+        let fy = b.bottom - s(22);
+        hline_dotted(hdc, b.left, b.right, fy - s(2), LINE(), s(3));
+        if !lv.found.is_empty() {
+            let head = if lv.plan.is_empty() { "Нашёл:" } else { "В ролике:" };
+            let hw = text_width(hdc, head, f.label) + s(8);
+            text(hdc, head, &rect(b.left, fy, b.left + hw, b.bottom), f.label, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            let mut x = b.left + hw;
+            for (k, (t, kind, what)) in lv.found.iter().enumerate() {
+                let label = if lv.plan.is_empty() {
+                    let ts = t.max(0.0) as u64;
+                    format!("{}:{:02} {}", ts / 60, ts % 60, what)
+                } else {
+                    format!("{}) {}", k + 1, what)
+                };
+                let label: String = label.chars().take(38).collect();
+                let w = text_width(hdc, &label, f.small) + s(16);
+                if x + w > b.right {
+                    let more = format!("и ещё {}", lv.found.len() - k);
+                    text(hdc, &more, &rect(x, fy, b.right, b.bottom), f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    break;
+                }
+                let q = s(6);
+                let my = (fy + b.bottom) / 2;
+                fill(hdc, &rect(x, my - q / 2, x + q, my - q / 2 + q), kc(*kind));
+                text(hdc, &label, &rect(x + q + s(4), fy, x + w, b.bottom), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                x += w;
+            }
+        } else {
+            let t = if lv.done { "" } else { "Здесь появится, что нашлось: убийства, победы — с секундами" };
+            text(hdc, t, &rect(b.left, fy, b.right, b.bottom), f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        let y = b.bottom + s(6);
+        hline_dotted(hdc, b.left, b.right, y, LINE(), s(3));
+        y + s(2)
     }
 
     /// Страница «Ключ и модель»: куда вставить ключ, проверка, выбор модели.
@@ -6334,8 +6640,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ERASEBKGND => 1,
         WM_SIZE => {
             if wp as u32 != SIZE_MINIMIZED {
+                if a.sizemove.get() {
+                    a.sized.set(true);
+                }
                 a.update_size();
             }
+            0
+        }
+        WM_ENTERSIZEMOVE => {
+            a.sizemove.set(true);
+            a.sized.set(false);
+            0
+        }
+        WM_EXITSIZEMOVE => {
+            let sized = a.sized.get();
+            a.sizemove.set(false);
+            a.sized.set(false);
+            if sized {
+                // отпустил край — всё точно под новый размер (бумага, плеер)
+                a.rebuild();
+            } else if a.deferred.get() {
+                a.invalidate();
+            }
+            a.deferred.set(false);
             0
         }
         rec::WM_APP_REC => {
@@ -6552,10 +6879,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.zoom.tick(lvl);
                 }
                 TIMER_FADE => a.fade_tick(),
+                TIMER_SCALE => a.scale_tick(),
                 TIMER_UI => {
                     a.ticks = a.ticks.wrapping_add(1);
                     overlay::tick(a.rec_ovl(), rec::elapsed().unwrap_or(0), a.ticks);
                     a.fps_test_tick();
+                    // монтаж: «жду ответ N с» и «идёт 1:23» на панели — раз в секунду
+                    if a.tab == TAB_AI && a.ai_view == 0 && montage::busy() && a.ticks % 10 == 3 {
+                        a.invalidate();
+                    }
                     // клики на клавишах: перерисовать, когда клавиша зажата / отпущена (и счётчик на их странице)
                     let kb_now = (
                         keyclick::ACTIVE.load(Relaxed) | if keyclick::chat_open() { 0x100 } else { 0 },
@@ -6708,6 +7040,39 @@ fn launch_test_place() {
 }
 
 /// Открыть ссылку в браузере по умолчанию.
+/// Открыть Проводник на папке файла и выделить сам файл.
+fn show_in_folder(p: &std::path::Path) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let op = wide("open");
+    let exe = wide("explorer.exe");
+    if p.exists() {
+        let args = wide(&format!("/select,\"{}\"", p.display()));
+        unsafe {
+            ShellExecuteW(null_mut(), op.as_ptr(), exe.as_ptr(), args.as_ptr(), null_mut(), SW_SHOWNORMAL);
+        }
+    } else if let Some(d) = p.parent() {
+        open_url(&d.to_string_lossy());
+    }
+}
+
+/// Значок папки (рисуется линиями — цветные эмодзи GDI не умеет), по центру `r`.
+unsafe fn folder_icon(hdc: HDC, r: &RECT, c: u32, scale: f32) {
+    let s = |v: f32| (v * scale).round() as i32;
+    let (w, h) = (s(18.0), s(13.0));
+    let x = (r.left + r.right - w) / 2;
+    let y = (r.top + r.bottom - h) / 2;
+    let t = s(1.6).max(1);
+    // ушко
+    fill(hdc, &rect(x, y, x + s(7.0), y + s(3.0)), c);
+    // рамка корпуса
+    fill(hdc, &rect(x, y + s(2.0), x + w, y + s(2.0) + t), c);
+    fill(hdc, &rect(x, y + h - t, x + w, y + h), c);
+    fill(hdc, &rect(x, y + s(2.0), x + t, y + h), c);
+    fill(hdc, &rect(x + w - t, y + s(2.0), x + w, y + h), c);
+    // клапан
+    fill(hdc, &rect(x, y + s(5.0), x + w, y + s(5.0) + t), c);
+}
+
 fn open_url(url: &str) {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     let op = wide("open");
@@ -6967,6 +7332,18 @@ fn main() {
             edit_brush: CreateSolidBrush(CARD()),
             texture: Vec::new(),
             tex_size: (0, 0),
+            paper_base: Vec::new(),
+            paper_dim: (0, 0),
+            paper_key: (0, false),
+            back_bmp: null_mut(),
+            back_bits: null_mut(),
+            back_size: (0, 0),
+            sizemove: Cell::new(false),
+            sized: Cell::new(false),
+            deferred: Cell::new(false),
+            scale_anim: None,
+            dpi_seen: 0.0,
+            ai_layout: RefCell::new((0, Vec::new(), 0)),
             lw: W0,
             lh: H0,
             hover: 0,

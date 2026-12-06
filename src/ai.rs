@@ -286,7 +286,90 @@ fn keyed_chat(p: &Provider, key: &str, chosen: &str, msgs: &serde_json::Value, m
     Err(format!("{first}: {err}"))
 }
 
+/// Запрос ИИ-монтажа к модели — для панели монтажа: к кому обращаемся, сколько ждём, что вышло.
+#[derive(Clone)]
+pub struct Call {
+    pub model: String,
+    pub srv: String,
+    pub t0: std::time::Instant,
+    pub secs: f32,
+    /// 0 — ждём ответ, 1 — ответила, 2 — не вышло
+    pub state: u8,
+    /// почему не вышло (коротко)
+    pub why: String,
+}
+pub static CALLS: Mutex<Vec<Call>> = Mutex::new(Vec::new());
+
+fn srv_of(url: &str) -> String {
+    let u = url.to_lowercase();
+    for (k, n) in [
+        ("ovh", "OVHcloud"),
+        ("kilo", "Kilo"),
+        ("groq", "Groq"),
+        ("openrouter", "OpenRouter"),
+        ("generativelanguage", "Gemini"),
+        ("googleapis", "Gemini"),
+        ("mistral", "Mistral"),
+        ("cerebras", "Cerebras"),
+        ("pollinations", "Pollinations"),
+        ("hackclub", "Hack Club"),
+        ("openai.com", "OpenAI"),
+        ("deepseek", "DeepSeek"),
+        ("together", "Together"),
+        ("github", "GitHub Models"),
+    ] {
+        if u.contains(k) {
+            return n.to_string();
+        }
+    }
+    u.split("//").nth(1).and_then(|h| h.split('/').next()).unwrap_or("").to_string()
+}
+
 fn chat_n(url: &str, key: Option<&str>, model: &str, msgs: &serde_json::Value, max_tokens: u32, temp: f32) -> Result<String, String> {
+    // запросы монтажа видны на его панели
+    let track = std::thread::current().name() == Some("montage");
+    if track {
+        if let Ok(mut c) = CALLS.lock() {
+            c.push(Call {
+                model: if model.is_empty() { "авто".into() } else { model.to_string() },
+                srv: srv_of(url),
+                t0: std::time::Instant::now(),
+                secs: 0.0,
+                state: 0,
+                why: String::new(),
+            });
+            let n = c.len();
+            if n > 16 {
+                c.drain(..n - 16);
+            }
+        }
+        notify();
+    }
+    let r = chat_raw(url, key, model, msgs, max_tokens, temp);
+    if track {
+        if let Ok(mut c) = CALLS.lock() {
+            if let Some(l) = c.last_mut() {
+                l.secs = l.t0.elapsed().as_secs_f32();
+                l.state = if r.is_ok() { 1 } else { 2 };
+                if let Err(e) = &r {
+                    l.why = if e.contains("лимит") || e.contains("45 секунд") {
+                        "занята (лимит)".into()
+                    } else if e.contains("пустой") {
+                        "пустой ответ".into()
+                    } else if e.contains("нет связи") {
+                        "нет связи".into()
+                    } else {
+                        e.chars().take(40).collect()
+                    };
+                }
+            }
+        }
+        notify();
+    }
+    r
+}
+
+fn chat_raw(url: &str, key: Option<&str>, model: &str, msgs: &serde_json::Value, max_tokens: u32, temp: f32) -> Result<String, String> {
     let mut h = Vec::new();
     if let Some(k) = key {
         h.push(format!("Authorization: Bearer {}", k.trim()));
@@ -405,8 +488,9 @@ fn system_prompt(context: &str, long: bool) -> String {
          её своим прицелом; используй, когда просят нарисовать/сделать картинку. Описание — подробное, на \
          английском, для прицела: «centered, isolated on plain black background».\n\
          - [[montage:идея пользователя своими словами]] — ИИ-монтаж: программа сама пересмотрит записи игры \
-         (вкладка «Запись»; отмеченные квадратиками, иначе последнюю), найдёт убийства, смерти и лучшие моменты \
-         и соберёт ролик с заголовком, переходами и подписями. Используй, когда просят смонтировать, сделать \
+         (вкладка «Запись»; отмеченные квадратиками, иначе последнюю), найдёт убийства игрока (в новых записях \
+         программа запоминает, где он стрелял, и проверяет каждый выстрел) и соберёт ролик из них — с наездами \
+         и переходами; заставка и подписи — только если пользователь просит. Используй, когда просят смонтировать, сделать \
          монтаж, нарезку, хайлайты, клип из записи.\n\
          Данные прямо сейчас (из программы):\n{context}"
     )

@@ -65,6 +65,7 @@ jobs:
             [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
             [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
             [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int cy, bool r);
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
             [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
             [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
             [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint f);
@@ -845,7 +846,16 @@ jobs:
             Shot ($gx - 12) ($gy - 12) ($gw + 24) ($gh + 24) "docs/screenshot-rec-frame-2.png"
             Start-Sleep -Milliseconds 2500
             Shot ($gx - 12) ($gy - 12) ($gw + 24) ($gh + 24) "docs/screenshot-rec-frame.png"
-            Start-Sleep -Seconds 13
+            # «выстрелы» в игре во время записи — программа запоминает их для ИИ-монтажа
+            Start-Sleep -Seconds 2
+            for ($k = 0; $k -lt 5; $k++) {
+              GameFront
+              [W]::SetCursorPos($gcx, $gcy) | Out-Null
+              [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60
+              [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+              Start-Sleep -Milliseconds 1900
+            }
+            Start-Sleep -Seconds 1
             Press 0x76                                     # F7 — остановить
             Start-Sleep -Milliseconds 300
             Shot ($gx - 12) ($gy - 12) ($gw + 24) ($gh + 24) "docs/screenshot-rec-frame-out.png"
@@ -858,6 +868,13 @@ jobs:
             if ($png) { Copy-Item $png.FullName docs/record-shot.png; Write-Host "::notice::Скриншот F8: $($png.Name) $($png.Length) байт" } else { Write-Host "::warning::Скриншот F8 не появился" }
             if ($mp4 -and $mp4.Length -gt 1000) {
               Write-Host "::notice::Запись F7: $($mp4.Name) $($mp4.Length) байт"
+              $mk = Join-Path $env:APPDATA "AutoClicker\marks\$($mp4.Name).txt"
+              if (Test-Path $mk) {
+                $ml = @(Get-Content $mk)
+                $shots = @($ml | Where-Object { $_ -match ' 1$' }).Count
+                if ($shots -lt 3) { Write-Host "::error::Отметки выстрелов: ждали 5, записано $shots ($($ml -join ', '))"; exit 1 }
+                Write-Host "::warning::Отметки выстрелов во время записи: $shots ($($ml -join ', '))"
+              } else { Write-Host "::error::Отметки выстрелов не сохранились ($mk)"; exit 1 }
               $tr = Join-Path $env:TEMP 'autoclicker-trace.txt'
               if (Test-Path $tr) { Write-Host "::warning::Запись (счётчики): $((Get-Content $tr | Where-Object { $_ -like 'rec:*' }) -join ' | ')" }
               # ровность записи: время кадров (ffprobe) и порядок кадров по движущейся оранжевой полоске «игры»
@@ -966,6 +983,10 @@ jobs:
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-montage-scan.png"
               $shot2 = $false
+              if (Test-Path $tr) {
+                $sh1 = (Get-Content $tr | Where-Object { $_ -like 'chat: 🎯*' -or $_ -like 'chat: В этой записи нет отметок*' } | Select-Object -First 1)
+                Write-Host "::warning::Монтаж и выстрелы: $sh1"
+              }
               # ждём конца: «✓ Монтаж готов» или «⚠ Монтаж не получился» в чате
               while (((Get-Date) - $t0).TotalSeconds -lt 600 -and -not ((Test-Path $tr) -and ((Get-Content $tr -Raw) -match 'chat: (✓ Монтаж готов|⚠ Монтаж не получился)'))) {
                 Start-Sleep -Seconds 3
@@ -1056,6 +1077,40 @@ jobs:
             $r2 = Get-Content rbx-report2.txt -Raw
             if ($r2 -notmatch 'в_игре=false') { Write-Host "::error::Выход из игры не распознан: $(($r2 -replace '\s+', ' ').Substring(0, [Math]::Min(1500, ($r2 -replace '\s+', ' ').Length)))"; exit 1 }
             Write-Host "::notice::Выход из игры (возврат в меню Roblox) распознан"
+            # ---- окно во весь экран и растягивание мышкой: раскладка подстраивается (крупнеет плавно) ----
+            Tab 7
+            Start-Sleep -Milliseconds 600
+            [W]::ShowWindow($h, 3) | Out-Null                # развернуть
+            Start-Sleep -Milliseconds 90
+            Shot 0 0 $sw $sh "docs/screenshot-max-anim.png"
+            Start-Sleep -Milliseconds 1200
+            Alive "развернуть окно"
+            Shot 0 0 $sw $sh "docs/screenshot-maximized.png"
+            Tab 8
+            Start-Sleep -Milliseconds 700
+            Shot 0 0 $sw $sh "docs/screenshot-maximized-rec.png"
+            [W]::ShowWindow($h, 9) | Out-Null                # вернуть
+            Start-Sleep -Milliseconds 800
+            Alive "вернуть окно"
+            [W]::GetWindowRect($h, [ref]$r) | Out-Null
+            # тянем за правый нижний угол
+            $cx0 = $r.R - 4; $cy0 = $r.B - 4
+            [W]::SetCursorPos($cx0, $cy0) | Out-Null; Start-Sleep -Milliseconds 150
+            [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 150
+            $t0 = Get-Date
+            for ($k = 1; $k -le 30; $k++) {
+              [W]::SetCursorPos([int]($cx0 + 300 * $k / 30), [int]($cy0 + 180 * $k / 30)) | Out-Null; Start-Sleep -Milliseconds 25
+            }
+            $dragMs = [math]::Round(((Get-Date) - $t0).TotalMilliseconds)
+            [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 800
+            Alive "растянуть окно"
+            $r0 = $r
+            [W]::GetWindowRect($h, [ref]$r) | Out-Null
+            Write-Host "::warning::Растягивание мышкой: окно $($r0.R - $r0.L)×$($r0.B - $r0.T) → $($r.R - $r.L)×$($r.B - $r.T) за $dragMs мс (30 шагов по 25 мс)"
+            Shot $r.L $r.T ($r.R - $r.L) ($r.B - $r.T) "docs/screenshot-resized.png"
+            [W]::MoveWindow($h, 0, 0, $ww, $wh, $true) | Out-Null
+            Start-Sleep -Milliseconds 600
+            [W]::GetWindowRect($h, [ref]$r) | Out-Null
             Tab 3
             ClickApp 535 478                               # «Сбросить»
             Tab 0

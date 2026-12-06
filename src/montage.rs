@@ -66,6 +66,16 @@ pub struct Live {
     /// куски, которые вошли в ролик
     pub plan: Vec<(f64, f64)>,
     pub done: bool,
+    /// что ИИ сказал про каждый кадр из `sheet` (коротко, «убийство: Eliminated»)
+    pub sheet_notes: Vec<String>,
+    /// где на общей шкале кадры, которые ИИ смотрит сейчас
+    pub look: Vec<f64>,
+    /// выстрелы игрока (по мышке во время записи), секунды общей шкалы
+    pub shots: Vec<f64>,
+    /// найденное: (секунда общей шкалы, вид, что это)
+    pub found: Vec<(f64, u8, String)>,
+    /// с какого момента идёт монтаж
+    pub started: Option<Instant>,
 }
 
 pub static LIVE: Mutex<Option<Live>> = Mutex::new(None);
@@ -114,7 +124,10 @@ pub fn start(cfg: ai::Cfg, files: Vec<PathBuf>, idea: String) {
         return;
     }
     if let Ok(mut g) = LIVE.lock() {
-        *g = Some(Live { stage: "Открываю записи…".into(), ..Default::default() });
+        *g = Some(Live { stage: "Открываю записи…".into(), started: Some(Instant::now()), ..Default::default() });
+    }
+    if let Ok(mut c) = ai::CALLS.lock() {
+        c.clear();
     }
     let _ = std::thread::Builder::new().name("montage".into()).spawn(move || {
         // пониженный приоритет: монтаж не должен отнимать время у игры и окна
@@ -137,6 +150,7 @@ pub fn start(cfg: ai::Cfg, files: Vec<PathBuf>, idea: String) {
                     l.progress = 1.0;
                     l.done = true;
                     l.sheet.clear();
+                    l.look.clear();
                 });
                 if let Ok(mut d) = DONE.lock() {
                     *d = Some(p);
@@ -321,7 +335,8 @@ zoom — резкий наезд камеры в момент focus (хорош�
 моменты, где УБИВАЮТ игрока (death), НЕ бери вообще, если пользователь сам не просит смерти/фейлы — заканчивай кусок \
 до смерти; подписи и outro — только если пользователь просит текст, иначе пусто; в подписях только факты из списка \
 моментов (убийство, серия, победа) — НЕ выдумывай технику, оружие, предметы; никаких «подпишись», «лайк», «канал»; \
-порядок — по времени, если идея не просит другого; куски НЕ должны пересекаться (если убийства идут подряд — \
+shot — выстрел без убийства (промах): такие куски не бери, если убийств хватает; заставку (title) — только если \
+пользователь просит; порядок — по времени, если идея не просит другого; куски НЕ должны пересекаться (если убийства идут подряд — \
 один кусок на серию или куски встык: конец одного = начало следующего).";
 
 fn kind_of(event: &str) -> u8 {
@@ -353,6 +368,35 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
     for i in 1..durs.len() {
         off[i] = off[i - 1] + durs[i - 1];
     }
+
+    // выстрелы, которые программа запомнила во время записи (ЛКМ в игре): после выстрела и ищем убийства.
+    // Серия: выстрелы подряд с паузой меньше 0,9 с — (запись, первый, последний, сколько)
+    let mut bursts: Vec<(usize, f64, f64, usize)> = Vec::new();
+    for (fi, p) in files.iter().enumerate() {
+        let mk = crate::rec::load_marks(p);
+        for &(t, _) in mk.iter().filter(|m| m.1 == crate::rec::MARK_SHOT && m.0 >= 0.0 && m.0 < durs[fi]) {
+            match bursts.last_mut() {
+                Some(b) if b.0 == fi && t - b.2 < 0.9 => {
+                    b.2 = t;
+                    b.3 += 1;
+                }
+                _ => bursts.push((fi, t, t, 1)),
+            }
+        }
+    }
+    let shots_n: usize = bursts.iter().map(|b| b.3).sum();
+    if shots_n > 0 {
+        note(format!(
+            "🎯 Во время записи ты стрелял {shots_n} раз ({} серий) — проверю каждый выстрел: было ли после него убийство.",
+            bursts.len()
+        ));
+    } else {
+        note(
+            "В этой записи нет отметок выстрелов (записана до версии 2.18, или это склейка/обрезка) — ищу убийства только по \
+             кадрам. Новые записи программа помечает сама: где ты стрелял — там и ищу убийства.",
+        );
+    }
+    live(true, |l| l.shots = bursts.iter().map(|b| off[b.0] + b.1).collect());
 
     // 2. просмотр ВСЕЙ записи: 3 кадра в секунду (у длинных — реже, но не больше ~600 кадров)
     let rate = (600.0 / total).min(3.0);
@@ -455,28 +499,61 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
         l.detail = format!("Изменений в ленте убийств и надписях: {spikes}");
     });
 
-    // 4. какие кадры показать ИИ: половина — равномерно по всей записи, половина — самые «событийные»
+    // насколько после каждой серии выстрелов поменялась лента/надписи (≥1 — сильнее обычного: похоже на убийство)
+    let burst_ev: Vec<f32> = bursts
+        .iter()
+        .map(|b| {
+            (0..n)
+                .filter(|&i| scans[i].file == b.0 && scans[i].t >= b.1 && scans[i].t <= b.2 + 1.8)
+                .map(|i| hud[i] / hud_thr)
+                .fold(0.0, f32::max)
+        })
+        .collect();
+
+    // 4. какие кадры показать ИИ: сначала — сразу после каждой серии выстрелов (там видно, убил ли),
+    //    остальное — половина равномерно по всей записи, половина — самые «событийные»
     let budget = n.min(96);
-    let pick = pick_frames(&scans, &prio, budget);
+    // (запись, секунда, после какой серии выстрелов)
+    let mut targets: Vec<(usize, f64, Option<usize>)> = Vec::new();
+    if !bursts.is_empty() {
+        let mut order: Vec<usize> = (0..bursts.len()).collect();
+        order.sort_by(|a, b| burst_ev[*b].partial_cmp(&burst_ev[*a]).unwrap_or(std::cmp::Ordering::Equal));
+        let mut take: Vec<usize> = order.into_iter().take(64.min(budget.saturating_sub(8).max(1))).collect();
+        take.sort();
+        for bi in take {
+            let b = &bursts[bi];
+            targets.push((b.0, (b.2 + 0.6).min(durs[b.0] - 0.05).max(0.0), Some(bi)));
+        }
+    }
+    let rest = budget.saturating_sub(targets.len()).max(8);
+    for si in pick_frames(&scans, &prio, rest) {
+        let s = &scans[si];
+        if !targets.iter().any(|t| t.0 == s.file && (t.1 - s.t).abs() < 1.0) {
+            targets.push((s.file, s.t, None));
+        }
+    }
+    targets.sort_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap_or(std::cmp::Ordering::Equal));
+    let pick = targets;
     let vision = cfg.provider == 0 || !cfg.key.trim().is_empty();
     let mut seen: Vec<Moment> = Vec::new();
     if vision {
+        let after = pick.iter().filter(|t| t.2.is_some()).count();
         note(format!(
-            "Просмотрел всю запись. Изменений в ленте убийств/надписях: {spikes}. Теперь ИИ внимательно смотрит {} самых важных кадров…",
-            pick.len()
+            "Просмотрел всю запись. Изменений в ленте убийств/надписях: {spikes}. Теперь ИИ внимательно смотрит {} кадров{}…",
+            pick.len(),
+            if after > 0 { format!(" (из них {after} — сразу после твоих выстрелов)") } else { String::new() }
         ));
         let mut maxw = 512;
         let mut per = 8usize;
         let mut i0 = 0usize;
         let batches = pick.len().div_ceil(per);
         while i0 < pick.len() {
-            let chunk: Vec<usize> = pick[i0..(i0 + per).min(pick.len())].to_vec();
+            let chunk: Vec<(usize, f64, Option<usize>)> = pick[i0..(i0 + per).min(pick.len())].to_vec();
             let mut imgs = Vec::new();
             let mut minis = Vec::new();
             let mut list = String::new();
-            for (k, &si) in chunk.iter().enumerate() {
-                let s = &scans[si];
-                if let Ok(img) = clipedit::thumb_w(&opened[s.file], (s.t * TICKS as f64) as i64, 640) {
+            for (k, &(tf, tt, tb)) in chunk.iter().enumerate() {
+                if let Ok(img) = clipedit::thumb_w(&opened[tf], (tt * TICKS as f64) as i64, 640) {
                     if let Some(j) = jpeg(&img, maxw) {
                         imgs.push(j);
                     }
@@ -484,13 +561,21 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
                 } else {
                     minis.push((Img::default(), 0u8));
                 }
-                list += &format!("Кадр {}: запись {}, время {}\n", k + 1, s.file + 1, fmt_t(s.t));
+                let why = if tb.is_some() { " (через 0,6 с после выстрела игрока — убил ли он кого-то?)" } else { "" };
+                list += &format!("Кадр {}: запись {}, время {}{why}\n", k + 1, tf + 1, fmt_t(tt));
             }
             let (a, b) = (i0 + 1, i0 + chunk.len());
+            let shots_here = chunk.iter().filter(|c| c.2.is_some()).count();
             live(true, |l| {
                 l.stage = format!("ИИ смотрит кадры {a}–{b} из {} (пачка {} из {batches})", pick.len(), i0 / per + 1);
-                l.detail = "Думает, что на этих кадрах…".into();
+                l.detail = if shots_here > 0 {
+                    format!("Спросил ИИ: что на этих {} кадрах? {shots_here} из них — сразу после твоих выстрелов: убил или промах?", chunk.len())
+                } else {
+                    format!("Спросил ИИ: что происходит на этих {} кадрах — убийство, смерть, бой, меню?", chunk.len())
+                };
+                l.sheet_notes = vec![String::new(); minis.len()];
                 l.sheet = minis;
+                l.look = chunk.iter().map(|c| off[c.0] + c.1).collect();
                 l.progress = 0.35 + 0.45 * i0 as f32 / pick.len() as f32;
             });
             let user = format!("Кадры по порядку (картинки ниже в том же порядке):\n{list}");
@@ -500,22 +585,38 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
                     let mut said: Vec<String> = Vec::new();
                     // 9 — посмотрел, ничего особенного
                     let mut kinds = vec![9u8; chunk.len()];
-                    for (k, &si) in chunk.iter().enumerate() {
+                    let mut words = vec![String::from("ничего"); chunk.len()];
+                    for (k, &(tf, tt, tb)) in chunk.iter().enumerate() {
                         let item = arr
                             .iter()
                             .find(|v| v.get("i").and_then(|x| x.as_u64()) == Some(k as u64 + 1))
                             .or_else(|| arr.get(k));
                         let Some(v) = item else { continue };
-                        let s = &scans[si];
+                        // кадр после выстрела: момент — сам выстрел (на нём наезд, кусок до и после)
+                        let mt = tb.map_or(tt, |bi| bursts[bi].2);
                         let m = Moment {
-                            file: s.file,
-                            t: s.t,
+                            file: tf,
+                            t: mt,
                             event: v.get("event").and_then(|x| x.as_str()).unwrap_or("other").to_lowercase(),
                             score: (v.get("score").and_then(|x| x.as_f64()).unwrap_or(3.0).round() as i32).clamp(0, 10),
                             note: v.get("note").and_then(|x| x.as_str()).unwrap_or("").chars().take(60).collect(),
                         };
                         let kd = kind_of(&m.event);
                         kinds[k] = if kd == 0 { 9 } else { kd };
+                        words[k] = match m.event.as_str() {
+                            "kill" => "убийство",
+                            "death" => "смерть",
+                            "win" => "победа",
+                            "fight" | "shoot" => "бой",
+                            "explosion" => "взрыв",
+                            "menu" => "меню",
+                            "walk" => "ходьба",
+                            _ => "ничего",
+                        }
+                        .to_string();
+                        if !m.note.is_empty() {
+                            words[k] = format!("{}: {}", words[k], m.note);
+                        }
                         let word = match m.event.as_str() {
                             "kill" => "убийство",
                             "death" => "смерть",
@@ -537,10 +638,15 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
                         for (k, sh) in l.sheet.iter_mut().enumerate() {
                             sh.1 = kinds.get(k).copied().unwrap_or(9);
                         }
+                        l.sheet_notes = words.clone();
                         for m in seen.iter().rev().take(chunk.len()) {
                             let kd = kind_of(&m.event);
                             if kd != 0 {
                                 l.marks.push((off[m.file] + m.t, kd));
+                            }
+                            if matches!(m.event.as_str(), "kill" | "win" | "death") {
+                                let w = if m.event == "kill" { "убийство" } else if m.event == "win" { "победа" } else { "смерть" };
+                                l.found.push((off[m.file] + m.t, kd, if m.note.is_empty() { w.to_string() } else { format!("{w}: {}", m.note) }));
                             }
                         }
                         l.detail = detail;
@@ -580,8 +686,31 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
         let near = |m: &Moment| m.file == s.file && (m.t - s.t).abs() < 1.2;
         if spike[i] && !seen.iter().any(|m| near(m)) {
             // ИИ кадры смотрел, а убийства тут не нашёл — скорее всего, в ленте чужое убийство: не главный момент
-            let (score, what) = if seen.is_empty() { (6, "изменилась лента/надпись") } else { (4, "изменилась лента (может быть чужое убийство)") };
+            let near_shot = bursts.iter().any(|b| b.0 == s.file && s.t >= b.1 - 0.3 && s.t <= b.2 + 2.0);
+            let (score, what) = if !bursts.is_empty() && !near_shot {
+                (3, "изменилась лента, но ты не стрелял — скорее чужое убийство")
+            } else if seen.is_empty() {
+                (6, "изменилась лента/надпись")
+            } else {
+                (4, "изменилась лента (может быть чужое убийство)")
+            };
             moments.push(Moment { file: s.file, t: s.t, event: "hud".into(), score, note: what.into() });
+        }
+    }
+    // выстрелы: после серии поменялась лента/надпись — почти наверняка твоё убийство; нет — промах (слабый момент)
+    for (bi, b) in bursts.iter().enumerate() {
+        let near = |m: &Moment| m.file == b.0 && m.t >= b.1 - 0.5 && m.t <= b.2 + 2.0;
+        if moments.iter().any(|m| near(m) && matches!(m.event.as_str(), "kill" | "death" | "win")) {
+            continue;
+        }
+        moments.retain(|m| !(near(m) && m.event == "hud"));
+        let looked = seen.iter().any(|m| near(m));
+        let many = if b.3 > 1 { format!(" ×{}", b.3) } else { String::new() };
+        if burst_ev[bi] >= 1.0 {
+            let (event, score) = if looked { ("hud", 6) } else { ("kill", 7) };
+            moments.push(Moment { file: b.0, t: b.2, event: event.into(), score, note: format!("выстрел{many} → появилась надпись/лента") });
+        } else {
+            moments.push(Moment { file: b.0, t: b.2, event: "shot".into(), score: 2 + b.3.min(4) as i32 / 2, note: format!("выстрел{many}") });
         }
     }
     // пики движения (локальные максимумы), если моментов мало
@@ -631,6 +760,7 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
     let want_deaths = has(&["смерт", "умира", "умер", "умру", "убивают меня", "меня убива", "death", "die", "dying", "фейл", "fail", "провал"]);
     let want_text = has(&["подпис", "текст", "надпис", "титр", "caption", "text", "subtit"]);
     let want_outro = want_text || has(&["в конце", "концовк", "outro", "финал"]);
+    let want_title = want_text || has(&["заставк", "назван", "заголов", "title", "intro", "интро"]);
     if !want_deaths {
         // изменение ленты рядом со смертью — это строчка «тебя убили», а не твоё убийство
         let dt: Vec<(usize, f64)> = moments.iter().filter(|m| m.event == "death").map(|m| (m.file, m.t)).collect();
@@ -638,11 +768,27 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
     }
     let kills = moments.iter().filter(|m| m.event == "kill").count();
     let deaths = moments.iter().filter(|m| m.event == "death").count();
+    let misses = moments.iter().filter(|m| m.event == "shot").count();
     note(format!(
-        "Нашёл: убийств — {kills}, смертей — {deaths}, других ярких моментов — {}. Придумываю монтаж по твоей идее…",
-        moments.len() - kills - deaths
+        "Нашёл: убийств — {kills}, смертей — {deaths}{}, других ярких моментов — {}. Придумываю монтаж по твоей идее…",
+        if misses > 0 { format!(", выстрелов без убийства — {misses}") } else { String::new() },
+        moments.len() - kills - deaths - misses
     ));
     live(true, |l| {
+        l.found = moments
+            .iter()
+            .filter(|m| m.event == "kill" || m.event == "win" || (m.event == "hud" && m.score >= 6) || (want_deaths && m.event == "death"))
+            .map(|m| {
+                let w = match m.event.as_str() {
+                    "kill" => "убийство",
+                    "win" => "победа",
+                    "death" => "смерть",
+                    _ => "похоже на убийство",
+                };
+                (off[m.file] + m.t, if m.event == "hud" { MK_HUD } else { kind_of(&m.event) }, if m.note.is_empty() { w.to_string() } else { format!("{w}: {}", m.note) })
+            })
+            .collect();
+        l.look.clear();
         l.sheet.clear();
         l.stage = "ИИ придумывает монтаж по твоей идее…".into();
         l.detail = format!("убийств {kills} · смертей {deaths} · моментов всего {}", moments.len());
@@ -681,10 +827,19 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
         }
         act += &format!("запись {} (шаг {step:.0} с): {line}\n", fi + 1);
     }
+    let mut shots_txt = String::new();
+    for (fi, _) in durs.iter().enumerate() {
+        let v: Vec<String> = bursts.iter().filter(|b| b.0 == fi).take(150).map(|b| format!("{:.1}", b.2)).collect();
+        if !v.is_empty() {
+            shots_txt += &format!("запись {}: {}\n", fi + 1, v.join(", "));
+        }
+    }
     let idea_txt = if idea.trim().is_empty() { "Сделай клёвый динамичный монтаж лучших моментов." } else { idea.trim() };
     let user = format!(
         "Идея пользователя: {idea_txt}\n\nЗаписи:\n{desc}\nМоменты (запись, секунда, событие, оценка 0-10, что видно; \
-         hud — изменилась лента убийств или надпись, скорее всего убийство):\n{ml}\nАктивность:\n{act}"
+         hud — изменилась лента убийств или надпись, скорее всего убийство; shot — выстрел игрока без замеченного \
+         убийства, промах — бери, только если убийств мало):\n{ml}\nАктивность:\n{act}{}",
+        if shots_txt.is_empty() { String::new() } else { format!("\nВыстрелы игрока (секунды, по мышке во время записи):\n{shots_txt}") }
     );
     let mut plan = match ask(cfg, PLAN, &user, &[], 2500).ok().and_then(|t| parse_plan(&t, &durs)) {
         Some(p) => p,
@@ -713,7 +868,10 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
         let l = t.to_lowercase();
         ["подпиш", "subscribe", "лайк", "like", "канал", "channel"].iter().any(|w| l.contains(w))
     };
-    if !want_text || spam(&plan.subtitle) {
+    if !want_title || spam(&plan.title) {
+        plan.title.clear();
+    }
+    if !want_title || spam(&plan.subtitle) {
         plan.subtitle.clear();
     }
     if !want_outro || spam(&plan.outro) {
@@ -754,6 +912,15 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
     ));
     live(true, |l| {
         l.plan = plan.segs.iter().map(|s| (off[s.file] + s.a, off[s.file] + s.b)).collect();
+        l.found = plan
+            .segs
+            .iter()
+            .map(|s| {
+                let k = moments.iter().filter(|m| m.file == s.file && m.t >= s.a && m.t <= s.b && m.event == "kill").count();
+                let what = if k > 1 { format!("{k} убийства") } else if k == 1 { "убийство".to_string() } else { "момент".to_string() };
+                (off[s.file] + s.a, if k > 0 { MK_KILL } else { MK_FIGHT }, format!("{}–{} {what}", fmt_t(off[s.file] + s.a), fmt_t(off[s.file] + s.b)))
+            })
+            .collect();
         l.stage = format!("Собираю видео: {} кусков, ~{len:.0} с", plan.segs.len());
         l.detail = "Заставка, переходы, наезды, подписи — видеокарта пересжимает…".into();
         l.progress = 0.9;
@@ -851,7 +1018,16 @@ fn parse_plan(t: &str, durs: &[f64]) -> Option<Plan> {
 
 /// Запасной план без ИИ: куски вокруг лучших моментов.
 fn auto_plan(moments: &[Moment], durs: &[f64]) -> Plan {
-    let mut best: Vec<&Moment> = moments.iter().filter(|m| m.event != "death").collect();
+    // есть убийства — только они; нет — лучшие из остального (не больше 12)
+    let strong = |m: &Moment| matches!(m.event.as_str(), "kill" | "win") || (m.event == "hud" && m.score >= 6);
+    let mut best: Vec<&Moment> = moments.iter().filter(|m| strong(m)).collect();
+    if best.is_empty() {
+        let mut rest: Vec<&Moment> = moments.iter().filter(|m| m.event != "death").collect();
+        rest.sort_by_key(|m| -m.score);
+        rest.truncate(12);
+        rest.sort_by(|a, b| (a.file, a.t).partial_cmp(&(b.file, b.t)).unwrap_or(std::cmp::Ordering::Equal));
+        best = rest;
+    }
     if best.is_empty() {
         best = moments.iter().collect();
     }
@@ -871,7 +1047,7 @@ fn auto_plan(moments: &[Moment], durs: &[f64]) -> Plan {
             hits: Vec::new(),
         });
     }
-    let mut p = Plan { title: "ХАЙЛАЙТЫ".into(), subtitle: String::new(), segs, outro: String::new() };
+    let mut p = Plan { title: String::new(), subtitle: String::new(), segs, outro: String::new() };
     merge(&mut p.segs);
     p
 }

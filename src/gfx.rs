@@ -453,7 +453,127 @@ fn torn_edge(x: i32, base: i32, scale: f32, rng_seed: u32) -> i32 {
     base + (tooth * 4.0 * scale + jitter) as i32
 }
 
+/// Бумага с запасом по размеру (для растягивания окна): без виньетки справа и снизу — её добавляет
+/// `paper_crop` под нужный размер. Пятна раскладываются по x и y (без синусов на каждый пиксель) — быстро.
+pub fn paper_base(w: i32, h: i32, header: i32, scale: f32) -> Vec<u32> {
+    let (w, h) = (w.max(1), h.max(1));
+    let mut out = vec![0u32; (w * h) as usize];
+    let mut rng = Rng(0x9E37_79B9);
+    let edge: Vec<i32> = (0..w).map(|x| torn_edge(x, header, scale, 7)).collect();
+    let (paper, kraft) = (paper(), kraft());
+    let fiber_sign = if dark() { -1 } else { 1 };
+    // пятна: sin(fx)·1,3 + sin(1,7fy + 0,6fx) + cos(0,5fy)·0,8;  sin(A+B) = sinA·cosB + cosA·sinB
+    let fxs: Vec<(f32, f32, f32)> = (0..w)
+        .map(|x| {
+            let fx = x as f32 / (90.0 * scale);
+            (fx.sin() * 1.3, (fx * 0.6).sin(), (fx * 0.6).cos())
+        })
+        .collect();
+    let fys: Vec<(f32, f32, f32)> = (0..h)
+        .map(|y| {
+            let fy = y as f32 / (70.0 * scale);
+            ((fy * 1.7).sin(), (fy * 1.7).cos(), (fy * 0.5).cos() * 0.8)
+        })
+        .collect();
+    let shade_h = (4.0 * scale) as i32;
+    let shade_d = (4.0 * scale).max(1.0) as i32;
+    let vig_w = 24.0 * scale;
+    for y in 0..h {
+        let (sy, cy, c5) = fys[y as usize];
+        let row = (y * w) as usize;
+        for x in 0..w {
+            let (a, sx, cx) = fxs[x as usize];
+            let blotch = ((a + sy * cx + cy * sx + c5) * 1.4) as i32;
+            let e = edge[x as usize];
+            let n = rng.range(9) - 4;
+            let v = if y < e {
+                let grain = if rng.range(7) == 0 { -6 } else { 0 };
+                px(kraft, n + grain + blotch * 2 - (y * 6 / e.max(1)))
+            } else {
+                let d = y - e;
+                let shade = if d < shade_h { -14 + d * 14 / shade_d } else { 0 };
+                // виньетка у левого края (правый и нижний край — при обрезке под окно)
+                let ed = x as f32 / vig_w;
+                let vig = if ed < 1.0 { (-(1.0 - ed) * 7.0) as i32 } else { 0 };
+                px(paper, n / 2 + shade + blotch + vig)
+            };
+            out[row + x as usize] = v;
+        }
+    }
+    let fibers = (w * h) / (650.0 * scale * scale).max(1.0) as i32;
+    for _ in 0..fibers {
+        let mut x = rng.range(w as u32) as f32;
+        let mut y = rng.range(h as u32) as f32;
+        let ang = rng.range(628) as f32 / 100.0;
+        let len = (6 + rng.range(18)) as f32 * scale;
+        let (dx, dy) = (ang.cos(), ang.sin());
+        let dark = (5 + rng.range(6)) * fiber_sign;
+        let mut t = 0.0;
+        while t < len {
+            let (ix, iy) = (x as i32, y as i32);
+            if ix >= 0 && iy >= 0 && ix < w && iy < h {
+                let i = (iy * w + ix) as usize;
+                let c = out[i];
+                let f = |s: u32| ((s & 0xFF) as i32 - dark).clamp(0, 255) as u32;
+                out[i] = f(c >> 16) << 16 | f(c >> 8) << 8 | f(c);
+            }
+            x += dx;
+            y += dy;
+            t += 1.0;
+        }
+    }
+    out
+}
+
+/// Кусок бумаги `w`×`h` из базы шириной `bw` + лёгкая виньетка у правого и нижнего края (только на бумаге,
+/// не на картонной шапке).
+pub fn paper_crop(base: &[u32], bw: i32, w: i32, h: i32, header: i32, scale: f32) -> Vec<u32> {
+    let (w, h) = (w.max(1), h.max(1));
+    let mut out = vec![0u32; (w * h) as usize];
+    let bh = base.len() as i32 / bw.max(1);
+    for y in 0..h.min(bh) {
+        let s = (y * bw) as usize;
+        let d = (y * w) as usize;
+        let n = w.min(bw) as usize;
+        out[d..d + n].copy_from_slice(&base[s..s + n]);
+    }
+    let band = (24.0 * scale).max(1.0);
+    let bi = band.ceil() as i32;
+    let darken = |c: u32, k: i32| -> u32 {
+        let f = |v: u32| ((v & 0xFF) as i32 - k).clamp(0, 255) as u32;
+        f(c >> 16) << 16 | f(c >> 8) << 8 | f(c)
+    };
+    let vig = |d: i32| -> i32 {
+        let e = d as f32 / band;
+        if e < 1.0 { ((1.0 - e) * 7.0) as i32 } else { 0 }
+    };
+    // правый край
+    for x in (w - bi).max(0)..w {
+        let e = torn_edge(x, header, scale, 7);
+        for y in e.max(0)..h {
+            let d = (w - 1 - x).min(h - 1 - y);
+            let k = vig(d);
+            if k > 0 {
+                let i = (y * w + x) as usize;
+                out[i] = darken(out[i], k);
+            }
+        }
+    }
+    // низ (без правой полосы — она уже)
+    for y in (h - bi).max(0)..h {
+        for x in bi.min(w)..(w - bi).max(0) {
+            let k = vig(h - 1 - y);
+            if k > 0 {
+                let i = (y * w + x) as usize;
+                out[i] = darken(out[i], k);
+            }
+        }
+    }
+    out
+}
+
 /// Фон окна: бумага + картонная шапка высотой header с зубчатым краем и тенью.
+#[allow(dead_code)]
 pub fn paper_texture(w: i32, h: i32, header: i32, scale: f32) -> Vec<u32> {
     let (w, h) = (w.max(1), h.max(1));
     let mut out = vec![0u32; (w * h) as usize];

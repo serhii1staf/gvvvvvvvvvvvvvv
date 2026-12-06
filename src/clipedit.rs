@@ -164,6 +164,7 @@ fn save(o: &Opened, keep: &[(i64, i64)]) -> Result<PathBuf, String> {
     let werr = |e: windows::core::Error| e.message().to_string();
     let comp = MediaComposition::new().map_err(werr)?;
     let mut total = 0i64;
+    let mut parts: Vec<(PathBuf, f64, f64)> = Vec::new();
     for &(a, b) in keep {
         let (a, b) = (a.clamp(0, o.dur), b.clamp(0, o.dur));
         if b - a < TICKS / 10 {
@@ -174,11 +175,15 @@ fn save(o: &Opened, keep: &[(i64, i64)]) -> Result<PathBuf, String> {
         c.SetTrimTimeFromEnd(TimeSpan { Duration: o.dur - b }).map_err(werr)?;
         comp.Clips().and_then(|v| v.Append(&c)).map_err(werr)?;
         total += b - a;
+        parts.push((o.path.clone(), a as f64 / TICKS as f64, b as f64 / TICKS as f64));
     }
     if total == 0 {
         return Err("Нечего сохранять — выделен пустой кусок".into());
     }
-    render(&comp, out_path(&o.path), &o.file)
+    let out = render(&comp, out_path(&o.path), &o.file)?;
+    // выстрелы (для ИИ-монтажа) переезжают в обрезку
+    crate::rec::carry_marks(&parts, &out);
+    Ok(out)
 }
 
 /// Склеить записи по порядку. Новый файл — «Склейка.mp4» («Склейка 2.mp4»…) в папке первой записи.
@@ -189,11 +194,14 @@ fn join(paths: &[PathBuf]) -> Result<PathBuf, String> {
     }
     let comp = MediaComposition::new().map_err(werr)?;
     let mut first: Option<StorageFile> = None;
+    let mut parts: Vec<(PathBuf, f64, f64)> = Vec::new();
     for p in paths {
         let f = StorageFile::GetFileFromPathAsync(&hs(p)).and_then(|a| a.join()).map_err(|e| {
             format!("Не открылась запись {}: {}", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(), e.message())
         })?;
         let c = MediaClip::CreateFromFileAsync(&f).and_then(|a| a.join()).map_err(werr)?;
+        let d = c.OriginalDuration().map(|t| t.Duration as f64 / TICKS as f64).unwrap_or(0.0);
+        parts.push((p.clone(), 0.0, d));
         comp.Clips().and_then(|v| v.Append(&c)).map_err(werr)?;
         if first.is_none() {
             first = Some(f);
@@ -209,7 +217,9 @@ fn join(paths: &[PathBuf]) -> Result<PathBuf, String> {
         }
         n += 1;
     };
-    render(&comp, out, &first)
+    let out = render(&comp, out, &first)?;
+    crate::rec::carry_marks(&parts, &out);
+    Ok(out)
 }
 
 pub(crate) fn render(comp: &MediaComposition, out: PathBuf, like: &StorageFile) -> Result<PathBuf, String> {
