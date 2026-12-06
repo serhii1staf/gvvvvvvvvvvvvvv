@@ -575,6 +575,10 @@ impl App {
     }
     fn rbx_report_rect(&self) -> RECT {
         let c = self.rbx_game_card();
+        if self.rbx.in_game {
+            // в игре — маленькая кнопка в строке заголовка над карточкой, справа
+            return rect(c.right - self.s(190), c.top - self.s(25), c.right, c.top - self.s(3));
+        }
         let m = (c.left + c.right) / 2;
         rect(m - self.s(190), c.bottom - self.s(58), m + self.s(190), c.bottom - self.s(16))
     }
@@ -652,9 +656,8 @@ impl App {
                 }
                 if self.rbx.in_game && self.rbx.place_id != 0 {
                     v.push((RBXOPENG, self.rbx_openg_rect()));
-                } else if !self.rbx.in_game {
-                    v.push((RBXREPORT, self.rbx_report_rect()));
                 }
+                v.push((RBXREPORT, self.rbx_report_rect()));
             }
             TAB_XHAIR => {
                 for i in 0..xhair::STYLE_NAMES.len() {
@@ -2803,6 +2806,7 @@ impl App {
         }
         let ob = self.rbx_openg_rect();
         self.action_btn(hdc, RBXOPENG, &ob, "Открыть игру в браузере ↗", false);
+        self.option(hdc, RBXREPORT, &self.rbx_report_rect(), "Уже вышел? — отчёт", false, f.small);
 
         // ---- сервер ----
         card(hdc, &sc, CARD(), INK3(), self.s(2));

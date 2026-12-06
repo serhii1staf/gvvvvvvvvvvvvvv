@@ -301,6 +301,19 @@ fn stamp(line: &str) -> &str {
     }
 }
 
+/// Строки лога, после которых ты уже не в игре (выход в меню, отключение, вылет с сервера).
+/// Новая строка входа «! Joining game» снова ставит «в игре» — так что телепорт не мешает.
+const LEAVE_MARKS: [&str; 8] = [
+    "leaveUGCGame",
+    "Time to disconnect replication data",
+    "returnToLuaApp",
+    "Disconnection Notification",
+    "Sending disconnect with reason",
+    "NetworkClient:Remove",
+    "Connection lost - Cannot contact server",
+    "Lost connection with reason",
+];
+
 fn parse_line(st: &mut LogState, line: &str) {
     if line.contains("! Joining game '") {
         // ! Joining game '<jobId>' place <placeId> at <ip>
@@ -349,7 +362,7 @@ fn parse_line(st: &mut LogState, line: &str) {
         if st.place_id != 0 {
             st.in_game = true;
         }
-    } else if line.contains("leaveUGCGameInternal") || line.contains("Time to disconnect replication data") {
+    } else if LEAVE_MARKS.iter().any(|m| line.contains(m)) {
         st.in_game = false;
         let t = stamp(line);
         if !t.is_empty() {
@@ -566,6 +579,29 @@ pub fn report() -> String {
         );
         for m in marks.iter().rev().take(6).rev() {
             let _ = writeln!(o, "    · {m}\r");
+        }
+        // что Roblox писал после последнего входа: только время, раздел и начало строки (цифры скрыты)
+        if k == 0 {
+            if let Some(start) = text.rfind("! Joining game") {
+                let after: Vec<&str> = text[start..].lines().skip(1).collect();
+                let pick: Vec<&str> = after
+                    .iter()
+                    .copied()
+                    .filter(|l| {
+                        let low = l.to_lowercase();
+                        ["leave", "disconnect", "return", "teleport", "shutdown", "close", "lost", "remove", "exit", "destroy", "luaapp", "home"]
+                            .iter()
+                            .any(|w| low.contains(w))
+                    })
+                    .collect();
+                let _ = writeln!(o, "    после входа строк: {}, похожих на выход: {}\r", after.len(), pick.len());
+                let show: Vec<&str> = if pick.is_empty() { after.iter().rev().take(12).rev().copied().collect() } else { pick.iter().rev().take(25).rev().copied().collect() };
+                for l in show {
+                    let body = l.splitn(2, " [").nth(1).map(|b| format!("[{b}")).unwrap_or_default();
+                    let masked: String = body.chars().take(90).map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
+                    let _ = writeln!(o, "      {} {masked}\r", stamp(l));
+                }
+            }
         }
     }
     o
@@ -801,7 +837,7 @@ pub fn spawn(hwnd: isize) {
                 let ok = fetch_server(&mut info, st.place_id, &st.job_id);
                 info.server_state = if ok { 2 } else { 3 };
                 server_done = st.job_id.clone();
-                server_retry = Instant::now() + Duration::from_secs(if ok { 120 } else { 300 });
+                server_retry = Instant::now() + Duration::from_secs(if ok { 30 } else { 90 });
                 changed = true;
             }
             if st.job_id != server_done && !st.job_id.is_empty() {
@@ -827,13 +863,14 @@ pub fn spawn(hwnd: isize) {
                 }
                 if fetch_game(&mut info, st.universe_id, st.place_id) {
                     game_done = key;
-                    refresh = Instant::now() + Duration::from_secs(60);
+                    refresh = Instant::now() + Duration::from_secs(30);
                 } else {
                     retry_game = Instant::now() + Duration::from_secs(15);
                 }
                 changed = true;
-            } else if st.in_game && info.universe_id != 0 && Instant::now() >= refresh {
-                // сколько людей онлайн — обновляем раз в минуту
+            }
+            if st.in_game && info.universe_id != 0 && Instant::now() >= refresh {
+                // сколько людей онлайн во всей игре — раз в 30 секунд
                 if let Some(j) = get_json(&format!("https://games.roblox.com/v1/games?universeIds={}", info.universe_id)) {
                     if let Some(p) = j.pointer("/data/0/playing").and_then(|v| v.as_u64()) {
                         if p != info.playing {
@@ -842,7 +879,7 @@ pub fn spawn(hwnd: isize) {
                         }
                     }
                 }
-                refresh = Instant::now() + Duration::from_secs(60);
+                refresh = Instant::now() + Duration::from_secs(30);
             }
             if changed {
                 publish(&info);
