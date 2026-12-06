@@ -990,6 +990,25 @@ fn split_actions(t: &str) -> (String, Vec<String>) {
         }
     }
     out.push_str(rest);
+    // модель забыла скобки: «apply:quiet» прямо в тексте — тоже команда, а в тексте её не показываем
+    let mut bare = String::with_capacity(out.len());
+    let mut tail = out.as_str();
+    while let Some(i) = tail.find("apply:") {
+        let id: String = tail[i + 6..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        let known = ACTION_LIST.iter().any(|(a, _)| *a == id.to_lowercase());
+        bare.push_str(if known { tail[..i].trim_end_matches(|c: char| c == ' ' || c == '(' || c == '—') } else { &tail[..i + 6] });
+        if known {
+            let id = id.to_lowercase();
+            if !acts.contains(&id) {
+                acts.push(id.clone());
+            }
+            tail = tail[i + 6 + id.len()..].trim_start_matches(')');
+        } else {
+            tail = &tail[i + 6..];
+        }
+    }
+    bare.push_str(tail);
+    let out = bare;
     // убрать markdown-звёздочки и лишние пустые строки
     let out = out.replace("**", "").replace("### ", "").replace("## ", "").replace("`", "");
     let mut clean = String::new();

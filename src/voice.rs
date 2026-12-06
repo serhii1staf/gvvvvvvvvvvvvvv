@@ -17,6 +17,9 @@ static RESULT: Mutex<Option<Result<String, String>>> = Mutex::new(None);
 /// когда начали слушать (для таймера на кнопке)
 pub static STARTED: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// что отвечал сервер на каждую попытку (для проверки в CI)
+pub static DIAG: Mutex<String> = Mutex::new(String::new());
+
 const RATE: u32 = 16_000;
 const MAX_SECS: u64 = 55;
 
@@ -168,9 +171,24 @@ fn record() -> Result<Vec<i16>, String> {
 
 /// Речь → текст: Whisper на OVHcloud без ключа (2 запроса в минуту на модель — моделей две).
 pub fn transcribe(wav: &[u8]) -> Result<String, String> {
-    let url = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/audio/transcriptions";
     let mut last = String::new();
-    for model in ["whisper-large-v3-turbo", "whisper-large-v3", "whisper-large-v3-turbo"] {
+    let mut log: Vec<String> = Vec::new();
+    // общий адрес и «свой» адрес каждой модели — лимиты у них свои; при «занято» ждём чуть дольше
+    const OAI: &str = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/audio/transcriptions";
+    const V3: &str = "https://whisper-large-v3.endpoints.kepler.ai.cloud.ovh.net/api/openai_compat/v1/audio/transcriptions";
+    const TURBO: &str = "https://whisper-large-v3-turbo.endpoints.kepler.ai.cloud.ovh.net/api/openai_compat/v1/audio/transcriptions";
+    let plan: [(&str, &str, u64); 7] = [
+        (OAI, "whisper-large-v3-turbo", 0),
+        (OAI, "whisper-large-v3", 200),
+        (TURBO, "whisper-large-v3-turbo", 200),
+        (V3, "whisper-large-v3", 200),
+        (OAI, "whisper-large-v3-turbo", 4000),
+        (TURBO, "whisper-large-v3-turbo", 1000),
+        (OAI, "whisper-large-v3", 6000),
+    ];
+    for (url, model, pause) in plan {
+        std::thread::sleep(Duration::from_millis(pause));
+        let host: String = url[8..].chars().take_while(|c| *c != '.').collect();
         let b = "----AutoClickerVoice7MA4YWxkTrZu0gW";
         let mut body: Vec<u8> = Vec::with_capacity(wav.len() + 600);
         let field = |body: &mut Vec<u8>, name: &str, val: &str| {
@@ -185,7 +203,9 @@ pub fn transcribe(wav: &[u8]) -> Result<String, String> {
         body.extend_from_slice(wav);
         body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
         let headers = [format!("Content-Type: multipart/form-data; boundary={b}")];
-        match crate::net::request("POST", url, &headers, Some(&body[..]), 45_000) {
+        let r = crate::net::request("POST", url, &headers, Some(&body[..]), 45_000);
+        let snip = |resp: &[u8]| String::from_utf8_lossy(resp).chars().take(160).collect::<String>().replace('\n', " ");
+        match r {
             Some((200, resp)) => {
                 let v: serde_json::Value = serde_json::from_slice(&resp).unwrap_or_default();
                 let t = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
@@ -194,11 +214,22 @@ pub fn transcribe(wav: &[u8]) -> Result<String, String> {
                 }
                 return Ok(t);
             }
-            Some((429, _)) => last = "сервер распознавания занят (лимит в минуту)".into(),
-            Some((code, resp)) => last = format!("сервер распознавания ответил {code}: {}", String::from_utf8_lossy(&resp).chars().take(120).collect::<String>()),
-            None => last = "нет связи с сервером распознавания".into(),
+            Some((429, resp)) => {
+                log.push(format!("{host}/{model}: 429 {}", snip(&resp)));
+                last = "сервер распознавания занят (лимит в минуту)".into();
+            }
+            Some((code, resp)) => {
+                log.push(format!("{host}/{model}: {code} {}", snip(&resp)));
+                last = format!("сервер распознавания ответил {code}: {}", snip(&resp));
+            }
+            None => {
+                log.push(format!("{host}/{model}: нет связи"));
+                last = "нет связи с сервером распознавания".into();
+            }
         }
-        std::thread::sleep(Duration::from_millis(600));
+        if let Ok(mut d) = DIAG.lock() {
+            *d = log.join(" | ");
+        }
     }
     Err(format!("{last}. Можно говорить через голосовой ввод Windows: Win+H в поле чата."))
 }
@@ -208,6 +239,6 @@ pub fn self_test(wav: &str, out: &str) {
     let r = std::fs::read(wav).map_err(|e| e.to_string()).and_then(|d| transcribe(&d));
     let _ = std::fs::write(out, match r {
         Ok(t) => format!("OK {t}"),
-        Err(e) => format!("ERR {e}"),
+        Err(e) => format!("ERR {e} :: {}", DIAG.lock().map(|d| d.clone()).unwrap_or_default()),
     });
 }
