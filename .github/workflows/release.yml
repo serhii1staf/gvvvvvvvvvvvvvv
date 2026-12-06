@@ -685,12 +685,19 @@ jobs:
             if ($png) { Copy-Item $png.FullName docs/record-shot.png; Write-Host "::notice::Скриншот F8: $($png.Name) $($png.Length) байт" } else { Write-Host "::warning::Скриншот F8 не появился" }
             if ($mp4 -and $mp4.Length -gt 1000) {
               Write-Host "::notice::Запись F7: $($mp4.Name) $($mp4.Length) байт"
-              ClickApp 610 493                             # запись в списке → редактор
+              ClickApp 640 415                             # запись в списке → редактор
               Start-Sleep -Seconds 5
               Alive "открыть редактор"
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-editor.png"
-              ClickApp 871 513                             # «Сохранить»
+              ClickApp 609 462                             # «▶ Смотреть» — встроенный плеер
+              Start-Sleep -Milliseconds 1500
+              Alive "плеер"
+              [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+              AppShot "docs/screenshot-player.png"
+              ClickApp 609 462                             # пауза
+              Start-Sleep -Milliseconds 400
+              ClickApp 889 505                             # «4 · Сохранить»
               for ($k = 0; $k -lt 25 -and -not (Get-ChildItem $vd -Filter '*монтаж*.mp4' -ErrorAction SilentlyContinue); $k++) { Start-Sleep -Seconds 1 }
               Start-Sleep -Seconds 2
               Alive "сохранить монтаж"

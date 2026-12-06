@@ -34,6 +34,8 @@ pub enum Cmd {
     Thumb(i64),
     /// сохранить: куски (начало, конец) в тиках, которые оставить
     Save(Vec<(i64, i64)>),
+    /// склеить записи по порядку в один ролик
+    Join(Vec<PathBuf>),
 }
 
 pub enum Reply {
@@ -171,11 +173,45 @@ fn save(o: &Opened, keep: &[(i64, i64)]) -> Result<PathBuf, String> {
     if total == 0 {
         return Err("Нечего сохранять — выделен пустой кусок".into());
     }
-    let out = out_path(&o.path);
+    render(&comp, out_path(&o.path), &o.file)
+}
+
+/// Склеить записи по порядку. Новый файл — «Склейка.mp4» («Склейка 2.mp4»…) в папке первой записи.
+fn join(paths: &[PathBuf]) -> Result<PathBuf, String> {
+    let werr = |e: windows::core::Error| e.message().to_string();
+    if paths.len() < 2 {
+        return Err("Выбери хотя бы две записи".into());
+    }
+    let comp = MediaComposition::new().map_err(werr)?;
+    let mut first: Option<StorageFile> = None;
+    for p in paths {
+        let f = StorageFile::GetFileFromPathAsync(&hs(p)).and_then(|a| a.join()).map_err(|e| {
+            format!("Не открылась запись {}: {}", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(), e.message())
+        })?;
+        let c = MediaClip::CreateFromFileAsync(&f).and_then(|a| a.join()).map_err(werr)?;
+        comp.Clips().and_then(|v| v.Append(&c)).map_err(werr)?;
+        if first.is_none() {
+            first = Some(f);
+        }
+    }
+    let first = first.ok_or_else(|| "Нет записей".to_string())?;
+    let dir = paths[0].parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut n = 1;
+    let out = loop {
+        let p = dir.join(if n == 1 { "Склейка.mp4".to_string() } else { format!("Склейка {n}.mp4") });
+        if !p.exists() {
+            break p;
+        }
+        n += 1;
+    };
+    render(&comp, out, &first)
+}
+
+fn render(comp: &MediaComposition, out: PathBuf, like: &StorageFile) -> Result<PathBuf, String> {
     std::fs::File::create(&out).map_err(|e| format!("Не получилось создать файл: {e}"))?;
     let res = (|| -> windows::core::Result<TranscodeFailureReason> {
         let of = StorageFile::GetFileFromPathAsync(&hs(&out))?.join()?;
-        match MediaEncodingProfile::CreateFromFileAsync(&o.file).and_then(|a| a.join()) {
+        match MediaEncodingProfile::CreateFromFileAsync(like).and_then(|a| a.join()) {
             Ok(prof) => comp.RenderToFileWithProfileAsync(&of, MediaTrimmingPreference::Precise, &prof)?.join(),
             Err(_) => comp.RenderToFileAsync(&of)?.join(),
         }
@@ -228,6 +264,12 @@ fn worker(rx: Receiver<Cmd>) {
                             Err(e) => reply(Reply::Failed(format!("Кадр не открылся: {}", e.message()))),
                         }
                     }
+                }
+                Cmd::Join(list) => {
+                    reply(match join(&list) {
+                        Ok(p) => Reply::Saved(p),
+                        Err(e) => Reply::Failed(e),
+                    });
                 }
                 Cmd::Save(keep) => {
                     if let Some(o) = cur.as_ref() {

@@ -54,8 +54,10 @@ pub struct Opts {
 pub enum Event {
     /// запись сохранена (путь, длительность в секундах)
     Saved(PathBuf, u64),
-    /// скриншот сохранён
-    Shot(PathBuf),
+    /// запись правда пошла (кодировщик готов, окно присылает кадры) — окно игры для рамки
+    Started(isize),
+    /// скриншот сохранён (+ маленькая картинка для всплывашки)
+    Shot(PathBuf, crate::gfx::Img),
     /// что-то не вышло (текст для человека)
     Failed(String),
 }
@@ -65,6 +67,10 @@ static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 /// идёт сохранение (финал MP4) — новую запись пока не начинаем
 static FINISHING: AtomicBool = AtomicBool::new(false);
+/// запись запускается (кодировщик готовится в фоне)
+static STARTING: AtomicBool = AtomicBool::new(false);
+/// пока запускалась — уже попросили остановить
+static STOP_REQ: AtomicBool = AtomicBool::new(false);
 
 pub fn set_notify(hwnd: isize) {
     NOTIFY.store(hwnd, Relaxed);
@@ -244,18 +250,23 @@ impl GraphicsCaptureApiHandler for Handler {
             }
         }
 
-        // ровный темп: лишние кадры (игра быстрее, чем нужно) пропускаем
-        let ts = frame.timestamp().map_err(|e| e.to_string())?.Duration;
-        if let Some(next) = self.next_ts {
-            if ts < next - self.period / 4 {
-                return Ok(());
-            }
-            self.next_ts = Some(if ts > next + self.period * 4 { ts + self.period } else { next + self.period });
-        } else {
-            self.next_ts = Some(ts + self.period);
-        }
         let mut g = self.sh.enc.lock().map_err(|_| "encoder lock".to_string())?;
         if let Some(enc) = g.as_mut() {
+            // кодировщик ещё разгоняется или не успевает — кадр пропускаем, а не копим
+            // (иначе начало видео «тупит»: кадры перезаписывались, пока он стартовал)
+            if !enc.ready() || enc.queued() >= 4 {
+                return Ok(());
+            }
+            // ровный темп: лишние кадры (игра быстрее, чем нужно) пропускаем
+            let ts = frame.timestamp().map_err(|e| e.to_string())?.Duration;
+            if let Some(next) = self.next_ts {
+                if ts < next - self.period / 4 {
+                    return Ok(());
+                }
+                self.next_ts = Some(if ts > next + self.period * 4 { ts + self.period } else { next + self.period });
+            } else {
+                self.next_ts = Some(ts + self.period);
+            }
             enc.set_crop(x, y);
             if let Err(e) = enc.send_frame(frame) {
                 let msg = format!("Кодировщик видео остановился: {e}");
@@ -264,7 +275,9 @@ impl GraphicsCaptureApiHandler for Handler {
                 }
                 return Err(msg);
             }
-            self.sh.frames.fetch_add(1, Relaxed);
+            if self.sh.frames.fetch_add(1, Relaxed) == 0 {
+                push(Event::Started(self.sh.hwnd));
+            }
         }
         Ok(())
     }
@@ -275,12 +288,26 @@ impl GraphicsCaptureApiHandler for Handler {
 }
 
 fn save_png(bgra: Vec<u8>, w: u32, h: u32) {
+    let mut thumb = crate::gfx::Img::default();
     let res = (|| -> Result<PathBuf, String> {
         let p = new_path("Скриншот", "png")?;
         let mut rgba = bgra;
         for c in rgba.chunks_exact_mut(4) {
             c.swap(0, 2);
             c[3] = 255;
+        }
+        // маленькая копия для всплывашки (берём каждый n-й пиксель — быстро)
+        let n = ((w / 360).max(h / 220)).max(1) as usize;
+        let (tw, th) = (w as usize / n, h as usize / n);
+        if tw > 0 && th > 0 {
+            let mut px = Vec::with_capacity(tw * th);
+            for y in 0..th {
+                for x in 0..tw {
+                    let i = ((y * n) * w as usize + x * n) * 4;
+                    px.push(0xFF00_0000 | (rgba[i + 2] as u32) << 16 | (rgba[i + 1] as u32) << 8 | rgba[i] as u32);
+                }
+            }
+            thumb = crate::gfx::Img { w: tw as i32, h: th as i32, px };
         }
         let f = std::fs::File::create(&p).map_err(|e| format!("Не получилось сохранить скриншот: {e}"))?;
         let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
@@ -292,7 +319,7 @@ fn save_png(bgra: Vec<u8>, w: u32, h: u32) {
         Ok(p)
     })();
     push(match res {
-        Ok(p) => Event::Shot(p),
+        Ok(p) => Event::Shot(p, thumb),
         Err(e) => Event::Failed(e),
     });
 }
@@ -303,17 +330,24 @@ fn start_capture(hwnd: isize, sh: Arc<Shared>, one_shot: bool) -> Result<Control
     let cursor = if sh.opts.hide_cursor { CursorCaptureSettings::WithoutCursor } else { CursorCaptureSettings::WithCursor };
     let mut last = String::new();
     // жёлтую рамку и курсор умеют выключать не все Windows — тогда пробуем попроще
-    for (border, cur) in [
-        (DrawBorderSettings::WithoutBorder, cursor),
-        (DrawBorderSettings::Default, cursor),
-        (DrawBorderSettings::Default, CursorCaptureSettings::Default),
+    // Windows 11 умеет сама присылать кадры не чаще нужного — меньше работы видеокарте во время игры
+    let paced = if one_shot {
+        MinimumUpdateIntervalSettings::Default
+    } else {
+        MinimumUpdateIntervalSettings::Custom(Duration::from_micros(1_000_000 / sh.opts.fps.clamp(10, 120) as u64 - 500))
+    };
+    for (border, cur, iv) in [
+        (DrawBorderSettings::WithoutBorder, cursor, paced),
+        (DrawBorderSettings::WithoutBorder, cursor, MinimumUpdateIntervalSettings::Default),
+        (DrawBorderSettings::Default, cursor, MinimumUpdateIntervalSettings::Default),
+        (DrawBorderSettings::Default, CursorCaptureSettings::Default, MinimumUpdateIntervalSettings::Default),
     ] {
         let settings = Settings::new(
             Window::from_raw_hwnd(hwnd as *mut c_void),
             cur,
             border,
             SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Default,
+            iv,
             DirtyRegionSettings::Default,
             ColorFormat::Bgra8,
             (sh.clone(), one_shot),
@@ -335,7 +369,12 @@ struct Session {
 }
 
 pub fn recording() -> bool {
-    SESSION.lock().map(|s| s.is_some()).unwrap_or(false)
+    STARTING.load(Relaxed) || SESSION.lock().map(|s| s.is_some()).unwrap_or(false)
+}
+
+/// Запись запускается (ещё нет кадров).
+pub fn starting() -> bool {
+    STARTING.load(Relaxed)
 }
 
 pub fn finishing() -> bool {
@@ -359,8 +398,9 @@ fn check_window(hwnd: isize) -> Result<(), String> {
     Ok(())
 }
 
-/// Начать запись окна.
-pub fn start(hwnd: isize, opts: Opts) -> Result<PathBuf, String> {
+/// Начать запись окна. Кодировщик готовится в фоне (окно программы и игра не подвисают);
+/// когда пойдут кадры — придёт `Event::Started`, если не вышло — `Event::Failed`.
+pub fn start(hwnd: isize, opts: Opts) -> Result<(), String> {
     if recording() {
         return Err("Запись уже идёт".into());
     }
@@ -368,6 +408,36 @@ pub fn start(hwnd: isize, opts: Opts) -> Result<PathBuf, String> {
         return Err("Подожди секунду — сохраняю прошлую запись".into());
     }
     check_window(hwnd)?;
+    STARTING.store(true, Relaxed);
+    STOP_REQ.store(false, Relaxed);
+    std::thread::spawn(move || {
+        let res = begin(hwnd, opts);
+        let stop_now = STOP_REQ.swap(false, Relaxed);
+        match res {
+            Ok(sess) => {
+                if let Ok(mut g) = SESSION.lock() {
+                    *g = Some(sess);
+                }
+                STARTING.store(false, Relaxed);
+                if stop_now {
+                    stop();
+                }
+            }
+            Err(e) => {
+                STARTING.store(false, Relaxed);
+                push(Event::Failed(e));
+            }
+        }
+    });
+    Ok(())
+}
+
+fn begin(hwnd: isize, opts: Opts) -> Result<Session, String> {
+    unsafe {
+        // кодировщик и захват — не важнее игры
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
     let (w, h) = unsafe {
         let mut cr: RECT = std::mem::zeroed();
         GetClientRect(hwnd as HWND, &mut cr);
@@ -395,7 +465,10 @@ pub fn start(hwnd: isize, opts: Opts) -> Result<PathBuf, String> {
     let (enc, audio) = match make(opts.audio) {
         Ok(e) => (e, opts.audio),
         Err(_) if opts.audio => (make(false).map_err(|e| format!("Видеокодировщик Windows не запустился: {e}"))?, false),
-        Err(e) => return Err(format!("Видеокодировщик Windows не запустился: {e}")),
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("Видеокодировщик Windows не запустился: {e}"));
+        }
     };
     let sh = Arc::new(Shared {
         hwnd,
@@ -418,14 +491,15 @@ pub fn start(hwnd: isize, opts: Opts) -> Result<PathBuf, String> {
         let s = sh.clone();
         std::thread::spawn(move || audio_loop(&s))
     });
-    if let Ok(mut g) = SESSION.lock() {
-        *g = Some(Session { control: Some(control), sh, path: path.clone(), started: Instant::now(), audio: audio_th });
-    }
-    Ok(path)
+    Ok(Session { control: Some(control), sh, path, started: Instant::now(), audio: audio_th })
 }
 
 /// Остановить запись (файл дописывается в фоне, потом придёт событие).
 pub fn stop() {
+    if STARTING.load(Relaxed) {
+        STOP_REQ.store(true, Relaxed);
+        return;
+    }
     let Some(mut s) = SESSION.lock().ok().and_then(|mut g| g.take()) else { return };
     FINISHING.store(true, Relaxed);
     std::thread::spawn(move || {
@@ -441,7 +515,7 @@ pub fn stop() {
         let ev = if frames == 0 {
             let _ = std::fs::remove_file(&s.path);
             let why = s.sh.err.lock().ok().and_then(|g| g.clone()).or(cap_err).unwrap_or_else(|| {
-                "окно не показало ни одного кадра (свёрнуто или закрыто?)".into()
+                "запись не успела начаться (окно свёрнуто, закрыто или остановили сразу)".into()
             });
             Event::Failed(format!("Не записалось: {why}"))
         } else if let Err(e) = fin {
@@ -530,6 +604,10 @@ fn pad_silence(t0: Instant, sent: u64, out: &mut Vec<i16>) {
 }
 
 fn audio_loop(sh: &Shared) {
+    // звук начинаем вместе с первым кадром видео — иначе он обгонит картинку
+    while sh.frames.load(Relaxed) == 0 && !sh.stop_audio.load(Relaxed) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let t0 = Instant::now();
     let mut sent = 0u64;
     let mut out: Vec<i16> = Vec::with_capacity(48_000);

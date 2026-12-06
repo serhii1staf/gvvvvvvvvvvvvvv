@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::path::Path;
-use std::sync::atomic::{self, AtomicBool};
+use std::sync::atomic::{self, AtomicBool, AtomicUsize};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -771,6 +771,10 @@ pub struct VideoEncoder {
     crop_y: u32,
     ring: Vec<CachedSurface>,
     ring_pos: usize,
+    /// the transcoder asked for its first sample (hardware encoder is warmed up)
+    started: Arc<AtomicBool>,
+    /// frames sent but not yet taken by the transcoder
+    queued: Arc<AtomicUsize>,
 }
 
 impl VideoEncoder {
@@ -827,6 +831,8 @@ impl VideoEncoder {
         audio_receiver: AudioFrameReceiver,
         audio_block_align: u32,
         audio_sample_rate: u32,
+        started: Arc<AtomicBool>,
+        queued: Arc<AtomicUsize>,
     ) -> Result<i64, VideoEncoderError> {
         let token = media_stream_source.SampleRequested(&TypedEventHandler::<
             MediaStreamSource,
@@ -838,6 +844,7 @@ impl VideoEncoder {
 
             let request = sample_requested.Request()?;
             let is_audio = request.StreamDescriptor()?.cast::<AudioStreamDescriptor>().is_ok();
+            started.store(true, atomic::Ordering::Relaxed);
 
             // Always offload blocking work to the thread pool; never block the MSS event
             // thread.
@@ -887,11 +894,15 @@ impl VideoEncoder {
             } else {
                 let request_clone = request;
                 let frame_receiver = frame_receiver.clone();
+                let queued = queued.clone();
                 ThreadPool::RunWithPriorityAndOptionsAsync(
                     &WorkItemHandler::new(move |_| {
                         let value = frame_receiver.lock().recv();
                         match value {
                             Ok(Some((source, timestamp))) => {
+                                let _ = queued.fetch_update(atomic::Ordering::Relaxed, atomic::Ordering::Relaxed, |q| {
+                                    Some(q.saturating_sub(1))
+                                });
                                 let sample = match source {
                                     VideoEncoderSource::DirectX(surface) => {
                                         MediaStreamSample::CreateFromDirect3D11Surface(&surface.0, timestamp)?
@@ -983,6 +994,8 @@ impl VideoEncoder {
 
         let frame_receiver = Arc::new(Mutex::new(frame_receiver_raw));
         let audio_receiver = Arc::new(Mutex::new(audio_receiver_raw));
+        let started = Arc::new(AtomicBool::new(false));
+        let queued = Arc::new(AtomicUsize::new(0));
 
         let sample_requested = Self::attach_sample_requested_handlers(
             &media_stream_source,
@@ -992,6 +1005,8 @@ impl VideoEncoder {
             audio_receiver,
             audio_block_align,
             audio_sr,
+            started.clone(),
+            queued.clone(),
         )?;
 
         let media_transcoder = MediaTranscoder::new()?;
@@ -1049,6 +1064,8 @@ impl VideoEncoder {
             crop_y: 0,
             ring: Vec::new(),
             ring_pos: 0,
+            started,
+            queued,
         })
     }
 
@@ -1136,6 +1153,8 @@ impl VideoEncoder {
 
         let frame_receiver = Arc::new(Mutex::new(frame_receiver_raw));
         let audio_receiver = Arc::new(Mutex::new(audio_receiver_raw));
+        let started = Arc::new(AtomicBool::new(false));
+        let queued = Arc::new(AtomicUsize::new(0));
 
         let sample_requested = Self::attach_sample_requested_handlers(
             &media_stream_source,
@@ -1145,6 +1164,8 @@ impl VideoEncoder {
             audio_receiver,
             audio_block_align,
             audio_sr,
+            started.clone(),
+            queued.clone(),
         )?;
 
         let media_transcoder = MediaTranscoder::new()?;
@@ -1190,6 +1211,8 @@ impl VideoEncoder {
             crop_y: 0,
             ring: Vec::new(),
             ring_pos: 0,
+            started,
+            queued,
         })
     }
 
@@ -1200,8 +1223,19 @@ impl VideoEncoder {
         self.crop_y = y;
     }
 
+    /// AutoClicker patch: the transcoder is running and takes samples. Frames sent before that
+    /// would pile up and (with a ring of surfaces) be overwritten — the start of the video stuttered.
+    pub fn ready(&self) -> bool {
+        self.started.load(atomic::Ordering::Relaxed)
+    }
+
+    /// AutoClicker patch: frames waiting for the transcoder (skip new frames when it lags behind).
+    pub fn queued(&self) -> usize {
+        self.queued.load(atomic::Ordering::Relaxed)
+    }
+
     fn build_padded_surface(&mut self, frame: &Frame) -> Result<SendDirectX<IDirect3DSurface>, VideoEncoderError> {
-        const RING: usize = 6;
+        const RING: usize = 10;
         let frame_format = frame.color_format();
         let stale = self.ring.first().is_some_and(|c| {
             c.format != frame_format || c.width != self.target_width || c.height != self.target_height
@@ -1277,6 +1311,7 @@ impl VideoEncoder {
 
         let surface = self.build_padded_surface(frame)?;
 
+        self.queued.fetch_add(1, atomic::Ordering::Relaxed);
         self.frame_sender.send(Some((VideoEncoderSource::DirectX(surface), timestamp)))?;
 
         if self.error_notify.load(atomic::Ordering::Relaxed)
