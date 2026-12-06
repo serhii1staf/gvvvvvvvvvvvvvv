@@ -186,9 +186,29 @@ fn find_key<'a>(v: &'a serde_json::Value, key: &str, out: &mut Vec<&'a serde_jso
     }
 }
 
+/// Первый JSON после `marker`, в котором есть ключ `key` (маркер встречается на странице несколько раз).
+fn json_with(page: &str, marker: &str, key: &str) -> Option<serde_json::Value> {
+    let mut from = 0;
+    for _ in 0..8 {
+        let i = page[from..].find(marker)? + from;
+        from = i + marker.len();
+        if let Some(v) = json_after(&page[i..], marker) {
+            if v.get(key).is_some() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 fn json_after(page: &str, marker: &str) -> Option<serde_json::Value> {
     let i = page.find(marker)? + marker.len();
     let s = &page[i..];
+    // сразу после маркера должно идти «= {» / «": {» — иначе это упоминание, а не данные
+    let lead = s.trim_start_matches(|c: char| c == ' ' || c == '=' || c == '"' || c == ':' || c == ']');
+    if !lead.starts_with('{') {
+        return None;
+    }
     let s = &s[s.find('{')?..];
     // вырезаем объект по балансу скобок (с учётом строк)
     let (mut depth, mut in_str, mut esc) = (0i32, false, false);
@@ -222,7 +242,7 @@ fn json_after(page: &str, marker: &str) -> Option<serde_json::Value> {
 pub fn youtube(q: &str) -> Vec<(String, String, String, String, String)> {
     let mut out = Vec::new();
     let Some(page) = get(&format!("https://www.youtube.com/results?hl=ru&search_query={}", enc(q))) else { return out };
-    let Some(data) = json_after(&page, "ytInitialData") else { return out };
+    let Some(data) = json_with(&page, "ytInitialData", "contents") else { return out };
     let mut found = Vec::new();
     find_key(&data, "videoRenderer", &mut found, 8);
     for v in found {
@@ -246,8 +266,18 @@ pub fn read(url: &str) -> Result<String, String> {
     }
     let page = get(url).ok_or("страница не открылась")?;
     if url.contains("youtube.com/watch") || url.contains("youtu.be/") {
-        let pr = json_after(&page, "ytInitialPlayerResponse").ok_or("YouTube не отдал данные видео")?;
-        let d = pr.get("videoDetails").cloned().unwrap_or_default();
+        let pr = json_with(&page, "ytInitialPlayerResponse", "videoDetails").unwrap_or_default();
+        let mut d = pr.get("videoDetails").cloned().unwrap_or_default();
+        if d.get("title").is_none() {
+            // запасной путь: oEmbed даёт хотя бы название и канал
+            let o = get(&format!("https://www.youtube.com/oembed?format=json&url={}", enc(url)))
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .ok_or("YouTube не отдал данные видео")?;
+            d = serde_json::json!({
+                "title": o.get("title").cloned().unwrap_or_default(),
+                "author": o.get("author_name").cloned().unwrap_or_default(),
+            });
+        }
         let s = |k: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
         let secs: u64 = s("lengthSeconds").parse().unwrap_or(0);
         let mut txt = format!(
