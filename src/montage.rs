@@ -125,6 +125,7 @@ pub fn start(cfg: ai::Cfg, files: Vec<PathBuf>, idea: String) {
                 ));
                 live(true, |l| {
                     l.stage = format!("✓ Готово: «{name}»");
+                    l.detail = "Ролик — первый в списке во вкладке «Запись». Не понравилось — напиши, что поменять.".into();
                     l.progress = 1.0;
                     l.done = true;
                     l.sheet.clear();
@@ -302,7 +303,8 @@ zoom — резкий наезд камеры в момент focus (хорош�
 ролик); flash — перед эффектными моментами, fade — смена сцены, cut — обычная склейка; подписи короткие и живые, \
 не на каждом куске, СТРОГО на том языке, на котором написана идея пользователя (любой язык); общая длина — как \
 просит пользователь, иначе 20–60 с (если моментов много — до 90 с); меню, загрузку и долгий экран смерти не бери; \
-порядок — по времени, если идея не просит другого.";
+порядок — по времени, если идея не просит другого; куски НЕ должны пересекаться (если убийства идут подряд — \
+один кусок на серию или куски встык: конец одного = начало следующего).";
 
 fn kind_of(event: &str) -> u8 {
     match event {
@@ -836,6 +838,42 @@ fn merge(segs: &mut Vec<Seg>) {
     *segs = out;
 }
 
+/// Куски не должны показывать одно и то же дважды: пересечение с уже взятым куском той же записи обрезается
+/// (остаётся бо́льшая часть), а кусок короче 0,8 с выбрасывается. Повтор (replay) делает сборка — отдельно.
+fn no_overlap(segs: &mut Vec<Seg>, moments: &[Moment]) {
+    let mut out: Vec<Seg> = Vec::new();
+    for mut s in segs.drain(..) {
+        for p in out.iter().filter(|p| p.file == s.file) {
+            if s.b <= p.a || s.a >= p.b {
+                continue;
+            }
+            if s.a >= p.a && s.b <= p.b {
+                s.b = s.a; // целиком внутри уже взятого
+                break;
+            }
+            let left = (p.a - s.a).max(0.0);
+            let right = (s.b - p.b).max(0.0);
+            if right >= left {
+                s.a = p.b;
+            } else {
+                s.b = p.a;
+            }
+        }
+        if s.b - s.a < 0.8 {
+            continue;
+        }
+        if s.focus.is_some_and(|f| f < s.a || f > s.b) {
+            s.focus = moments
+                .iter()
+                .filter(|m| m.file == s.file && m.t > s.a && m.t < s.b)
+                .max_by_key(|m| (m.event == "kill") as i32 * 20 + m.score)
+                .map(|m| m.t);
+        }
+        out.push(s);
+    }
+    *segs = out;
+}
+
 /// Дополнить план: если ИИ пропустил больше половины убийств — добавить их; у каждого куска — главный момент.
 /// Возвращает, сколько кусков добавлено.
 fn complete_plan(plan: &mut Plan, moments: &[Moment], durs: &[f64]) -> usize {
@@ -874,6 +912,7 @@ fn complete_plan(plan: &mut Plan, moments: &[Moment], durs: &[f64]) -> usize {
                 .map(|m| m.t);
         }
     }
+    no_overlap(&mut plan.segs, moments);
     // повторов — не больше двух
     let mut rp = 0;
     for s in plan.segs.iter_mut() {
