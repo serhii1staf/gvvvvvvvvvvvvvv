@@ -1088,7 +1088,7 @@ jobs:
             $rpf = Get-ChildItem $vd -Filter 'Повтор*.mp4' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
             if ($rp -notmatch '^OK' -or -not $rpf) { Write-Host "::error::Повтор не сохранился: $rp || $rpTrace"; exit 1 }
             $rpd = [double]((& ffprobe -v error -show_entries format=duration -of csv=p=0 "$($rpf.FullName)") | Select-Object -First 1)
-            Write-Host "::notice::Повтор: $rp | длина файла $([math]::Round($rpd, 1)) с | $rpTrace"
+            Add-Content (Join-Path $env:TEMP 'ci-new.txt') "Повтор: $rp | длина файла $([math]::Round($rpd, 1)) с | $rpTrace"
             if ($rpd -lt 11 -or $rpd -gt 19) { Write-Host "::error::Повтор не той длины: $rpd с (ждали ~15)"; exit 1 }
             # галочка «Повтор» на вкладке «Запись» (Roblox на раннере без окна — повтор ждёт игру)
             Tab 8
@@ -1110,7 +1110,7 @@ jobs:
             Start-Sleep -Milliseconds 800
             $cb = (& powershell.exe -NoProfile -STA -Command "(Get-Clipboard -Format FileDropList | ForEach-Object { `$_.FullName }) -join '|'") -join ''
             if ($cb -notlike "*$($rpf.BaseName -replace '^\D+', '')*") { Write-Host "::error::Файл не попал в буфер обмена: '$cb'"; exit 1 }
-            Write-Host "::notice::Поделиться → Discord/Telegram: в буфере файл $cb"
+            Add-Content (Join-Path $env:TEMP 'ci-new.txt') "Поделиться → Discord/Telegram: в буфере файл $cb"
             ClickApp 665 280                               # «Вертикально 9:16»
             $vt = $null
             for ($k = 0; $k -lt 240 -and -not $vt; $k++) {
@@ -1125,9 +1125,9 @@ jobs:
               Write-Host "::error::Копия 9:16 не появилась: $vtr"; exit 1
             }
             Start-Sleep -Seconds 2
-            $wh = ((& ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$($vt.FullName)") | Select-Object -First 1).Trim()
-            Write-Host "::notice::Копия 9:16: $($vt.Name) $($vt.Length) байт, $wh"
-            if ($wh -ne '1080x1920') { Write-Host "::error::Копия не 1080x1920: $wh"; exit 1 }
+            $vwh = ((& ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$($vt.FullName)") | Select-Object -First 1).Trim()
+            Add-Content (Join-Path $env:TEMP 'ci-new.txt') "Копия 9:16: $($vt.Name) $($vt.Length) байт, $vwh"
+            if ($vwh -ne '1080x1920') { Write-Host "::error::Копия не 1080x1920: $vwh"; exit 1 }
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-share-done.png"
             ClickApp 883 104                               # «← К записям»
@@ -1146,7 +1146,7 @@ jobs:
             ClickApp 844 315                               # «Готово»
             Start-Sleep -Milliseconds 400
             Alive "настройки разделов"
-            Write-Host "::notice::Настройки: раздел FPS убирается из меню и возвращается; Повтор, Поделиться — работают"
+            Add-Content (Join-Path $env:TEMP 'ci-new.txt') "Настройки: раздел FPS убирается из меню и возвращается; Повтор, Поделиться — работают"
             # ---- 7. вкладка «FPS»: ускорение и перезапуск Roblox ----
             Tab 4
             Start-Sleep -Milliseconds 2500                 # ускорение пересчитывается раз в 2 с
@@ -1256,6 +1256,8 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
+          $ciNew = Join-Path $env:TEMP 'ci-new.txt'
+          if (Test-Path $ciNew) { Write-Host "::notice::Новое в 2.21: $((Get-Content $ciNew) -join ' || ')" }
           $rbv = Join-Path $env:LOCALAPPDATA 'Roblox\Versions\version-ci-test'
           $out = @()
           foreach ($f in @('PlatformContent\pc\textures\sky\sky512_bk.tex', 'PlatformContent\pc\textures\sky\indoor512_bk.tex', 'content\sky\sun.jpg', 'content\sky\moon.jpg')) {
