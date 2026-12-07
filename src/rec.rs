@@ -60,6 +60,8 @@ pub enum Event {
     Shot(PathBuf, crate::gfx::Img),
     /// что-то не вышло (текст для человека)
     Failed(String),
+    /// «Повтор» сохранён: файл и сколько секунд в нём
+    Replay(PathBuf, u64),
 }
 
 static NOTIFY: AtomicIsize = AtomicIsize::new(0);
@@ -291,6 +293,8 @@ struct Shared {
     skipped: AtomicU64,
     stop_audio: AtomicBool,
     err: Mutex<Option<String>>,
+    /// захват для «Повтора» (фоновый): без рамки записи и без отметок выстрелов
+    replay: bool,
 }
 
 struct Handler {
@@ -363,7 +367,7 @@ impl GraphicsCaptureApiHandler for Handler {
                 }
                 return Err(msg);
             }
-            if self.sh.frames.fetch_add(1, Relaxed) == 0 {
+            if self.sh.frames.fetch_add(1, Relaxed) == 0 && !self.sh.replay {
                 // первый кадр видео — от него считаем время отметок (выстрелов)
                 if let Ok(mut m) = MARKS.lock() {
                     m.clear();
@@ -528,12 +532,16 @@ pub fn start(hwnd: isize, opts: Opts) -> Result<(), String> {
     Ok(())
 }
 
-fn begin(hwnd: isize, opts: Opts) -> Result<Session, String> {
-    unsafe {
-        // кодировщик и захват — не важнее игры
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
+/// Размер кадра, FPS и битрейт для окна (одинаково для записи и «Повтора»).
+#[derive(Clone, Copy)]
+struct EncParams {
+    w: u32,
+    h: u32,
+    fps: u32,
+    bitrate: u32,
+}
+
+fn enc_params(hwnd: isize, opts: &Opts) -> EncParams {
     let (w, h) = unsafe {
         let mut cr: RECT = std::mem::zeroed();
         GetClientRect(hwnd as HWND, &mut cr);
@@ -549,15 +557,28 @@ fn begin(hwnd: isize, opts: Opts) -> Result<Session, String> {
         _ => 0.24,
     };
     let bitrate = ((w as f64 * h as f64 * fps as f64 * k) as u32).clamp(4_000_000, 80_000_000);
+    EncParams { w, h, fps, bitrate }
+}
+
+fn new_encoder(p: EncParams, audio: bool, path: &Path) -> Result<VideoEncoder, String> {
+    VideoEncoder::new(
+        VideoSettingsBuilder::new(p.w, p.h).sub_type(VideoSettingsSubType::H264).bitrate(p.bitrate).frame_rate(p.fps),
+        if audio { AudioSettingsBuilder::default() } else { AudioSettingsBuilder::default().disabled(true) },
+        ContainerSettingsBuilder::default(),
+        path,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn begin(hwnd: isize, opts: Opts) -> Result<Session, String> {
+    unsafe {
+        // кодировщик и захват — не важнее игры
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    let ep = enc_params(hwnd, &opts);
     let path = new_path("Roblox", "mp4")?;
-    let make = |audio: bool| {
-        VideoEncoder::new(
-            VideoSettingsBuilder::new(w, h).sub_type(VideoSettingsSubType::H264).bitrate(bitrate).frame_rate(fps),
-            if audio { AudioSettingsBuilder::default() } else { AudioSettingsBuilder::default().disabled(true) },
-            ContainerSettingsBuilder::default(),
-            &path,
-        )
-    };
+    let make = |audio: bool| new_encoder(ep, audio, &path);
     let (enc, audio) = match make(opts.audio) {
         Ok(e) => (e, opts.audio),
         Err(_) if opts.audio => (make(false).map_err(|e| format!("Видеокодировщик Windows не запустился: {e}"))?, false),
@@ -575,6 +596,7 @@ fn begin(hwnd: isize, opts: Opts) -> Result<Session, String> {
         skipped: AtomicU64::new(0),
         stop_audio: AtomicBool::new(false),
         err: Mutex::new(None),
+        replay: false,
     });
     let control = match start_capture(hwnd, sh.clone(), false) {
         Ok(c) => c,
@@ -667,6 +689,7 @@ pub fn screenshot(hwnd: isize, opts: Opts) -> Result<(), String> {
         skipped: AtomicU64::new(0),
         stop_audio: AtomicBool::new(true),
         err: Mutex::new(None),
+        replay: false,
     });
     let control = start_capture(hwnd, sh, true)?;
     std::thread::spawn(move || {
@@ -837,4 +860,427 @@ pub fn file_label(p: &Path) -> String {
     let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mb = std::fs::metadata(p).map(|m| m.len() as f64 / 1_048_576.0).unwrap_or(0.0);
     format!("{name} · {mb:.1} МБ")
+}
+
+// ---------------- «Повтор»: последние N секунд игры всегда под рукой ----------------
+// Как «Клип» в Medal и «Мгновенный повтор» в ShadowPlay: программа всё время пишет игру кусками по
+// 10 секунд во временную папку и держит только последние. Нажал клавишу — последние N секунд
+// склеиваются в обычный ролик в «Видео\AutoClicker». Новый кусок начинается без дырки: следующий
+// кодировщик готовится заранее и подменяет старый между кадрами.
+
+/// длина одного куска (с)
+const SEG_SECS: f64 = 10.0;
+
+struct Replay {
+    control: Option<Control>,
+    sh: Arc<Shared>,
+    audio: Option<std::thread::JoinHandle<()>>,
+    rot: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    dir: PathBuf,
+}
+
+static REPLAY: Mutex<Option<Replay>> = Mutex::new(None);
+static REPLAY_STARTING: AtomicBool = AtomicBool::new(false);
+static REPLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+/// сколько секунд держать
+static REPLAY_SECS: AtomicU64 = AtomicU64::new(30);
+/// сколько уже накоплено (мс) — для подписи «держу 0:24»
+static REPLAY_HAVE_MS: AtomicU64 = AtomicU64::new(0);
+/// попросили сохранить
+static REPLAY_SAVE: AtomicBool = AtomicBool::new(false);
+/// склеиваем сохранённый повтор
+static REPLAY_SAVING: AtomicBool = AtomicBool::new(false);
+/// сколько раз сменился кусок (для проверки)
+static REPLAY_ROT: AtomicU64 = AtomicU64::new(0);
+/// когда в последний раз не запустился (чтобы не пробовать каждые 100 мс)
+static REPLAY_FAIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Общая временная папка кусков; у каждого запуска — своя подпапка (старый «Повтор» дописывается,
+/// пока новый уже пишет).
+fn replay_dir() -> PathBuf {
+    std::env::temp_dir().join("AutoClicker-replay")
+}
+static REPLAY_NO: AtomicU64 = AtomicU64::new(0);
+
+/// «Повтор» включён и пишет (или запускается).
+pub fn replay_running() -> bool {
+    REPLAY_STARTING.load(Relaxed) || REPLAY.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
+/// Окно, которое держит «Повтор» (0 — никакое).
+pub fn replay_window() -> isize {
+    REPLAY_HWND.load(Relaxed)
+}
+
+/// Сколько секунд уже накоплено (не больше, чем просили).
+pub fn replay_have() -> f64 {
+    (REPLAY_HAVE_MS.load(Relaxed) as f64 / 1000.0).min(REPLAY_SECS.load(Relaxed) as f64)
+}
+
+pub fn replay_saving() -> bool {
+    REPLAY_SAVING.load(Relaxed) || REPLAY_SAVE.load(Relaxed)
+}
+
+/// Поменять длину на лету (кусочки уже идут — просто храним больше или меньше).
+pub fn replay_set_secs(secs: u32) {
+    REPLAY_SECS.store(secs.clamp(5, 300) as u64, Relaxed);
+}
+
+/// Начать держать последние `secs` секунд окна `hwnd`. Тяжёлое — в фоне.
+pub fn replay_start(hwnd: isize, opts: Opts, secs: u32) -> Result<(), String> {
+    if replay_running() {
+        return Ok(());
+    }
+    if REPLAY_FAIL.lock().ok().and_then(|g| *g).is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        return Err("Повтор не запустился недавно — попробую чуть позже".into());
+    }
+    check_window(hwnd)?;
+    replay_set_secs(secs);
+    REPLAY_STARTING.store(true, Relaxed);
+    REPLAY_HWND.store(hwnd, Relaxed);
+    REPLAY_HAVE_MS.store(0, Relaxed);
+    REPLAY_SAVE.store(false, Relaxed);
+    std::thread::spawn(move || {
+        let res = replay_begin(hwnd, opts);
+        match res {
+            Ok(r) => {
+                if let Ok(mut g) = REPLAY.lock() {
+                    *g = Some(r);
+                }
+            }
+            Err(e) => {
+                REPLAY_HWND.store(0, Relaxed);
+                if let Ok(mut f) = REPLAY_FAIL.lock() {
+                    *f = Some(Instant::now());
+                }
+                crate::trace(&format!("replay: не запустился: {e}"));
+                push(Event::Failed(format!("Повтор не запустился: {e}")));
+            }
+        }
+        REPLAY_STARTING.store(false, Relaxed);
+    });
+    Ok(())
+}
+
+fn replay_begin(hwnd: isize, opts: Opts) -> Result<Replay, String> {
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    let no = REPLAY_NO.fetch_add(1, Relaxed);
+    if no == 0 {
+        // куски от прошлого запуска программы
+        let _ = std::fs::remove_dir_all(replay_dir());
+    }
+    let dir = replay_dir().join(format!("s{no}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("нет временной папки: {e}"))?;
+    let ep = enc_params(hwnd, &opts);
+    let first = dir.join("seg-0.mp4");
+    let (enc, audio) = match new_encoder(ep, opts.audio, &first) {
+        Ok(e) => (e, opts.audio),
+        Err(_) if opts.audio => (new_encoder(ep, false, &first).map_err(|e| format!("видеокодировщик: {e}"))?, false),
+        Err(e) => return Err(format!("видеокодировщик: {e}")),
+    };
+    let sh = Arc::new(Shared {
+        hwnd,
+        opts: Opts { audio, ..opts },
+        enc: Mutex::new(Some(enc)),
+        shot: AtomicBool::new(false),
+        frames: AtomicU64::new(0),
+        skipped: AtomicU64::new(0),
+        stop_audio: AtomicBool::new(false),
+        err: Mutex::new(None),
+        replay: true,
+    });
+    let control = match start_capture(hwnd, sh.clone(), false) {
+        Ok(c) => c,
+        Err(e) => {
+            drop(sh.enc.lock().ok().and_then(|mut g| g.take()));
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+    };
+    let audio_th = audio.then(|| {
+        let s = sh.clone();
+        std::thread::spawn(move || audio_loop(&s))
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let rot = {
+        let (sh, stop, dir) = (sh.clone(), stop.clone(), dir.clone());
+        std::thread::spawn(move || rotate_loop(sh, stop, dir, first, ep, audio))
+    };
+    crate::trace(&format!("replay: пишу {}x{} {} к/с, держу {} с", ep.w, ep.h, ep.fps, REPLAY_SECS.load(Relaxed)));
+    Ok(Replay { control: Some(control), sh, audio: audio_th, rot: Some(rot), stop, dir })
+}
+
+struct Seg {
+    path: PathBuf,
+    secs: f64,
+    end: Instant,
+}
+
+fn rotate_loop(sh: Arc<Shared>, stop: Arc<AtomicBool>, dir: PathBuf, first: PathBuf, ep: EncParams, audio: bool) {
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    let mut segs: std::collections::VecDeque<Seg> = std::collections::VecDeque::new();
+    let mut cur = first;
+    let mut cur_start: Option<Instant> = None;
+    let mut cur_frames0 = 0u64;
+    let mut n = 1u64;
+    let mut save_no = 0u64;
+    while !stop.load(Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+        let frames = sh.frames.load(Relaxed);
+        if cur_start.is_none() {
+            if frames == 0 {
+                continue;
+            }
+            cur_start = Some(Instant::now());
+            cur_frames0 = frames;
+        }
+        let start = cur_start.unwrap_or_else(Instant::now);
+        let age = start.elapsed().as_secs_f64();
+        let kept: f64 = segs.iter().map(|s| s.secs).sum();
+        REPLAY_HAVE_MS.store(((kept + age) * 1000.0) as u64, Relaxed);
+        let want_save = REPLAY_SAVE.load(Relaxed);
+        // окно свёрнуто — кадров нет, кусок не меняем (пустой файл не допишется)
+        if frames <= cur_frames0 + 2 || (age < SEG_SECS && !(want_save && age > 0.5)) {
+            continue;
+        }
+        // следующий кодировщик готовим заранее и меняем, когда он уже принимает кадры (без дырки в видео)
+        let next = dir.join(format!("seg-{n}.mp4"));
+        n += 1;
+        let enc = match new_encoder(ep, audio, &next) {
+            Ok(e) => e,
+            Err(e) => {
+                crate::trace(&format!("replay: новый кусок не начался: {e}"));
+                if want_save {
+                    REPLAY_SAVE.store(false, Relaxed);
+                    push(Event::Failed(format!("Повтор не сохранился: {e}")));
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        };
+        let t = Instant::now();
+        while !enc.ready() && t.elapsed() < Duration::from_secs(3) && !stop.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let old = sh.enc.lock().ok().and_then(|mut g| g.replace(enc));
+        let now = Instant::now();
+        let old_path = std::mem::replace(&mut cur, next);
+        let secs = now.duration_since(start).as_secs_f64();
+        cur_start = Some(now);
+        cur_frames0 = sh.frames.load(Relaxed);
+        REPLAY_ROT.fetch_add(1, Relaxed);
+        if let Some(old) = old {
+            match old.finish() {
+                Ok(()) => segs.push_back(Seg { path: old_path, secs, end: now }),
+                Err(e) => {
+                    crate::trace(&format!("replay: кусок не дописался: {e}"));
+                    let _ = std::fs::remove_file(&old_path);
+                }
+            }
+        }
+        // старое, что уже не понадобится, — удаляем
+        let keep = REPLAY_SECS.load(Relaxed) as f64 + SEG_SECS + 2.0;
+        while segs.front().is_some_and(|s| now.duration_since(s.end).as_secs_f64() > keep) {
+            if let Some(s) = segs.pop_front() {
+                let _ = std::fs::remove_file(&s.path);
+            }
+        }
+        if want_save {
+            REPLAY_SAVE.store(false, Relaxed);
+            let want = REPLAY_SECS.load(Relaxed) as f64;
+            let mut take: Vec<&Seg> = Vec::new();
+            let mut tot = 0.0;
+            for s in segs.iter().rev() {
+                take.push(s);
+                tot += s.secs;
+                if tot >= want {
+                    break;
+                }
+            }
+            take.reverse();
+            if take.is_empty() {
+                push(Event::Failed("Повтор пока пустой — подожди пару секунд игры".into()));
+                continue;
+            }
+            // куски — в отдельную папку (основные скоро удалятся), склейка — в фоне
+            save_no += 1;
+            let sd = std::env::temp_dir().join(format!("AutoClicker-replay-save-{}-{save_no}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&sd);
+            let _ = std::fs::create_dir_all(&sd);
+            let mut parts = Vec::new();
+            for (i, s) in take.iter().enumerate() {
+                let to = sd.join(format!("part-{i}.mp4"));
+                if std::fs::hard_link(&s.path, &to).is_ok() || std::fs::copy(&s.path, &to).is_ok() {
+                    parts.push((to, s.secs));
+                }
+            }
+            REPLAY_SAVING.store(true, Relaxed);
+            std::thread::spawn(move || replay_merge(parts, want, sd));
+        }
+    }
+    for s in segs {
+        let _ = std::fs::remove_file(&s.path);
+    }
+}
+
+/// Склеить куски и оставить последние `want` секунд → «Повтор <дата>.mp4».
+fn replay_merge(parts: Vec<(PathBuf, f64)>, want: f64, tmp: PathBuf) {
+    let _ = unsafe {
+        windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED)
+    };
+    let total: f64 = parts.iter().map(|p| p.1).sum();
+    let res = (|| -> Result<PathBuf, String> {
+        let out = new_path("Повтор", "mp4")?;
+        let cut = (total - want).max(0.0);
+        // FFmpeg (если уже скачан для монтажа) — склеивает без пересжатия, мгновенно
+        if let Some(ff) = crate::ffmpeg::ready() {
+            let list = tmp.join("list.txt");
+            let body: String = parts
+                .iter()
+                .map(|(p, _)| format!("file '{}'\n", p.to_string_lossy().replace('\\', "/").replace('\'', "'\\''")))
+                .collect();
+            if std::fs::write(&list, body).is_ok() {
+                let args: Vec<String> = vec![
+                    "-f".into(),
+                    "concat".into(),
+                    "-safe".into(),
+                    "0".into(),
+                    "-ss".into(),
+                    format!("{cut:.2}"),
+                    "-i".into(),
+                    list.to_string_lossy().into_owned(),
+                    "-c".into(),
+                    "copy".into(),
+                    "-avoid_negative_ts".into(),
+                    "make_zero".into(),
+                    "-movflags".into(),
+                    "+faststart".into(),
+                    out.to_string_lossy().into_owned(),
+                ];
+                match crate::ffmpeg::run(&ff, &args, want, |_| {}) {
+                    Ok(()) if std::fs::metadata(&out).map(|m| m.len() > 1000).unwrap_or(false) => {
+                        crate::trace(&format!("replay: склеено FFmpeg без пересжатия ({} кусков, срезано {cut:.1} с)", parts.len()));
+                        return Ok(out);
+                    }
+                    Ok(()) => crate::trace("replay: FFmpeg дал пустой файл — склеиваю движком Windows"),
+                    Err(e) => crate::trace(&format!("replay: FFmpeg: {e} — склеиваю движком Windows")),
+                }
+                let _ = std::fs::remove_file(&out);
+            }
+        }
+        let paths: Vec<PathBuf> = parts.iter().map(|p| p.0.clone()).collect();
+        let r = crate::clipedit::concat_tail(&paths, want, out);
+        if r.is_ok() {
+            crate::trace(&format!("replay: склеено движком Windows ({} кусков)", parts.len()));
+        }
+        r
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    REPLAY_SAVING.store(false, Relaxed);
+    push(match res {
+        Ok(p) => Event::Replay(p, total.min(want).round() as u64),
+        Err(e) => Event::Failed(format!("Повтор не сохранился: {e}")),
+    });
+}
+
+/// Сохранить последние N секунд (склейка — в фоне, потом придёт `Event::Replay`).
+pub fn replay_save() -> Result<(), String> {
+    if !replay_running() {
+        return Err("Повтор не идёт: включи его на вкладке «Запись» и зайди в игру".into());
+    }
+    if replay_saving() {
+        return Err("Уже сохраняю повтор — секунду".into());
+    }
+    if REPLAY_HAVE_MS.load(Relaxed) < 1500 {
+        return Err("Повтор только начался — подожди пару секунд".into());
+    }
+    REPLAY_SAVE.store(true, Relaxed);
+    Ok(())
+}
+
+/// Выключить «Повтор» (куски удаляются; то, что уже сохраняется, допишется).
+pub fn replay_stop() {
+    let Some(mut r) = REPLAY.lock().ok().and_then(|mut g| g.take()) else { return };
+    REPLAY_HWND.store(0, Relaxed);
+    REPLAY_HAVE_MS.store(0, Relaxed);
+    std::thread::spawn(move || {
+        r.stop.store(true, Relaxed);
+        if let Some(t) = r.rot.take() {
+            let _ = t.join();
+        }
+        r.sh.stop_audio.store(true, Relaxed);
+        if let Some(t) = r.audio.take() {
+            let _ = t.join();
+        }
+        if let Some(c) = r.control.take() {
+            let _ = c.stop();
+        }
+        if let Some(enc) = r.sh.enc.lock().ok().and_then(|mut g| g.take()) {
+            let _ = enc.finish();
+        }
+        let _ = std::fs::remove_dir_all(&r.dir);
+        crate::trace("replay: выключен");
+    });
+}
+
+/// Раз в ~100 мс: окно игры закрылось — «Повтор» выключается сам.
+pub fn replay_poll() {
+    let done = REPLAY
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|r| r.control.as_ref().is_none_or(|c| c.is_finished())))
+        .unwrap_or(false);
+    if done {
+        replay_stop();
+    }
+}
+
+/// Проверка в CI: держим `secs` секунд окна, ждём чуть больше, сохраняем, ждём файл.
+pub fn replay_self_test(hwnd: isize, secs: u32) -> String {
+    let opts = Opts { hide_cursor: true, crop_top: false, fps: 60, quality: 1, audio: true };
+    if let Err(e) = replay_start(hwnd, opts, secs) {
+        return format!("ERR start {e}");
+    }
+    let t0 = Instant::now();
+    std::thread::sleep(Duration::from_secs(secs as u64 + 4));
+    let have = replay_have();
+    let rot = REPLAY_ROT.load(Relaxed);
+    if let Err(e) = replay_save() {
+        replay_stop();
+        let ev: Vec<String> = take_events()
+            .into_iter()
+            .filter_map(|e| if let Event::Failed(m) = e { Some(m) } else { None })
+            .collect();
+        return format!("ERR save {e} {}", ev.join(" | "));
+    }
+    let mut res: Option<Result<(PathBuf, u64), String>> = None;
+    while res.is_none() && t0.elapsed() < Duration::from_secs(secs as u64 + 120) {
+        std::thread::sleep(Duration::from_millis(200));
+        for e in take_events() {
+            match e {
+                Event::Replay(p, s) => res = Some(Ok((p, s))),
+                Event::Failed(m) => res = Some(Err(m)),
+                _ => {}
+            }
+        }
+    }
+    let took = t0.elapsed().as_secs_f64() - secs as f64 - 4.0;
+    replay_stop();
+    std::thread::sleep(Duration::from_millis(2500));
+    let left: usize = std::fs::read_dir(replay_dir())
+        .map(|d| d.flatten().map(|e| std::fs::read_dir(e.path()).map(|x| x.count()).unwrap_or(1)).sum())
+        .unwrap_or(0);
+    match res {
+        Some(Ok((p, s))) => format!("OK {s} с за {took:.1} с | накоплено {have:.1} с, смен куска {rot}, осталось файлов {left} | {}", p.display()),
+        Some(Err(m)) => format!("ERR {m}"),
+        None => "ERR timeout".into(),
+    }
 }

@@ -27,6 +27,7 @@ mod web;
 mod overlay;
 mod player;
 mod settings;
+mod share;
 mod sysinfo;
 mod thumbs;
 mod fpsmeter;
@@ -235,6 +236,25 @@ const FADE_MS: f32 = 360.0;
 /// горячие клавиши записи (RegisterHotKey)
 const HK_REC: i32 = 1;
 const HK_SHOT: i32 = 2;
+/// «Сохранить повтор» (последние N секунд)
+const HK_REPLAY: i32 = 3;
+/// «Повтор» (как «Клип» в Medal): вкл, длина 15 с / 30 с / 1 мин / 2 мин, клавиша, сохранить
+const REC_RPL_ON: u32 = 640;
+const REC_RPL_LEN0: u32 = 641; // 641..=644
+const REC_RPL_HK: u32 = 645;
+const REC_RPL_SAVE: u32 = 646;
+const RPL_LENS: [u32; 4] = [15, 30, 60, 120];
+/// 650..=655 — «↗ Поделиться» на карточке записи
+const REC_SHARE0: u32 = 650;
+/// страница «Поделиться»: назад и цели (YouTube, TikTok, Medal, Discord/Telegram, 9:16, папка)
+const SH_BACK: u32 = 660;
+const SH_T0: u32 = 661; // 661..=666
+/// «Настройки» в шапке и страница настроек (какие разделы показывать в меню, тема)
+const SETBTN: u32 = 670;
+const SET_TAB0: u32 = 671; // 671..=678 — разделы 1..8
+const SET_ALL: u32 = 679;
+const SET_BACK: u32 = 680;
+const SET_THEME0: u32 = 681; // 681..=682 — светлая / тёмная
 const RMOTION: u32 = 214;
 const RWINOPT: u32 = 215;
 const RFSO: u32 = 216;
@@ -269,6 +289,10 @@ const TAB_AI: u8 = 7;
 const TAB_REC: u8 = 8;
 /// страница профиля, игры и сервера Roblox (открывается из карточки слева)
 const TAB_RBX: u8 = 9;
+/// страница «Настройки» (из шапки)
+const TAB_SET: u8 = 10;
+/// имена разделов для ИИ ([[hide:fps]]) — по порядку вкладок 1..8
+const TAB_KEYS: [&str; 8] = ["zoom", "where", "gfx", "fps", "xhair", "smart", "ai", "rec"];
 const TAB_NAMES: [(&str, &str); 9] = [
     ("Кликер", "интервал, кнопка, режим"),
     ("Зум", "приближение на ПКМ"),
@@ -432,8 +456,15 @@ struct App {
     mt_files: Vec<std::path::PathBuf>,
     /// окно, которое пишем / снимаем (для рамки и всплывашки)
     rec_win: isize,
-    /// что ждёт нажатия клавиши: 0 — клавиша кликера, 1 — запись, 2 — скриншот
+    /// что ждёт нажатия клавиши: 0 — клавиша кликера, 1 — запись, 2 — скриншот, 3 — повтор
     cap_target: u8,
+    /// клавиша «Сохранить повтор» занята другой программой
+    rpl_hk_fail: bool,
+    /// страница «Поделиться»: какой файл и что получилось
+    sh_path: Option<std::path::PathBuf>,
+    sh_msg: String,
+    /// откуда открыли «Настройки» (туда и вернуться)
+    set_prev: u8,
     /// когда окно показалось (экран загрузки) и снимок экрана загрузки для плавного перехода
     boot: std::time::Instant,
     splash: Vec<u32>,
@@ -661,7 +692,69 @@ impl App {
     // ---------- раскладка ----------
     // боковая панель
     fn tab_rect(&self, i: usize) -> RECT {
-        self.r(M, TAB_Y + i as i32 * (TAB_H + TAB_GAP), SB - M - 14, TAB_H)
+        self.r(M, TAB_Y + self.tab_slot(i) as i32 * (TAB_H + TAB_GAP), SB - M - 14, TAB_H)
+    }
+    /// Раздел убран из меню (в «Настройках» или по просьбе ИИ). «Кликер» — всегда на месте.
+    fn tab_hidden(&self, t: usize) -> bool {
+        t != 0 && t < TAB_NAMES.len() && self.settings.x("hide_tabs").split(',').any(|v| v.trim() == t.to_string())
+    }
+    /// место вкладки в меню (скрытые не занимают места)
+    fn tab_slot(&self, t: usize) -> usize {
+        (0..t).filter(|&j| !self.tab_hidden(j)).count()
+    }
+    fn tabs_shown(&self) -> usize {
+        (0..TAB_NAMES.len()).filter(|&j| !self.tab_hidden(j)).count()
+    }
+    unsafe fn set_tab_hidden(&mut self, t: usize, hide: bool) {
+        if t == 0 || t >= TAB_NAMES.len() {
+            return;
+        }
+        let v: Vec<String> =
+            (1..TAB_NAMES.len()).filter(|&j| if j == t { hide } else { self.tab_hidden(j) }).map(|j| j.to_string()).collect();
+        self.settings.set_x("hide_tabs", &v.join(","));
+        if hide && self.tab as usize == t {
+            self.tab = TAB_CLICKER;
+        }
+        self.on_tabs_changed();
+    }
+    /// Разделы показали/убрали: у скрытой «Записи» не работают её клавиши и «Повтор».
+    unsafe fn on_tabs_changed(&mut self) {
+        self.reg_hotkeys();
+        if self.tab_hidden(TAB_REC as usize) && rec::replay_running() {
+            rec::replay_stop();
+        }
+        self.place_edit();
+    }
+    /// «zoom», «прицел», «FPS»… → номера вкладок (для команд ИИ)
+    fn tabs_from_words(w: &str) -> Vec<usize> {
+        let w = w.to_lowercase();
+        if w.contains("all") || w.contains("все") || w.contains("всё") {
+            return (1..TAB_NAMES.len()).collect();
+        }
+        let mut v = Vec::new();
+        for part in w.split([',', ';', ' ', '/']).filter(|x| !x.is_empty()) {
+            let t = TAB_KEYS.iter().position(|k| *k == part).map(|i| i + 1).or_else(|| {
+                let pairs: [(&str, usize); 10] = [
+                    ("зум", 1),
+                    ("где", 2),
+                    ("граф", 3),
+                    ("fps", 4),
+                    ("ускор", 4),
+                    ("прицел", 5),
+                    ("подбор", 6),
+                    ("умн", 6),
+                    ("ии", 7),
+                    ("запис", 8),
+                ];
+                pairs.iter().find(|(k, _)| part.contains(k)).map(|(_, t)| *t)
+            });
+            if let Some(t) = t {
+                if !v.contains(&t) {
+                    v.push(t);
+                }
+            }
+        }
+        v
     }
     /// Карточка Roblox с аватаркой показывается, когда Roblox запущен и мы знаем профиль / игру.
     fn rbx_card(&self) -> bool {
@@ -669,7 +762,7 @@ impl App {
     }
     fn side_game_rect(&self) -> RECT {
         let h = if self.rbx_card() { 92 } else { 40 };
-        self.r(M, TAB_Y + TAB_NAMES.len() as i32 * (TAB_H + TAB_GAP) + 4, SB - M - 14, h)
+        self.r(M, TAB_Y + self.tabs_shown() as i32 * (TAB_H + TAB_GAP) + 4, SB - M - 14, h)
     }
     fn rbx_prof_rect(&self) -> RECT {
         let g = self.side_game_rect();
@@ -681,6 +774,23 @@ impl App {
     }
     fn theme_rect(&self) -> RECT {
         self.r(self.lw - WBTN_W * 3 - 14 - 70 - 10 - 104, 6, 104, 28)
+    }
+    /// «Настройки» — слева от темы
+    fn setbtn_rect(&self) -> RECT {
+        self.r(self.lw - WBTN_W * 3 - 14 - 70 - 10 - 104 - 8 - 116, 6, 116, 28)
+    }
+    // страница «Настройки»
+    fn set_tab_rect(&self, i: usize) -> RECT {
+        self.cols(2, i % 2, 156 + (i / 2) as i32 * 34, 30)
+    }
+    fn set_all_rect(&self) -> RECT {
+        self.cols(3, 0, 300, 30)
+    }
+    fn set_back_rect(&self) -> RECT {
+        self.cols(3, 2, 300, 30)
+    }
+    fn set_theme_rect(&self, i: usize) -> RECT {
+        self.cols(2, i, 370, 30)
     }
     fn start_rect(&self) -> RECT {
         // от низа окна: + SHIFT, потому что r() поднимает всё ниже шапки
@@ -1056,9 +1166,27 @@ impl App {
     fn items(&self) -> Vec<(u32, RECT)> {
         let mut v = Vec::with_capacity(32);
         for i in 0..TAB_NAMES.len() {
-            v.push((TAB0 + i as u32, self.tab_rect(i)));
+            if !self.tab_hidden(i) {
+                v.push((TAB0 + i as u32, self.tab_rect(i)));
+            }
         }
         match self.tab {
+            TAB_SET => {
+                for i in 0..TAB_KEYS.len() {
+                    v.push((SET_TAB0 + i as u32, self.set_tab_rect(i)));
+                }
+                v.push((SET_ALL, self.set_all_rect()));
+                v.push((SET_BACK, self.set_back_rect()));
+                for i in 0..2 {
+                    v.push((SET_THEME0 + i as u32, self.set_theme_rect(i)));
+                }
+            }
+            TAB_REC if self.rec_view == 2 => {
+                v.push((SH_BACK, self.ed_back_rect()));
+                for i in 0..6 {
+                    v.push((SH_T0 + i as u32, self.sh_t_rect(i)));
+                }
+            }
             TAB_CLICKER if self.click_view == 1 => {
                 v.push((KB_BACK, self.kb_back_rect()));
                 v.push((KB_ON, self.kb_on_rect()));
@@ -1135,10 +1263,17 @@ impl App {
                 for i in 0..2 {
                     v.push((REC_HK0 + i as u32, self.rec_hk_rect(i)));
                 }
+                v.push((REC_RPL_HK, self.rec_hk_rect(2)));
                 v.push((REC_FOLDER, self.rec_folder_rect()));
+                v.push((REC_RPL_ON, self.rpl_chk_rect()));
+                for i in 0..RPL_LENS.len() {
+                    v.push((REC_RPL_LEN0 + i as u32, self.rpl_len_rect(i)));
+                }
+                v.push((REC_RPL_SAVE, self.rpl_save_rect()));
                 v.push((REC_JOIN, self.rec_join_rect()));
                 v.push((REC_AIMT, self.rec_aimt_rect()));
                 for i in 0..self.rec_files.len().min(self.rec_n()) {
+                    v.push((REC_SHARE0 + i as u32, self.rec_share_rect(i)));
                     v.push((REC_DIR0 + i as u32, self.rec_dir_rect(i)));
                     v.push((REC_SEL0 + i as u32, self.rec_sel_rect(i)));
                     v.push((REC_FILE0 + i as u32, self.rec_file_rect(i)));
@@ -1299,6 +1434,7 @@ impl App {
         }
         v.push((START, self.start_rect()));
         v.push((THEME, self.theme_rect()));
+        v.push((SETBTN, self.setbtn_rect()));
         for i in 0..3 {
             v.push((WBTN0 + i as u32, self.wbtn_rect(i)));
         }
@@ -1504,6 +1640,7 @@ impl App {
     // ---------- зум ----------
     fn zoom_wanted(&self) -> bool {
         self.settings.zoom_on
+            && !self.tab_hidden(TAB_ZOOM as usize)
             && SHARED.phys_rmb.load(Relaxed)
             && (SHARED.trigger.load(Relaxed) != TRIGGER_LMB || running())
             && filter::allowed()
@@ -1687,6 +1824,87 @@ impl App {
             THEME => {
                 self.settings.dark = !self.settings.dark;
                 self.apply_theme();
+            }
+            SETBTN | SET_BACK => {
+                if self.tab == TAB_SET {
+                    self.tab = if self.tab_hidden(self.set_prev as usize) { TAB_CLICKER } else { self.set_prev };
+                } else {
+                    self.set_prev = if (self.tab as usize) < TAB_NAMES.len() { self.tab } else { TAB_CLICKER };
+                    self.tab = TAB_SET;
+                    if self.capturing {
+                        self.stop_capture();
+                    }
+                    if player::playing() {
+                        player::send(player::Cmd::Pause);
+                    }
+                }
+                self.place_edit();
+                self.invalidate();
+                return;
+            }
+            SET_TAB0..=678 => {
+                let t = (id - SET_TAB0) as usize + 1;
+                let hide = !self.tab_hidden(t);
+                self.set_tab_hidden(t, hide);
+            }
+            SET_ALL => {
+                self.settings.set_x("hide_tabs", "");
+                self.on_tabs_changed();
+            }
+            SET_THEME0..=682 => {
+                let dark = id == SET_THEME0 + 1;
+                if self.settings.dark != dark {
+                    self.settings.dark = dark;
+                    self.apply_theme();
+                }
+            }
+            REC_RPL_ON => {
+                let on = !self.settings.xon("rpl");
+                self.settings.set_x("rpl", if on { "1" } else { "" });
+                let k3 = keys::name(self.rec_vk(2));
+                self.rec_msg = if on {
+                    format!(
+                        "✓ Повтор включён: держу последние {} с игры, {k3} — сохранить их в ролик (прямо в игре).",
+                        self.replay_secs()
+                    )
+                } else {
+                    rec::replay_stop();
+                    "Повтор выключен.".into()
+                };
+                self.replay_tick();
+            }
+            REC_RPL_LEN0..=644 => {
+                let v = RPL_LENS[(id - REC_RPL_LEN0) as usize];
+                self.settings.set_x("rpl_s", &v.to_string());
+                rec::replay_set_secs(v);
+            }
+            REC_RPL_HK => {
+                if self.capturing && self.cap_target == 3 {
+                    self.stop_capture();
+                } else {
+                    if self.capturing {
+                        self.stop_capture();
+                    }
+                    self.start_capture();
+                    self.cap_target = 3;
+                }
+            }
+            REC_RPL_SAVE => self.replay_save_now(),
+            REC_SHARE0..=655 => {
+                if let Some(p) = self.rec_files.get((id - REC_SHARE0) as usize).cloned() {
+                    self.sh_path = Some(p);
+                    self.sh_msg.clear();
+                    self.rec_view = 2;
+                }
+            }
+            SH_BACK => {
+                self.rec_view = 0;
+                self.rec_files = rec::recent(REC_NMAX);
+            }
+            SH_T0..=666 => {
+                if let Some(p) = self.sh_path.clone() {
+                    self.share_to((id - SH_T0) as usize, &p);
+                }
             }
             RBXPROF | RBXGAME => {
                 // профиль и игра открываются прямо в окне (кнопка «в браузере» — там же)
@@ -2451,6 +2669,21 @@ impl App {
             },
             on(st.xh.style != 0)
         );
+        let hidden: Vec<String> =
+            (1..TAB_NAMES.len()).filter(|&t| self.tab_hidden(t)).map(|t| format!("{} ({})", TAB_NAMES[t].0, TAB_KEYS[t - 1])).collect();
+        c += &format!(
+            "\nРазделы меню: {}. «Повтор» (последние {} с, клавиша {}): {}.",
+            if hidden.is_empty() { "показаны все".to_string() } else { format!("скрыты — {}", hidden.join(", ")) },
+            self.replay_secs(),
+            unsafe { keys::name(self.rec_vk(2)) },
+            if !st.xon("rpl") {
+                "выкл"
+            } else if rec::replay_running() {
+                "идёт"
+            } else {
+                "вкл, ждёт игру"
+            }
+        );
         let tips = sysinfo::tips(sp, &l, self.game.is_roblox());
         if !tips.is_empty() {
             c += &format!("\nПодсказки программы: {}", tips.join(" | "));
@@ -2526,6 +2759,28 @@ impl App {
             let d = acts.remove(i);
             // рисование безопасно (только картинка для прицела) — делаем сразу
             ai::draw(d[5..].to_string());
+        }
+        // ИИ убирает / возвращает разделы меню (только вид программы — безопасно, сразу)
+        while let Some(i) = acts.iter().position(|a| a.starts_with("hide:") || a.starts_with("show:")) {
+            let a = acts.remove(i);
+            let hide = a.starts_with("hide:");
+            let ts = Self::tabs_from_words(&a[5..]);
+            if ts.is_empty() {
+                continue;
+            }
+            for &t in &ts {
+                self.set_tab_hidden(t, hide);
+            }
+            self.save();
+            let names: Vec<&str> = ts.iter().map(|&t| TAB_NAMES[t].0).collect();
+            ai::push(
+                ai::Role::Note,
+                format!(
+                    "✓ {} меню: {}. Вернуть — кнопка «Настройки» вверху.",
+                    if hide { "Убрал из" } else { "Вернул в" },
+                    names.join(", ")
+                ),
+            );
         }
         // ИИ просит открыть ссылку (видео, страницу) — только http(s)
         while let Some(i) = acts.iter().position(|a| a.starts_with("open:")) {
@@ -3374,7 +3629,7 @@ impl App {
         let target = filter::ONLY_TARGET.load(Relaxed)
             && !filter::target().is_empty()
             && matches!(filter::check(), filter::Why::Ok | filter::Why::Cursor);
-        let want = if ours { self.tab == TAB_XHAIR } else { self.game_foreground() || target };
+        let want = !self.tab_hidden(TAB_XHAIR as usize) && if ours { self.tab == TAB_XHAIR } else { self.game_foreground() || target };
         let look = self.settings.xh.clone();
         let sc = self.scale;
         self.xhair.update(&look, sc, self.xh_img.as_ref(), want);
@@ -3817,17 +4072,18 @@ impl App {
                 if self.cap_target != 0 {
                     // клавиши записи: только клавиатура (кнопки мыши Windows так не ловит)
                     if vk > 6 && keys::allowed(vk) {
-                        let rec_key = self.cap_target == 1;
-                        let other = self.rec_vk(if rec_key { 1 } else { 0 });
-                        if vk == SHARED.hotkey.load(Relaxed) || vk == other {
+                        let idx = (self.cap_target as usize).clamp(1, 3) - 1;
+                        let taken = (0..3).any(|j| j != idx && self.rec_vk(j) == vk);
+                        if vk == SHARED.hotkey.load(Relaxed) || taken {
                             self.rec_msg = format!("{} уже занята (кликер или другая кнопка записи) — выбери другую", keys::name(vk));
                         } else {
-                            self.settings.set_x(if rec_key { "hk_rec" } else { "hk_shot" }, &vk.to_string());
+                            self.settings.set_x(["hk_rec", "hk_shot", "hk_rpl"][idx], &vk.to_string());
                             self.reg_hotkeys();
-                            self.rec_msg = if self.rec_hk_fail {
+                            let fail = if idx == 2 { self.rpl_hk_fail } else { self.rec_hk_fail };
+                            self.rec_msg = if fail {
                                 format!("Не вышло: {} занята другой программой — выбери другую", keys::name(vk))
                             } else {
-                                format!("✓ Теперь {} — клавиша {}", if rec_key { "запись" } else { "скриншот" }, keys::name(vk))
+                                format!("✓ Теперь {} — клавиша {}", ["запись", "скриншот", "«сохранить повтор»"][idx], keys::name(vk))
                             };
                             self.save();
                         }
@@ -4074,6 +4330,17 @@ impl App {
                 }
             }
         }
+        if self.tab == TAB_REC && self.rec_view == 2 {
+            if let Some(p) = &self.sh_path {
+                let th = self.sh_prev_rect();
+                if let Some(img) = thumbs::get(p).and_then(|i| i.img) {
+                    let im = img.fit(th.right - th.left, th.bottom - th.top);
+                    if im.w > 0 {
+                        px.image(&im, (th.left + th.right - im.w) / 2, (th.top + th.bottom - im.h) / 2, false);
+                    }
+                }
+            }
+        }
         if self.tab == TAB_REC && self.rec_view == 1 {
             if let Some(img) = &self.ed_img {
                 let pr = self.ed_prev_rect();
@@ -4123,6 +4390,9 @@ impl App {
     unsafe fn draw_tabs(&self, hdc: HDC) {
         let f = &self.fonts;
         for (i, (name, cap)) in TAB_NAMES.iter().enumerate() {
+            if self.tab_hidden(i) {
+                continue;
+            }
             let r = self.tab_rect(i);
             let id = TAB0 + i as u32;
             let sel = self.tab as usize == i;
@@ -5315,18 +5585,42 @@ impl App {
     fn rec_opt_rect(&self, i: usize) -> RECT {
         self.cols(5, i, 296, 30)
     }
-    /// 0 — клавиша записи, 1 — клавиша скриншота
+    /// 0 — клавиша записи, 1 — клавиша скриншота, 2 — «Сохранить повтор»
     fn rec_hk_rect(&self, i: usize) -> RECT {
-        self.cols(3, i, 334, 30)
+        self.cols(4, i, 334, 30)
     }
     fn rec_folder_rect(&self) -> RECT {
-        self.cols(3, 2, 334, 30)
+        self.cols(4, 3, 334, 30)
+    }
+    // «Повтор»: галочка, длина, кнопка «Сохранить»
+    fn rpl_chk_rect(&self) -> RECT {
+        self.r(CX, 372, 232, 30)
+    }
+    fn rpl_len_rect(&self, i: usize) -> RECT {
+        self.r(CX + 238 + i as i32 * 66, 372, 60, 30)
+    }
+    fn rpl_save_rect(&self) -> RECT {
+        let x = 238 + 4 * 66 + 4;
+        self.r(CX + x, 372, self.cw() - x, 30)
     }
     fn rec_join_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 250, 368, 250, 26)
+        self.r(CX + self.cw() - 250, 424, 250, 26)
     }
     fn rec_file_rect(&self, i: usize) -> RECT {
-        self.row(400 + i as i32 * 46, 42)
+        self.row(456 + i as i32 * 46, 42)
+    }
+    /// «↗ Поделиться» на карточке записи (слева от «В папке»)
+    fn rec_share_rect(&self, i: usize) -> RECT {
+        let r = self.rec_file_rect(i);
+        rect(r.right - self.s(118 + 8 + 128), r.top + self.s(6), r.right - self.s(118 + 8), r.bottom - self.s(6))
+    }
+    // страница «Поделиться»
+    fn sh_prev_rect(&self) -> RECT {
+        self.r(CX, 124, 296, 166)
+    }
+    fn sh_t_rect(&self, i: usize) -> RECT {
+        let w = (self.cw() - 308 - 6) / 2;
+        self.r(CX + 308 + (i % 2) as i32 * (w + 6), 124 + (i / 2) as i32 * 64, w, 56)
     }
     /// миниатюра записи (16:9) — справа от квадратика
     fn rec_thumb_rect(&self, i: usize) -> RECT {
@@ -5351,10 +5645,10 @@ impl App {
     }
     /// сколько записей влезает в окно
     fn rec_n(&self) -> usize {
-        ((self.lh + SHIFT - 30 - 400) / 46).clamp(2, REC_NMAX as i32) as usize
+        ((self.lh + SHIFT - 30 - 456) / 46).clamp(2, REC_NMAX as i32) as usize
     }
     fn rec_aimt_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 250 - 8 - 160, 368, 160, 26)
+        self.r(CX + self.cw() - 250 - 8 - 160, 424, 160, 26)
     }
     /// низ области редактора (над строкой состояния), в старых координатах
     fn ed_bottom(&self) -> i32 {
@@ -5420,22 +5714,130 @@ impl App {
     fn rec_ovl(&self) -> bool {
         self.settings.x("rec_ovl") != "0"
     }
-    /// клавиша записи (0) / скриншота (1)
+    /// клавиша записи (0) / скриншота (1) / «Сохранить повтор» (2)
     fn rec_vk(&self, i: usize) -> u32 {
-        let k = if i == 0 { "hk_rec" } else { "hk_shot" };
+        let k = ["hk_rec", "hk_shot", "hk_rpl"][i.min(2)];
         self.settings
             .x(k)
             .parse::<u32>()
             .ok()
             .filter(|v| (7..255).contains(v))
-            .unwrap_or(if i == 0 { VK_F7 as u32 } else { VK_F8 as u32 })
+            .unwrap_or([VK_F7 as u32, VK_F8 as u32, 0x78 /* F9 */][i.min(2)])
     }
     unsafe fn reg_hotkeys(&mut self) {
         UnregisterHotKey(self.hwnd, HK_REC);
         UnregisterHotKey(self.hwnd, HK_SHOT);
+        UnregisterHotKey(self.hwnd, HK_REPLAY);
+        // раздел «Запись» убран из меню — его клавиши не перехватываем
+        if self.tab_hidden(TAB_REC as usize) {
+            self.rec_hk_fail = false;
+            self.rpl_hk_fail = false;
+            return;
+        }
         let a = RegisterHotKey(self.hwnd, HK_REC, MOD_NOREPEAT, self.rec_vk(0));
         let b = RegisterHotKey(self.hwnd, HK_SHOT, MOD_NOREPEAT, self.rec_vk(1));
+        let c = RegisterHotKey(self.hwnd, HK_REPLAY, MOD_NOREPEAT, self.rec_vk(2));
         self.rec_hk_fail = a == 0 || b == 0;
+        self.rpl_hk_fail = c == 0;
+    }
+    fn replay_secs(&self) -> u32 {
+        self.settings.x("rpl_s").parse::<u32>().ok().filter(|v| RPL_LENS.contains(v)).unwrap_or(30)
+    }
+    /// «Повтор» включён — держим последние секунды окна игры (кроме времени обычной записи).
+    unsafe fn replay_tick(&mut self) {
+        rec::replay_poll();
+        let want = self.settings.xon("rpl") && !self.tab_hidden(TAB_REC as usize) && !rec::recording() && !rec::finishing();
+        let h = if want { rec::window_of(self.game.pid).or_else(rec::find_roblox).unwrap_or(0) } else { 0 };
+        let cur = rec::replay_window();
+        if h != 0 {
+            if cur != 0 && cur != h {
+                rec::replay_stop();
+            } else if !rec::replay_running() && IsIconic(h as HWND) == 0 {
+                let _ = rec::replay_start(h, self.rec_opts(), self.replay_secs());
+            }
+        } else if rec::replay_running() && cur != 0 {
+            rec::replay_stop();
+        }
+    }
+    /// «Сохранить повтор» (клавиша или кнопка)
+    unsafe fn replay_save_now(&mut self) {
+        match rec::replay_save() {
+            Ok(()) => {
+                self.rec_msg = "Сохраняю повтор…".into();
+                overlay::note(rec::replay_window(), "Сохраняю повтор…", 1.5);
+            }
+            Err(e) => {
+                overlay::note(GetForegroundWindow() as isize, &e, 2.5);
+                self.rec_msg = e;
+            }
+        }
+    }
+    /// Поделиться файлом: 0 YouTube, 1 TikTok, 2 Medal, 3 Discord/Telegram, 4 копия 9:16, 5 папка.
+    unsafe fn share_to(&mut self, i: usize, p: &std::path::Path) {
+        if !p.exists() {
+            self.sh_msg = "Файла уже нет — вернись к записям.".into();
+            return;
+        }
+        // сам файл — в буфер обмена (Ctrl+V в чат или в окно загрузки, где это умеют)
+        let copied = i != 4 && share::copy_file(self.hwnd as isize, p);
+        let mb = std::fs::metadata(p).map(|m| m.len() as f64 / 1_048_576.0).unwrap_or(0.0);
+        self.sh_msg = match i {
+            0 => {
+                open_url(share::YOUTUBE_UPLOAD);
+                show_in_folder(p);
+                "↗ Открыл загрузку YouTube и папку с роликом (файл выделен) — перетащи его в окно браузера или нажми там \
+                 «Выбрать файлы». Вертикальный ролик до 3 минут YouTube сам сделает Shorts."
+                    .into()
+            }
+            1 => {
+                open_url(share::TIKTOK_UPLOAD);
+                show_in_folder(p);
+                "↗ Открыл загрузку TikTok и папку с роликом — перетащи файл в окно браузера. Для TikTok лучше копия \
+                 «Вертикально 9:16»."
+                    .into()
+            }
+            2 => match share::medal_exe() {
+                Some(exe) => {
+                    open_url(&exe.to_string_lossy());
+                    show_in_folder(p);
+                    "↗ Открыл Medal и папку с роликом — перетащи файл в окно Medal (или «Library → Import»), там \
+                     «Post» — и ролик в профиле, или «Create Link» — ссылка для друзей."
+                        .into()
+                }
+                None => {
+                    open_url(share::MEDAL_DOWNLOAD);
+                    "Medal не установлен — открыл страницу скачивания. Загружать ролики Medal разрешает только из своего \
+                     приложения (в браузере нельзя)."
+                        .into()
+                }
+            },
+            3 => {
+                if copied {
+                    let big = if mb > 10.0 {
+                        format!(" Ролик {mb:.0} МБ: в Discord без Nitro лимит 10 МБ — обрежь его в редакторе (нажми на запись).")
+                    } else {
+                        String::new()
+                    };
+                    format!("✓ Ролик скопирован — открой чат в Discord или Telegram и нажми Ctrl+V.{big}")
+                } else {
+                    "Не получилось положить файл в буфер обмена — попробуй ещё раз.".into()
+                }
+            }
+            4 => {
+                if share::vertical_busy() {
+                    "Уже делаю вертикальную копию…".into()
+                } else {
+                    share::start_vertical(p.to_path_buf());
+                    "Делаю копию 9:16 (1080×1920): игра целиком посередине, сверху и снизу — она же, размытая. \
+                     В первый раз скачается FFmpeg (~30 МБ)."
+                        .into()
+                }
+            }
+            _ => {
+                show_in_folder(p);
+                "Открыл папку — файл выделен: перетащи его куда нужно (или он уже в буфере — Ctrl+V).".into()
+            }
+        };
     }
 
     /// Окно, которое пишем: по горячей клавише — то, где ты сейчас (если это не автокликер),
@@ -5459,6 +5861,10 @@ impl App {
             return;
         }
         let h = self.rec_target(hotkey);
+        // на время обычной записи «Повтор» отдыхает (вторая запись того же окна — лишняя нагрузка)
+        if rec::replay_running() {
+            rec::replay_stop();
+        }
         match rec::start(h, self.rec_opts()) {
             Ok(_) => {
                 self.rec_win = h;
@@ -5514,6 +5920,14 @@ impl App {
                         overlay::rec_stop();
                     }
                     format!("Не вышло: {m}")
+                }
+                rec::Event::Replay(p, secs) => {
+                    self.rec_files = rec::recent(REC_NMAX);
+                    overlay::note(rec::replay_window(), &format!("✓ Повтор сохранён — последние {secs} с"), 2.5);
+                    format!(
+                        "✓ Повтор сохранён (последние {secs} с): {}. «↗ Поделиться» — в YouTube, TikTok, Medal, Discord.",
+                        p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+                    )
                 }
             };
         }
@@ -5799,6 +6213,10 @@ impl App {
             self.draw_editor(hdc);
             return;
         }
+        if self.rec_view == 2 {
+            self.draw_share(hdc);
+            return;
+        }
         let f = &self.fonts;
         let o = self.rec_opts();
         let (k1, k2) = (keys::name(self.rec_vk(0)), keys::name(self.rec_vk(1)));
@@ -5847,18 +6265,61 @@ impl App {
             let id = if i < 2 { REC_FPS0 + i as u32 } else { REC_Q0 + (i - 2) as u32 };
             self.option(hdc, id, &self.rec_opt_rect(i), t, sel, f.small);
         }
-        for i in 0..2usize {
+        for i in 0..3usize {
             let wait = self.capturing && self.cap_target == (i + 1) as u8;
             let t = if wait {
-                "Нажми клавишу…  (Esc — отмена)".to_string()
+                "Нажми клавишу… (Esc)".to_string()
             } else {
-                format!("{}: {}", if i == 0 { "Клавиша записи" } else { "Клавиша скриншота" }, keys::name(self.rec_vk(i)))
+                format!("{}: {}", ["Запись", "Скриншот", "Повтор"][i], keys::name(self.rec_vk(i)))
             };
-            self.option(hdc, REC_HK0 + i as u32, &self.rec_hk_rect(i), &t, wait, f.small);
+            let id = if i < 2 { REC_HK0 + i as u32 } else { REC_RPL_HK };
+            self.option(hdc, id, &self.rec_hk_rect(i), &t, wait, f.small);
         }
-        self.option(hdc, REC_FOLDER, &self.rec_folder_rect(), "Открыть папку с записями", false, f.small);
+        self.option(hdc, REC_FOLDER, &self.rec_folder_rect(), "Папка с записями", false, f.small);
 
-        self.label(hdc, "ТВОИ ЗАПИСИ", 374);
+        // «Повтор» — последние N секунд игры всегда под рукой (как «Клип» в Medal)
+        let rpl_on = self.settings.xon("rpl");
+        let secs = self.replay_secs();
+        let k3 = keys::name(self.rec_vk(2));
+        self.checkbox(hdc, REC_RPL_ON, &self.rpl_chk_rect(), "Повтор: держать последние", rpl_on);
+        for (i, t) in ["15 с", "30 с", "1 мин", "2 мин"].iter().enumerate() {
+            self.option(hdc, REC_RPL_LEN0 + i as u32, &self.rpl_len_rect(i), t, secs == RPL_LENS[i], f.small);
+        }
+        let saving = rec::replay_saving();
+        let st = if saving { "Сохраняю повтор…".to_string() } else { format!("Сохранить повтор ({k3})") };
+        if rec::replay_running() && !saving {
+            self.action_btn(hdc, REC_RPL_SAVE, &self.rpl_save_rect(), &st, true);
+        } else {
+            self.option(hdc, REC_RPL_SAVE, &self.rpl_save_rect(), &st, saving, f.small);
+        }
+        let (line, lc) = if !rpl_on {
+            (
+                format!(
+                    "Как «Клип» в Medal: программа всё время держит последние секунды игры, а {k3} сохраняет их в ролик — \
+                     даже если запись не включал."
+                ),
+                INK3(),
+            )
+        } else if self.rpl_hk_fail {
+            (format!("{k3} занята другой программой — выбери другую клавишу «Повтор» выше (или жми кнопку)."), RED)
+        } else if rec::replay_running() {
+            let h = rec::replay_have().round() as u32;
+            (
+                format!(
+                    "● Повтор идёт: держу {}:{:02} из {}:{:02} · {k3} в игре — сохранить",
+                    h / 60,
+                    h % 60,
+                    secs / 60,
+                    secs % 60
+                ),
+                RED,
+            )
+        } else {
+            ("Повтор начнётся сам, когда запустишь Roblox (на время обычной записи он отдыхает).".to_string(), INK2())
+        };
+        text(hdc, &line, &self.row(406, 18), f.small, lc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        self.label(hdc, "ТВОИ ЗАПИСИ", 430);
         let n = self.rec_sel.len();
         if self.rec_joining {
             self.option(hdc, REC_JOIN, &self.rec_join_rect(), "Склеиваю…", true, f.small);
@@ -5879,7 +6340,7 @@ impl App {
             text(
                 hdc,
                 &format!("Пока пусто. Начни запись ({k1}) в игре, останови ({k1}) — ролик появится здесь."),
-                &self.row(400, 30),
+                &self.row(456, 30),
                 f.small,
                 INK3(),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -5904,7 +6365,8 @@ impl App {
             let th = self.rec_thumb_rect(i);
             fill(hdc, &th, rgb(24, 21, 18));
             let info = thumbs::get(p);
-            let tr = rect(th.right + self.s(10), r.top + self.s(3), r.right - self.s(300), r.top + (r.bottom - r.top) * 11 / 20);
+            let shr = self.rec_share_rect(i);
+            let tr = rect(th.right + self.s(10), r.top + self.s(3), shr.left - self.s(10), r.top + (r.bottom - r.top) * 11 / 20);
             text(hdc, &rec::file_label(p), &tr, f.body, INK(), DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
             let sub = match &info {
                 Some(i) => {
@@ -5919,6 +6381,7 @@ impl App {
                     if i.bytes > 0 {
                         v.push(format!("{:.1} МБ", i.bytes as f64 / 1_048_576.0));
                     }
+                    v.push("▶ смотреть, ✂ обрезать".into());
                     v.join(" · ")
                 }
                 None => "загружаю превью…".to_string(),
@@ -5926,8 +6389,10 @@ impl App {
             let sr = rect(tr.left, tr.bottom + self.s(1), tr.right, r.bottom - self.s(2));
             text(hdc, &sub, &sr, f.small, INK3(), DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
             let dr = self.rec_dir_rect(i);
-            let ar = rect(r.right - self.s(300), r.top, dr.left - self.s(10), r.bottom);
-            text(hdc, "▶ смотреть · ✂ обрезать ›", &ar, f.small, INK2(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            // «↗ Поделиться»: YouTube, TikTok, Medal, Discord
+            let shh = self.hover == REC_SHARE0 + i as u32;
+            card(hdc, &shr, if shh { SEL() } else { CARD_HOVER() }, if shh { SEL() } else { LINE() }, 0);
+            text(hdc, "↗ Поделиться", &shr, f.small, if shh { SEL_TEXT() } else { INK() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             // «папка»: где лежит этот файл
             let dh = self.hover == REC_DIR0 + i as u32;
             card(hdc, &dr, if dh { SEL() } else { CARD_HOVER() }, if dh { SEL() } else { LINE() }, 0);
@@ -5936,6 +6401,108 @@ impl App {
             folder_icon(hdc, &ic, tc, self.scale);
             text(hdc, "В папке", &rect(ic.right + self.s(6), dr.top, dr.right - self.s(4), dr.bottom), f.small, tc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
+    }
+
+    /// Страница «Поделиться»: превью и куда отправить.
+    unsafe fn draw_share(&self, hdc: HDC) {
+        let f = &self.fonts;
+        let Some(p) = self.sh_path.as_ref() else { return };
+        let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        self.label(hdc, &format!("ПОДЕЛИТЬСЯ · {name}"), 96);
+        self.option(hdc, SH_BACK, &self.ed_back_rect(), "← К записям", false, f.small);
+        let pr = self.sh_prev_rect();
+        fill(hdc, &pr, rgb(24, 21, 18));
+        let info = thumbs::get(p);
+        let mut v: Vec<String> = Vec::new();
+        if let Some(i) = &info {
+            if i.secs > 0.0 {
+                let t = i.secs.round() as u64;
+                v.push(format!("{}:{:02}", t / 60, t % 60));
+            }
+            if i.w > 0 {
+                v.push(format!("{}×{}", i.w, i.h));
+                if i.h > i.w {
+                    v.push("вертикальное".into());
+                }
+            }
+            if i.bytes > 0 {
+                v.push(format!("{:.1} МБ", i.bytes as f64 / 1_048_576.0));
+            }
+        }
+        let ir = rect(pr.left, pr.bottom + self.s(6), pr.right, pr.bottom + self.s(26));
+        text(hdc, &v.join(" · "), &ir, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let vsub = if share::vertical_busy() {
+            format!("делаю… {}%", share::vertical_progress())
+        } else {
+            "копия для TikTok и Shorts".to_string()
+        };
+        let targets: [(&str, String, u32); 6] = [
+            ("YouTube", "Shorts или обычное видео".into(), rgb(230, 33, 23)),
+            ("TikTok", "лучше вертикально 9:16".into(), rgb(37, 200, 210)),
+            ("Medal", "через приложение Medal".into(), rgb(240, 170, 0)),
+            ("Discord / Telegram", "файл в буфер → Ctrl+V".into(), rgb(88, 101, 242)),
+            ("Вертикально 9:16", vsub, INK2()),
+            ("Показать в папке", "перетащить куда угодно".into(), INK3()),
+        ];
+        for (i, (t, sub, c)) in targets.iter().enumerate() {
+            let r = self.sh_t_rect(i);
+            let id = SH_T0 + i as u32;
+            let hov = self.hover == id;
+            let busy = i == 4 && share::vertical_busy();
+            card(hdc, &r, if hov || busy { CARD_HOVER() } else { CARD() }, if hov { INK3() } else { LINE() }, self.s(3));
+            fill(hdc, &rect(r.left, r.top, r.left + self.s(5), r.bottom), *c);
+            let pad = self.s(16);
+            let t1 = rect(r.left + pad, r.top + self.s(6), r.right - self.s(8), r.top + self.s(30));
+            text(hdc, t, &t1, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let t2 = rect(r.left + pad, r.top + self.s(29), r.right - self.s(8), r.bottom - self.s(5));
+            text(hdc, sub, &t2, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if busy {
+                let pw = (r.right - r.left - pad - self.s(8)) * share::vertical_progress().min(100) as i32 / 100;
+                fill(hdc, &rect(r.left + pad, r.bottom - self.s(5), r.left + pad + pw, r.bottom - self.s(3)), GREEN);
+            }
+        }
+        let (m, mc) = self.msg_color(&self.sh_msg, "Выбери, куда отправить. Программа не входит в твои аккаунты и не просит паролей.");
+        text(hdc, &m, &self.row(352, 44), f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        let how = "Как это работает: YouTube и TikTok — откроется страница загрузки и папка с выделенным файлом, \
+                   перетащи его в браузер. Medal — откроется приложение Medal, перетащи файл в его окно (чтобы все записи \
+                   попадали в Medal сами, укажи в Medal папку «Видео\\AutoClicker» как папку другой программы записи). \
+                   Discord и Telegram — ролик уже скопирован, просто Ctrl+V в чат.";
+        text(hdc, how, &self.row(404, 110), f.small, INK3(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+
+    /// Страница «Настройки»: какие разделы показывать в меню, тема.
+    unsafe fn draw_settings(&self, hdc: HDC) {
+        let f = &self.fonts;
+        self.label(hdc, "НАСТРОЙКИ · РАЗДЕЛЫ В МЕНЮ", 96);
+        text(
+            hdc,
+            "Убери то, чем не пользуешься, — меню слева станет короче. «Кликер» остаётся всегда. Можно и попросить ИИ: \
+             «убери прицел и FPS».",
+            &self.row(114, 36),
+            f.small,
+            INK2(),
+            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
+        );
+        for i in 0..TAB_KEYS.len() {
+            let t = i + 1;
+            let (name, cap) = TAB_NAMES[t];
+            self.checkbox(hdc, SET_TAB0 + i as u32, &self.set_tab_rect(i), &format!("{name} — {cap}"), !self.tab_hidden(t));
+        }
+        let hidden = (1..TAB_NAMES.len()).filter(|&t| self.tab_hidden(t)).count();
+        self.option(hdc, SET_ALL, &self.set_all_rect(), "Показать все разделы", hidden == 0, f.small);
+        self.action_btn(hdc, SET_BACK, &self.set_back_rect(), "Готово", true);
+        self.label(hdc, "ОФОРМЛЕНИЕ", 350);
+        self.option(hdc, SET_THEME0, &self.set_theme_rect(0), "Светлая тема", !self.settings.dark, f.small);
+        self.option(hdc, SET_THEME0 + 1, &self.set_theme_rect(1), "Тёмная тема", self.settings.dark, f.small);
+        text(
+            hdc,
+            "Что будет со скрытым разделом: зум на ПКМ и свой прицел выключаются, у «Записи» не работают её клавиши и \
+             «Повтор». Настройки графики, FPS и остального остаются как были — раздел просто не мешает в меню.",
+            &self.row(414, 60),
+            f.small,
+            INK3(),
+            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
+        );
     }
 
     unsafe fn draw_editor(&self, hdc: HDC) {
@@ -6865,8 +7432,31 @@ impl App {
         let tt = rect(tr.left + self.s(32), tr.top, tr.right - self.s(6), tr.bottom);
         text(hdc, if dk { "Светлая" } else { "Тёмная" }, &tt, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
+        // «Настройки»: шестерёнка (рисуется — эмодзи GDI не умеет) и надпись
+        {
+            let sr = self.setbtn_rect();
+            let on = self.tab == TAB_SET;
+            let hv = self.hover == SETBTN;
+            let bg = if on { SEL() } else if hv { CARD_HOVER() } else { CARD() };
+            card(hdc, &sr, bg, if on { SEL() } else if hv { INK2() } else { LINE() }, self.s(2));
+            let ink = if on { SEL_TEXT() } else { INK() };
+            let (gx, gy) = (sr.left + self.s(17), (sr.top + sr.bottom) / 2);
+            for k in 0..8 {
+                let ang = k as f32 * std::f32::consts::PI / 4.0;
+                let x1 = gx + (ang.cos() * self.s(7) as f32).round() as i32;
+                let y1 = gy + (ang.sin() * self.s(7) as f32).round() as i32;
+                let q = self.s(2).max(2);
+                fill(hdc, &rect(x1 - q, y1 - q, x1 + q, y1 + q), ink);
+            }
+            disc(hdc, gx, gy, self.s(6), ink, ink);
+            disc(hdc, gx, gy, self.s(2).max(2), bg, bg);
+            let tt = rect(sr.left + self.s(32), sr.top, sr.right - self.s(6), sr.bottom);
+            text(hdc, "Настройки", &tt, f.body_b, ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+
         self.draw_tabs(hdc);
         match self.tab {
+            TAB_SET => self.draw_settings(hdc),
             TAB_CLICKER => self.draw_clicker(hdc, &hk),
             TAB_ZOOM => self.draw_zoom(hdc),
             TAB_GFX if self.gfx_view == 1 => self.draw_tex_page(hdc),
@@ -6904,7 +7494,7 @@ impl App {
         let bfg = if on { rgb(250, 244, 232) } else { SEL_TEXT() };
         text_caps(hdc, big, &sr, f.big, bfg, self.s(3));
         let hint2 = if lmb {
-            if self.settings.zoom_on {
+            if self.settings.zoom_on && !self.tab_hidden(TAB_ZOOM as usize) {
                 format!("{hk} — вкл/выкл · держи ЛКМ — клики, ПКМ — зум")
             } else {
                 format!("или {hk} — в любой программе, даже когда окно свёрнуто")
@@ -7099,6 +7689,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match wp as i32 {
                 HK_REC => a.rec_toggle(true),
                 HK_SHOT => a.rec_shot(true),
+                HK_REPLAY => a.replay_save_now(),
                 _ => {}
             }
             a.invalidate();
@@ -7316,6 +7907,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if a.ticks % 10 == 0 && a.tab == TAB_REC {
                             a.invalidate();
                         }
+                    }
+                    // «Повтор»: держим последние секунды окна игры (и сколько накопилось — раз в секунду)
+                    a.replay_tick();
+                    if (rec::replay_running() || rec::replay_saving()) && a.ticks % 10 == 0 && a.tab == TAB_REC {
+                        a.invalidate();
+                    }
+                    // копия 9:16 для TikTok / Shorts
+                    if let Some(r) = share::take_vertical() {
+                        a.sh_msg = match r {
+                            Ok(p) => {
+                                a.rec_files = rec::recent(REC_NMAX);
+                                let n = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                                a.sh_path = Some(p);
+                                format!("✓ Готова копия 9:16: {n}. Теперь выбери TikTok или YouTube (будет Shorts).")
+                            }
+                            Err(e) => format!("Не вышло: {e}"),
+                        };
+                        a.invalidate();
+                    } else if share::vertical_busy() && a.ticks % 5 == 0 && a.tab == TAB_REC {
+                        a.invalidate();
                     }
                     // сам перезапускаю Roblox после смены его файлов (ждём, пока допишутся)
                     if a.auto_rs != 0 {
@@ -7573,6 +8184,13 @@ fn main() {
         let _ = std::fs::write(format!("{}.txt", args[3]), format!("{r:?}"));
         return;
     }
+    // проверка в CI: AutoClicker.exe --replay-test "Заголовок окна" 15 out.txt — «Повтор» последних 15 с
+    if args.len() >= 5 && args[1] == "--replay-test" {
+        let h = unsafe { FindWindowW(null_mut(), wide(&args[2]).as_ptr()) } as isize;
+        let res = rec::replay_self_test(h, args[3].parse().unwrap_or(15));
+        let _ = std::fs::write(&args[4], res);
+        return;
+    }
     // проверка в CI: AutoClicker.exe --fps-test "Заголовок окна" out.txt — сколько кадров в секунду показывает окно
     if args.len() >= 4 && args[1] == "--fps-test" {
         let h = unsafe { FindWindowW(null_mut(), wide(&args[2]).as_ptr()) };
@@ -7793,6 +8411,10 @@ fn main() {
             mt_files: Vec::new(),
             rec_win: 0,
             cap_target: 0,
+            rpl_hk_fail: false,
+            sh_path: None,
+            sh_msg: String::new(),
+            set_prev: TAB_CLICKER,
             boot: std::time::Instant::now(),
             splash: Vec::new(),
             ed_path: None,

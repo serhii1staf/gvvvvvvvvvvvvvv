@@ -222,6 +222,39 @@ fn join(paths: &[PathBuf]) -> Result<PathBuf, String> {
     Ok(out)
 }
 
+/// «Повтор»: склеить куски по порядку и оставить последние `secs` секунд (движок Windows).
+pub(crate) fn concat_tail(paths: &[PathBuf], secs: f64, out: PathBuf) -> Result<PathBuf, String> {
+    let werr = |e: windows::core::Error| e.message().to_string();
+    let comp = MediaComposition::new().map_err(werr)?;
+    let mut clips: Vec<(MediaClip, i64)> = Vec::new();
+    let mut first: Option<StorageFile> = None;
+    let mut total = 0i64;
+    for p in paths {
+        let f = StorageFile::GetFileFromPathAsync(&hs(p)).and_then(|a| a.join()).map_err(werr)?;
+        let c = MediaClip::CreateFromFileAsync(&f).and_then(|a| a.join()).map_err(werr)?;
+        let d = c.OriginalDuration().map(|t| t.Duration).unwrap_or(0);
+        total += d;
+        clips.push((c, d));
+        if first.is_none() {
+            first = Some(f);
+        }
+    }
+    let first = first.ok_or_else(|| "Нет кусков записи".to_string())?;
+    let mut cut = (total - (secs * TICKS as f64) as i64).max(0);
+    for (c, d) in &clips {
+        if cut >= *d {
+            cut -= d;
+            continue;
+        }
+        if cut > 0 {
+            c.SetTrimTimeFromStart(TimeSpan { Duration: cut }).map_err(werr)?;
+            cut = 0;
+        }
+        comp.Clips().and_then(|v| v.Append(c)).map_err(werr)?;
+    }
+    render(&comp, out, &first)
+}
+
 pub(crate) fn render(comp: &MediaComposition, out: PathBuf, like: &StorageFile) -> Result<PathBuf, String> {
     std::fs::File::create(&out).map_err(|e| format!("Не получилось создать файл: {e}"))?;
     let res = (|| -> windows::core::Result<TranscodeFailureReason> {

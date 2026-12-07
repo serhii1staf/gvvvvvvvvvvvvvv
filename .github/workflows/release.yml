@@ -969,7 +969,7 @@ jobs:
                   Write-Host "Порядок кадров (полоска): $([BarCheck]::Run([IO.File]::ReadAllBytes($rawf), 160, 90))"
                 }
               } catch { Write-Host "::warning::Проверка ровности записи не удалась: $_" }
-              ClickApp 640 415                             # запись в списке → редактор
+              ClickApp 640 471                             # запись в списке → редактор
               Start-Sleep -Seconds 5
               Alive "открыть редактор"
               # обрезка: тянем левую ручку вправо, правую — влево
@@ -1016,9 +1016,9 @@ jobs:
               Start-Sleep -Seconds 2
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-record-thumbs.png"
-              ClickApp 281 467                             # квадратик второй записи (исходная)
+              ClickApp 281 523                             # квадратик второй записи (исходная)
               Start-Sleep -Milliseconds 400
-              ClickApp 620 381                             # «✨ ИИ-монтаж (1)»
+              ClickApp 620 437                             # «✨ ИИ-монтаж (1)»
               Start-Sleep -Seconds 1
               Set-Clipboard -Value 'Нарезка моих убийств под фонк, динамично, заголовок ТЕСТ, короткие подписи, в конце GG'
               ClickApp 521 562                             # поле ввода чата
@@ -1061,7 +1061,7 @@ jobs:
                 Write-Host "::notice::ИИ-монтаж: $($mfile.Name) $($mfile.Length) байт"
                 Tab 8
                 Start-Sleep -Seconds 1
-                ClickApp 640 415                           # свежий ИИ-монтаж — первый в списке
+                ClickApp 640 471                           # свежий ИИ-монтаж — первый в списке
                 Start-Sleep -Seconds 4
                 ClickApp 290 579                           # смотреть: заставка
                 Start-Sleep -Milliseconds 900
@@ -1073,6 +1073,77 @@ jobs:
             } else { Write-Host "::warning::Запись F7 не появилась (на раннере может не быть видеокодировщика)" }
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-record.png"
+            # ---- «Повтор» (как «Клип» в Medal): программа держит последние 15 с окна «игры», потом сохраняет ----
+            $tr = Join-Path $env:TEMP 'autoclicker-trace.txt'
+            $env:Path = "$env:Path;C:\ProgramData\chocolatey\bin"
+            if (-not (Get-Command ffprobe -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress *> $null }
+            $game3 = Start-Process pwsh -ArgumentList '-NoProfile', '-File', '.github\ci\game.ps1', $gx, $gy, $gw, $gh, $cnt, '-Anim' -PassThru
+            for ($k = 0; $k -lt 20 -and [W]::FindWindow([NullString]::Value, 'Game') -eq [IntPtr]::Zero; $k++) { Start-Sleep -Seconds 1 }
+            Start-Sleep -Seconds 2
+            $rpOut = Join-Path $env:TEMP 'replay-test.txt'
+            Start-Process target\release\AutoClicker.exe -ArgumentList '--replay-test', 'Game', '15', $rpOut -Wait -WindowStyle Hidden
+            Stop-Process -Id $game3.Id -Force -ErrorAction SilentlyContinue
+            $rp = if (Test-Path $rpOut) { (Get-Content $rpOut -Raw).Trim() } else { 'нет результата' }
+            $rpTrace = if (Test-Path $tr) { (Get-Content $tr | Where-Object { $_ -like 'replay:*' } | Select-Object -Last 6) -join ' | ' } else { '' }
+            $rpf = Get-ChildItem $vd -Filter 'Повтор*.mp4' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($rp -notmatch '^OK' -or -not $rpf) { Write-Host "::error::Повтор не сохранился: $rp || $rpTrace"; exit 1 }
+            $rpd = [double]((& ffprobe -v error -show_entries format=duration -of csv=p=0 "$($rpf.FullName)") | Select-Object -First 1)
+            Write-Host "::notice::Повтор: $rp | длина файла $([math]::Round($rpd, 1)) с | $rpTrace"
+            if ($rpd -lt 11 -or $rpd -gt 19) { Write-Host "::error::Повтор не той длины: $rpd с (ждали ~15)"; exit 1 }
+            # галочка «Повтор» на вкладке «Запись» (Roblox на раннере без окна — повтор ждёт игру)
+            Tab 8
+            Start-Sleep -Milliseconds 600
+            ClickApp 330 387                               # «Повтор: держать последние»
+            Start-Sleep -Milliseconds 400
+            if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -notmatch 'x_rpl=1') { Write-Host "::error::Галочка «Повтор» не включилась"; exit 1 }
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-replay.png"
+            ClickApp 330 387                               # обратно выкл
+            Start-Sleep -Milliseconds 300
+            # ---- «↗ Поделиться» на первой записи (свежий повтор): Discord/Telegram — файл в буфер, копия 9:16 ----
+            ClickApp 768 477
+            Start-Sleep -Seconds 1
+            Alive "страница «Поделиться»"
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-share.png"
+            ClickApp 862 216                               # «Discord / Telegram»
+            Start-Sleep -Milliseconds 800
+            $cb = (& powershell.exe -NoProfile -STA -Command "(Get-Clipboard -Format FileDropList | ForEach-Object { `$_.FullName }) -join '|'") -join ''
+            if ($cb -notlike "*$($rpf.BaseName -replace '^\D+', '')*") { Write-Host "::error::Файл не попал в буфер обмена: '$cb'"; exit 1 }
+            Write-Host "::notice::Поделиться → Discord/Telegram: в буфере файл $cb"
+            ClickApp 665 280                               # «Вертикально 9:16»
+            $vt = $null
+            for ($k = 0; $k -lt 180 -and -not $vt; $k++) {
+              Start-Sleep -Seconds 1
+              $vt = Get-ChildItem $vd -Filter '*вертикально*.mp4' -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 1000 } | Select-Object -First 1
+            }
+            if (-not $vt) {
+              $vtr = if (Test-Path $tr) { (Get-Content $tr | Where-Object { $_ -like 'share:*' }) -join ' | ' } else { '' }
+              Write-Host "::error::Копия 9:16 не появилась: $vtr"; exit 1
+            }
+            Start-Sleep -Seconds 2
+            $wh = ((& ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$($vt.FullName)") | Select-Object -First 1).Trim()
+            Write-Host "::notice::Копия 9:16: $($vt.Name) $($vt.Length) байт, $wh"
+            if ($wh -ne '1080x1920') { Write-Host "::error::Копия не 1080x1920: $wh"; exit 1 }
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-share-done.png"
+            ClickApp 883 104                               # «← К записям»
+            Start-Sleep -Milliseconds 500
+            # ---- «Настройки» в шапке: убрать раздел из меню и вернуть ----
+            ClickApp 578 20                                # «Настройки»
+            Start-Sleep -Milliseconds 500
+            ClickApp 700 205                               # «FPS» — убрать из меню
+            Start-Sleep -Milliseconds 400
+            if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -notmatch 'x_hide_tabs=4') { Write-Host "::error::Раздел FPS не убрался из меню"; exit 1 }
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-settings.png"
+            ClickApp 376 315                               # «Показать все разделы»
+            Start-Sleep -Milliseconds 400
+            if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -match 'x_hide_tabs=\d') { Write-Host "::error::Разделы не вернулись"; exit 1 }
+            ClickApp 844 315                               # «Готово»
+            Start-Sleep -Milliseconds 400
+            Alive "настройки разделов"
+            Write-Host "::notice::Настройки: раздел FPS убирается из меню и возвращается; Повтор, Поделиться — работают"
             # ---- 7. вкладка «FPS»: ускорение и перезапуск Roblox ----
             Tab 4
             Start-Sleep -Milliseconds 2500                 # ускорение пересчитывается раз в 2 с
