@@ -885,7 +885,7 @@ jobs:
             [W]::SetCursorPos($gcx, $gcy) | Out-Null
             Press 0x77                                     # F8 — скриншот окна «игры»
             Start-Sleep -Seconds 2
-            Press 0x76                                     # F7 — начать запись
+            Press 0x76                                     # F7 — начать запись (видеокарта на раннере иногда готовится несколько секунд)
             # рамка записи: полоска выходит снизу и бежит по краям к плашке с временем (снимки по ходу)
             Start-Sleep -Milliseconds 700
             Shot ($gx - 12) ($gy - 12) ($gw + 24) ($gh + 24) "docs/screenshot-rec-frame-1.png"
