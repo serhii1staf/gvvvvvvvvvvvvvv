@@ -700,13 +700,13 @@ jobs:
               $sb = [IO.File]::ReadAllBytes($sun)
               if ($sb[0] -ne 0xFF -or $sb[1] -ne 0xD8 -or (Get-FileHash $sun).Hash -eq $h1) { Write-Host "::error::Солнце не перекрасилось в голубой"; exit 1 }
               # JPEG должен открываться (как его откроет Roblox) — заодно картинка для docs
-              $bm = [System.Drawing.Bitmap]::FromFile((Resolve-Path $sun)); $sw = $bm.Width; $sc = $bm.GetPixel([int]($bm.Width / 2), [int]($bm.Height / 2))
+              $bm = [System.Drawing.Bitmap]::FromFile((Resolve-Path $sun)); $sunW = $bm.Width; $cpx = $bm.GetPixel([int]($bm.Width / 2), [int]($bm.Height / 2))
               $bm.Save((Join-Path (Get-Location) 'docs/sky-sun-heart.png'), [System.Drawing.Imaging.ImageFormat]::Png); $bm.Dispose()
-              if ($sc.B -lt 150 -or $sc.R -gt 120) { Write-Host "::error::Сердце не голубое: R=$($sc.R) G=$($sc.G) B=$($sc.B)"; exit 1 }
+              if ($cpx.B -lt 150 -or $cpx.R -gt 120) { Write-Host "::error::Сердце не голубое: R=$($cpx.R) G=$($cpx.G) B=$($cpx.B)"; exit 1 }
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               Start-Sleep -Milliseconds 300
               AppShot "docs/screenshot-sun.png"
-              Write-Host "::notice::Солнце → «Сердце», голубое (JPEG $($sb.Length) байт, ${sw}px, центр R=$($sc.R) G=$($sc.G) B=$($sc.B); оригинал сохранён)"
+              Write-Host "::notice::Солнце → «Сердце», голубое (JPEG $($sb.Length) байт, ${sunW}px, центр R=$($cpx.R) G=$($cpx.G) B=$($cpx.B); оригинал сохранён)"
             } else { Write-Host "::warning::Нет content\sky\sun.jpg — проверка солнца пропущена" }
             # файл материала от 2.9.3 (Roblox его не читает) — программа должна была убрать его сама
             if ((Test-Path $metal) -or (Test-Path "$metal.autoclicker-new") -or (Test-Path (Split-Path $metal))) {
