@@ -1113,9 +1113,12 @@ jobs:
             Write-Host "::notice::Поделиться → Discord/Telegram: в буфере файл $cb"
             ClickApp 665 280                               # «Вертикально 9:16»
             $vt = $null
-            for ($k = 0; $k -lt 180 -and -not $vt; $k++) {
+            for ($k = 0; $k -lt 240 -and -not $vt; $k++) {
               Start-Sleep -Seconds 1
-              $vt = Get-ChildItem $vd -Filter '*вертикально*.mp4' -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 1000 } | Select-Object -First 1
+              if ((Test-Path $tr) -and (Select-String -Path $tr -Pattern 'share: 9:16' -Quiet)) {
+                $vt = Get-ChildItem $vd -Filter '*вертикально*.mp4' -ErrorAction SilentlyContinue | Select-Object -First 1
+                if (-not $vt) { break }
+              }
             }
             if (-not $vt) {
               $vtr = if (Test-Path $tr) { (Get-Content $tr | Where-Object { $_ -like 'share:*' }) -join ' | ' } else { '' }

@@ -17,7 +17,8 @@ pub fn copy_file(owner: isize, p: &Path) -> bool {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_HDROP: u32 = 15;
     let path: Vec<u16> = p.as_os_str().to_string_lossy().encode_utf16().collect();
     // DROPFILES (20 байт): pFiles = 20, pt = 0,0, fNC = 0, fWide = 1; дальше путь и два нуля
