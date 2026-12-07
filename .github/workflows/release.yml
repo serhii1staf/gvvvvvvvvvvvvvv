@@ -1242,7 +1242,7 @@ jobs:
             Stop-Process -Id $rbp.Id -Force -ErrorAction SilentlyContinue
             "ok=1" >> $env:GITHUB_OUTPUT
           } catch {
-            Write-Host "::warning::Скриншоты не получились: $($_.Exception.Message)"
+            Write-Host "::error::Скриншоты не получились (строка $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())): $($_.Exception.Message)"
           }
 
           $p.Refresh()
