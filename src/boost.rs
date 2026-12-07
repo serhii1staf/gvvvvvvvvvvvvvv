@@ -941,3 +941,111 @@ pub fn mouse_accel_on() -> bool {
     let mut cur = [0i32; 3];
     unsafe { SystemParametersInfoW(3, 0, cur.as_mut_ptr() as _, 0) != 0 && cur[2] != 0 }
 }
+
+// ---------------- залипание клавиш и анимации окон (настройки Windows текущего пользователя) ----------------
+
+#[repr(C)]
+struct AccFlags {
+    cb: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct FilterKeys {
+    cb: u32,
+    flags: u32,
+    wait: u32,
+    delay: u32,
+    repeat: u32,
+    bounce: u32,
+}
+
+/// «горячая клавиша» специальных возможностей (Shift ×5, долгий правый Shift, долгий NumLock)
+const HOTKEY_ACTIVE: u32 = 0x4;
+
+/// Shift ×5, долгий правый Shift и NumLock больше не открывают окно «Залипание / Фильтрация клавиш»
+/// посреди игры (сами функции, если включены, не трогаем). Возвращает, как было: "s,f,t" ("" — не вышло).
+pub fn sticky_off() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    unsafe {
+        let mut s = AccFlags { cb: 8, flags: 0 };
+        let mut t = AccFlags { cb: 8, flags: 0 };
+        let mut f = FilterKeys { cb: 24, flags: 0, wait: 0, delay: 0, repeat: 0, bounce: 0 };
+        if SystemParametersInfoW(0x3A /* SPI_GETSTICKYKEYS */, 8, &mut s as *mut AccFlags as _, 0) == 0 {
+            return String::new();
+        }
+        SystemParametersInfoW(0x32 /* SPI_GETFILTERKEYS */, 24, &mut f as *mut FilterKeys as _, 0);
+        SystemParametersInfoW(0x34 /* SPI_GETTOGGLEKEYS */, 8, &mut t as *mut AccFlags as _, 0);
+        let prev = format!("{},{},{}", s.flags, f.flags, t.flags);
+        s.flags &= !HOTKEY_ACTIVE;
+        f.flags &= !HOTKEY_ACTIVE;
+        t.flags &= !HOTKEY_ACTIVE;
+        SystemParametersInfoW(0x3B /* SPI_SETSTICKYKEYS */, 8, &mut s as *mut AccFlags as _, 3);
+        SystemParametersInfoW(0x33 /* SPI_SETFILTERKEYS */, 24, &mut f as *mut FilterKeys as _, 3);
+        SystemParametersInfoW(0x35 /* SPI_SETTOGGLEKEYS */, 8, &mut t as *mut AccFlags as _, 3);
+        prev
+    }
+}
+
+pub fn sticky_restore(prev: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    let v: Vec<u32> = prev.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    if v.len() != 3 {
+        return;
+    }
+    unsafe {
+        let mut s = AccFlags { cb: 8, flags: 0 };
+        let mut t = AccFlags { cb: 8, flags: 0 };
+        let mut f = FilterKeys { cb: 24, flags: 0, wait: 0, delay: 0, repeat: 0, bounce: 0 };
+        SystemParametersInfoW(0x3A, 8, &mut s as *mut AccFlags as _, 0);
+        SystemParametersInfoW(0x32, 24, &mut f as *mut FilterKeys as _, 0);
+        SystemParametersInfoW(0x34, 8, &mut t as *mut AccFlags as _, 0);
+        // возвращаем только «горячую клавишу» — остальное могли поменять уже после нас
+        s.flags = (s.flags & !HOTKEY_ACTIVE) | (v[0] & HOTKEY_ACTIVE);
+        f.flags = (f.flags & !HOTKEY_ACTIVE) | (v[1] & HOTKEY_ACTIVE);
+        t.flags = (t.flags & !HOTKEY_ACTIVE) | (v[2] & HOTKEY_ACTIVE);
+        SystemParametersInfoW(0x3B, 8, &mut s as *mut AccFlags as _, 3);
+        SystemParametersInfoW(0x33, 24, &mut f as *mut FilterKeys as _, 3);
+        SystemParametersInfoW(0x35, 8, &mut t as *mut AccFlags as _, 3);
+    }
+}
+
+/// Окно «Залипание клавиш» по Shift ×5 сейчас выключено.
+pub fn sticky_is_off() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    let mut s = AccFlags { cb: 8, flags: 0 };
+    unsafe { SystemParametersInfoW(0x3A, 8, &mut s as *mut AccFlags as _, 0) != 0 && s.flags & HOTKEY_ACTIVE == 0 }
+}
+
+/// Без анимаций окон Windows (сворачивание/разворачивание, Alt+Tab в игру и обратно — сразу).
+/// Возвращает, как было: "мин,клиент" ("" — не вышло).
+pub fn anim_off() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    unsafe {
+        let mut a = [8u32, 0]; // ANIMATIONINFO { cbSize, iMinAnimate }
+        if SystemParametersInfoW(0x48 /* SPI_GETANIMATION */, 8, a.as_mut_ptr() as _, 0) == 0 {
+            return String::new();
+        }
+        let mut ca: i32 = 1;
+        SystemParametersInfoW(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, &mut ca as *mut i32 as _, 0);
+        let prev = format!("{},{}", a[1], ca);
+        let mut off = [8u32, 0];
+        SystemParametersInfoW(0x49 /* SPI_SETANIMATION */, 8, off.as_mut_ptr() as _, 3);
+        SystemParametersInfoW(0x1043 /* SPI_SETCLIENTAREAANIMATION */, 0, null_mut(), 3);
+        prev
+    }
+}
+
+pub fn anim_restore(prev: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    let v: Vec<u32> = prev.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    if v.len() != 2 {
+        return;
+    }
+    unsafe {
+        let mut a = [8u32, v[0]];
+        SystemParametersInfoW(0x49, 8, a.as_mut_ptr() as _, 3);
+        SystemParametersInfoW(0x1043, 0, v[1] as usize as *mut core::ffi::c_void, 3);
+    }
+}

@@ -239,9 +239,23 @@ const RMOTION: u32 = 214;
 const RWINOPT: u32 = 215;
 const RFSO: u32 = 216;
 const RMOUSE: u32 = 217;
+// ещё галочки «Графики» (2.20): настройки самого Roblox и Windows, которые реально работают
+const RFULL: u32 = 530;
+const RANIM: u32 = 531;
+const RSTATS: u32 = 532;
+const RBADGE: u32 = 533;
+const RPLIST: u32 = 534;
+const RCHAT: u32 = 535;
+const RSTICKY: u32 = 536;
+const RWINKEY: u32 = 537;
+/// цвет солнца / луны: 540 — как в узоре, 541..=548 — rbxtex::BODY_COLORS
+const TEXCOL0: u32 = 540;
+const TEXCOL_END: u32 = TEXCOL0 + 8;
 /// Crossroads — классическая карта Roblox: стандартное небо, пластик с шипами, стандартные звуки.
 const TEST_PLACE: &str = "roblox://experiences/start?placeId=1818";
-const SND0: u32 = 340; // 340..=357 — звук (ряд*3 + 0 родной / 1 без звука / 2 свой файл)
+const SND0: u32 = 600; // 600..=631 — звук (ряд*4 + вариант: родной / тишина / [Oof!] / свой файл)
+const SND_ROWS: usize = 8;
+const SND_END: u32 = SND0 + (SND_ROWS * 4) as u32 - 1;
 
 const TAB_CLICKER: u8 = 0;
 const TAB_ZOOM: u8 = 1;
@@ -287,7 +301,10 @@ static UI_DONE: Mutex<Option<(String, Result<usize, String>)>> = Mutex::new(None
 const CHIPS: [u32; 6] = [1, 10, 50, 100, 500, 1000];
 const BOOST_IDS: [u32; 9] = [BPRIO, BBG, BPOWER, BGPU, BDVR, BFPS, BGM, BWHITE, BMIN];
 /// галочки на «Графике» (по две в ряд)
-const GFX_CHECKS: [u32; 10] = [RGRASS, RSKY, RLOD, RDPI, RLIGHT, RFS, RMOTION, RFSO, RWINOPT, RMOUSE];
+const GFX_CHECKS: [u32; 18] = [
+    RGRASS, RSKY, RLOD, RLIGHT, RDPI, RMOTION, RFS, RFSO, RFULL, RWINOPT, RANIM, RMOUSE, RSTATS, RBADGE, RPLIST, RCHAT,
+    RSTICKY, RWINKEY,
+];
 
 struct Fonts {
     title: HFONT,
@@ -746,23 +763,24 @@ impl App {
         let w = (CX + self.cw() - x0 - 18) / 4;
         self.r(x0 + i as i32 * (w + 6), 198 + row * 31, w, 26)
     }
+    /// галочки «Графики»: три в ряд
     fn rchk_rect(&self, i: usize) -> RECT {
-        let half = self.cw() / 2;
-        let (col, row) = ((i % 2) as i32, (i / 2) as i32);
-        self.r(CX + col * (half + 6), 326 + row * 26, half - 6, 22)
+        let w = (self.cw() - 2 * 10) / 3;
+        let (col, row) = ((i % 3) as i32, (i / 3) as i32);
+        self.r(CX + col * (w + 10), 324 + row * 24, w, 22)
     }
     fn rbtn_rect(&self, i: usize) -> RECT {
         match i {
-            0 => self.r(CX, 462, 210, 32),
-            1 => self.r(CX + 218, 462, 110, 32),
-            _ => self.r(CX + self.cw() - 230, 462, 230, 32),
+            0 => self.r(CX, 474, 210, 32),
+            1 => self.r(CX + 218, 474, 110, 32),
+            _ => self.r(CX + self.cw() - 230, 474, 230, 32),
         }
     }
     fn texopen_rect(&self) -> RECT {
-        self.r(CX, 560, 240, 42)
+        self.r(CX, 572, 240, 40)
     }
     fn uiopen_rect(&self) -> RECT {
-        self.r(CX + 248, 560, 240, 42)
+        self.r(CX + 248, 572, 240, 40)
     }
     // страница «Оформление Roblox»
     fn uifont_rect(&self, i: usize) -> RECT {
@@ -814,17 +832,28 @@ impl App {
         let x = (r.left + r.right - side) / 2;
         rect(x, r.top + self.s(6), x + side, r.top + self.s(6) + side)
     }
+    /// звуки: два столбца по четыре
     fn snd_name_rect(&self, row: usize) -> RECT {
         let half = (self.cw() - 14) / 2;
-        let col = (row / 3) as i32;
-        self.r(CX + col * (half + 14), 364 + (row % 3) as i32 * 34, 104, 28)
+        let col = (row / 4) as i32;
+        self.r(CX + col * (half + 14), 364 + (row % 4) as i32 * 32, 96, 28)
     }
-    fn snd_rect(&self, row: usize, opt: usize) -> RECT {
+    /// вариант `opt` из `n` в ряду звука
+    fn snd_rect(&self, row: usize, opt: usize, n: usize) -> RECT {
         let half = (self.cw() - 14) / 2;
-        let col = (row / 3) as i32;
-        let x0 = CX + col * (half + 14) + 106;
-        let w = (half - 106 - 12) / 3;
-        self.r(x0 + opt as i32 * (w + 6), 364 + (row % 3) as i32 * 34, w, 28)
+        let col = (row / 4) as i32;
+        let x0 = CX + col * (half + 14) + 96;
+        let n = n.max(1) as i32;
+        let w = (half - 96 - 12 - 6 * (n - 1)) / n;
+        self.r(x0 + opt as i32 * (w + 6), 364 + (row % 4) as i32 * 32, w, 28)
+    }
+    /// цвет солнца / луны (под плитками)
+    fn texcol_rect(&self, i: usize) -> RECT {
+        if i == 0 {
+            self.r(CX + 44, 296, 42, 22)
+        } else {
+            self.r(CX + 94 + (i as i32 - 1) * 32, 296, 26, 22)
+        }
     }
     // вкладка «FPS»
     fn restart_rect(&self) -> RECT {
@@ -1175,10 +1204,16 @@ impl App {
                         for i in 0..8 {
                             v.push((TEXPAT0 + i as u32, self.texpat_rect(i)));
                         }
+                        if self.tex_colored() {
+                            for i in 0..=8 {
+                                v.push((TEXCOL0 + i as u32, self.texcol_rect(i)));
+                            }
+                        }
                     }
-                    for row in 0..snds.len().min(6) {
-                        for opt in 0..3 {
-                            v.push((SND0 + (row * 3 + opt) as u32, self.snd_rect(row, opt)));
+                    for (row, sid) in snds.iter().take(SND_ROWS).enumerate() {
+                        let n = Self::snd_opts(sid).len();
+                        for opt in 0..n {
+                            v.push((SND0 + (row * 4 + opt) as u32, self.snd_rect(row, opt, n)));
                         }
                     }
                 }
@@ -1847,6 +1882,66 @@ impl App {
                 let m = self.sync_gbs();
                 self.gfx_note(m);
             }
+            // настройки самого Roblox (как в его меню «Настройки»): пишутся в его файл настроек
+            RFULL | RSTATS | RBADGE | RPLIST | RCHAT => {
+                let (key, what) = match id {
+                    RFULL => ("rfull", "Roblox сразу открывается во весь экран"),
+                    RSTATS => ("pstats", "Счётчик Roblox сверху: FPS, пинг, память, процессор и видеокарта (как «Статистика» в его меню)"),
+                    RBADGE => ("nobadge", "Без всплывающих окошек «Получена награда» посреди боя"),
+                    RPLIST => ("noplist", "Таблица игроков Roblox справа сверху скрыта (открыть — Tab)"),
+                    _ => ("nochat", "Чат при входе в игру свёрнут (открыть — «/» или кнопка чата)"),
+                };
+                let on = !self.settings.xon(key);
+                self.settings.set_x(key, if on { "1" } else { "" });
+                let m = self.sync_gbs();
+                self.gfx_note(if on { format!("{what}. {m}") } else { format!("Как было в Roblox. {m}") });
+            }
+            RANIM => {
+                if self.settings.xon("anim") {
+                    boost::anim_restore(self.settings.x("anim_prev"));
+                    self.settings.set_x("anim", "");
+                    self.settings.set_x("anim_prev", "");
+                    self.gfx_note("Анимации окон Windows — как было.".into());
+                } else {
+                    let prev = boost::anim_off();
+                    if prev.is_empty() {
+                        self.gfx_note("Windows не дала поменять анимации окон.".into());
+                    } else {
+                        self.settings.set_x("anim", "1");
+                        self.settings.set_x("anim_prev", &prev);
+                        self.gfx_note("✓ Окна Windows без анимаций: Alt+Tab в игру и обратно, сворачивание — сразу. Работает уже сейчас.".into());
+                    }
+                }
+            }
+            RSTICKY => {
+                if self.settings.xon("sticky") {
+                    boost::sticky_restore(self.settings.x("sticky_prev"));
+                    self.settings.set_x("sticky", "");
+                    self.settings.set_x("sticky_prev", "");
+                    self.gfx_note("Залипание клавиш по Shift ×5 — как было в Windows.".into());
+                } else {
+                    let prev = boost::sticky_off();
+                    if prev.is_empty() {
+                        self.gfx_note("Windows не дала поменять залипание клавиш.".into());
+                    } else {
+                        self.settings.set_x("sticky", "1");
+                        self.settings.set_x("sticky_prev", &prev);
+                        self.gfx_note(
+                            "✓ Shift ×5, долгий правый Shift и NumLock больше не выкидывают окно «Залипание клавиш» посреди игры. Работает сразу.".into(),
+                        );
+                    }
+                }
+            }
+            RWINKEY => {
+                let on = !self.settings.xon("nowin");
+                self.settings.set_x("nowin", if on { "1" } else { "" });
+                keyclick::NO_WIN.store(on, Relaxed);
+                self.gfx_note(if on {
+                    "✓ Кнопка Win не открывает «Пуск» и не сворачивает игру — только пока окно игры впереди. В остальных окнах работает как обычно.".into()
+                } else {
+                    "Кнопка Win — как обычно.".into()
+                });
+            }
             RWINOPT => {
                 if self.settings.xon("winopt") {
                     boost::win_opt_restore(self.settings.x("winopt_prev"));
@@ -1914,9 +2009,14 @@ impl App {
                 }
                 self.tex_msg.clear();
             }
-            SND0..=357 => {
+            SND0..=SND_END => {
                 let k = (id - SND0) as usize;
-                self.snd_click(k / 3, k % 3);
+                self.snd_click(k / 4, k % 4);
+                self.invalidate();
+                return;
+            }
+            TEXCOL0..=TEXCOL_END => {
+                self.texcol_click((id - TEXCOL0) as usize);
                 self.invalidate();
                 return;
             }
@@ -2533,7 +2633,7 @@ impl App {
         // оформление Roblox и доп. настройки графики
         rbxui::restore_font();
         rbxui::restore_tint();
-        for k in ["ui_font", "ui_tint", "ui_transp", "ui_text", "motion"] {
+        for k in ["ui_font", "ui_tint", "ui_transp", "ui_text", "motion", "rfull", "pstats", "nobadge", "noplist", "nochat"] {
             self.settings.set_x(k, "");
         }
         self.ui_msg.clear();
@@ -2548,7 +2648,14 @@ impl App {
         if self.settings.xon("mouse") {
             boost::mouse_restore(self.settings.x("mouse_prev"));
         }
-        for k in ["winopt", "winopt_prev", "fso", "mouse", "mouse_prev"] {
+        if self.settings.xon("anim") {
+            boost::anim_restore(self.settings.x("anim_prev"));
+        }
+        if self.settings.xon("sticky") {
+            boost::sticky_restore(self.settings.x("sticky_prev"));
+        }
+        keyclick::NO_WIN.store(false, Relaxed);
+        for k in ["winopt", "winopt_prev", "fso", "mouse", "mouse_prev", "anim", "anim_prev", "sticky", "sticky_prev", "nowin"] {
             self.settings.set_x(k, "");
         }
         self.settings.rbx = game::Rbx::default();
@@ -2693,6 +2800,11 @@ impl App {
             ("bool", "ReducedMotion", st.xon("motion").then(|| "true".to_string())),
             ("float", "PreferredTransparency", tr.map(String::from)),
             ("token", "PreferredTextSize", ts.map(String::from)),
+            ("bool", "Fullscreen", st.xon("rfull").then(|| "true".to_string())),
+            ("bool", "PerformanceStatsVisible", st.xon("pstats").then(|| "true".to_string())),
+            ("bool", "BadgeVisible", st.xon("nobadge").then(|| "false".to_string())),
+            ("bool", "PlayerListVisible", st.xon("noplist").then(|| "false".to_string())),
+            ("bool", "ChatVisible", st.xon("nochat").then(|| "false".to_string())),
         ];
         v.retain(|(_, n, val)| val.is_some() || rbxset::prop_changed(n));
         v
@@ -2870,7 +2982,10 @@ impl App {
     fn tex_pat_of(&self, id: &str) -> usize {
         match self.tex_src(id) {
             None => 0,
-            Some(src) => rbxtex::presets_for(id).iter().position(|(p, _)| *p == src).map(|i| i + 1).unwrap_or(7),
+            Some(src) => {
+                let base = rbxtex::base_of(src);
+                rbxtex::presets_for(id).iter().position(|(p, _)| *p == base).map(|i| i + 1).unwrap_or(7)
+            }
         }
     }
 
@@ -2893,7 +3008,12 @@ impl App {
             return;
         }
         let src = if i <= 6 {
-            rbxtex::presets_for(id)[i - 1].0.to_string()
+            let p = rbxtex::presets_for(id)[i - 1].0;
+            if self.tex_colored() {
+                rbxtex::with_color(p, &self.body_color())
+            } else {
+                p.to_string()
+            }
         } else {
             match xhair::pick_file(self.hwnd, "Картинки (PNG, JPG)\0*.png;*.jpg;*.jpeg\0Все файлы\0*.*\0\0", "Картинка для текстуры Roblox") {
                 Some(path) => path,
@@ -2904,13 +3024,67 @@ impl App {
         self.start_tex_job(id, src);
     }
 
+    /// Варианты в ряду звука: у смерти есть ещё классический «Oof!».
+    fn snd_opts(id: &str) -> &'static [&'static str] {
+        if id == "s_death" {
+            &["Родной", "Тишина", "Oof!", "Свой…"]
+        } else {
+            &["Родной", "Тишина", "Свой файл…"]
+        }
+    }
+
+    /// У цели можно выбрать цвет (солнце, луна).
+    fn tex_colored(&self) -> bool {
+        matches!(self.tex_target, "sun" | "moon")
+    }
+
+    /// Выбранный цвет солнца / луны («» — как в узоре).
+    fn body_color(&self) -> String {
+        self.settings.x(&format!("{}_col", self.tex_target)).to_string()
+    }
+
+    /// Цвет солнца / луны: запомнить и сразу перекрасить, если стоит готовая форма.
+    fn texcol_click(&mut self, i: usize) {
+        if self.tex_busy || !self.tex_colored() {
+            return;
+        }
+        let hex = if i == 0 { "" } else { rbxtex::BODY_COLORS.get(i - 1).map(|c| c.0).unwrap_or("") };
+        let key = format!("{}_col", self.tex_target);
+        self.settings.set_x(&key, hex);
+        self.save();
+        self.tiles.borrow_mut().retain(|(k, _, _)| !k.starts_with("p:"));
+        let id = self.tex_target;
+        let name = Self::tex_name(id);
+        let cname = if i == 0 { "свой цвет узора".to_string() } else { rbxtex::BODY_COLORS[i - 1].1.to_lowercase() };
+        match self.tex_src(id).map(|s| rbxtex::base_of(s).to_string()) {
+            Some(base) if rbxtex::presets_for(id).iter().any(|(p, _)| *p == base) && !base.ends_with("_none") => {
+                let src = rbxtex::with_color(&base, hex);
+                self.tex_msg = format!("Перекрашиваю: {name} — {cname}…");
+                self.start_tex_job(id, src);
+            }
+            _ => {
+                self.tex_msg = format!("Цвет — {cname}. Теперь нажми на форму выше: она встанет в этом цвете.");
+            }
+        }
+    }
+
     unsafe fn snd_click(&mut self, row: usize, opt: usize) {
         if self.tex_busy {
             return;
         }
         let Some(id) = self.tex_scan.as_ref().and_then(|(_, s, _)| s.get(row).copied()) else { return };
         let name = Self::tex_name(id);
+        let n = Self::snd_opts(id).len();
+        if opt >= n {
+            return;
+        }
+        // 0 родной, 1 тишина, 2 «Oof!» (только у смерти), последний — свой файл
+        let opt = if opt == n - 1 { 9 } else { opt };
         match opt {
+            2 => {
+                self.snd_msg = format!("Ставлю: {name} — классический «Oof!»…");
+                self.start_tex_job(id, rbxtex::OOF.to_string());
+            }
             0 => {
                 rbxtex::restore(id);
                 self.settings.tex.retain(|(m, _)| m != id);
@@ -2919,7 +3093,7 @@ impl App {
                 self.snd_msg = format!("✓ {name} — снова родной звук. {tail}");
             }
             1 => {
-                self.snd_msg = format!("Ставлю: {name} — без звука…");
+                self.snd_msg = format!("Ставлю: {name} — тишина…");
                 self.start_tex_job(id, rbxtex::MUTE.to_string());
             }
             _ => {
@@ -3003,10 +3177,13 @@ impl App {
         match i {
             0 => Some(format!("o:{}", self.tex_target)),
             7 => match self.tex_src(self.tex_target) {
-                Some(src) if !rbxtex::presets_for(self.tex_target).iter().any(|(p, _)| *p == src) => Some(format!("f:{src}")),
+                Some(src) if !rbxtex::presets_for(self.tex_target).iter().any(|(p, _)| *p == rbxtex::base_of(src)) => Some(format!("f:{src}")),
                 _ => None,
             },
-            _ => Some(format!("p:{}", rbxtex::presets_for(self.tex_target)[i - 1].0)),
+            _ => {
+                let p = rbxtex::presets_for(self.tex_target)[i - 1].0;
+                Some(format!("p:{}", rbxtex::with_color(p, &self.body_color())))
+            }
         }
     }
 
@@ -3540,6 +3717,8 @@ impl App {
             self.invalidate();
         }
         self.game_hwnd = if self.game.pid != 0 { boost::main_window(self.game.pid) } else { null_mut() };
+        keyclick::GAME_PID.store(self.game.pid, Relaxed);
+        keyclick::NO_WIN.store(self.settings.xon("nowin"), Relaxed);
         self.run_boost();
     }
 
@@ -4506,17 +4685,25 @@ impl App {
             }
         }
         let st = &self.settings;
-        let checks: [(u32, &str, bool); 10] = [
+        let checks: [(u32, &str, bool); 18] = [
             (RGRASS, "Без травы", r.no_grass),
             (RSKY, "Серое небо", r.gray_sky),
             (RLOD, "Простые модели (FPS)", r.low_detail),
-            (RDPI, "Без масштаба Windows (FPS)", r.no_dpi),
-            (RLIGHT, "Заморозить освещение (FPS)", r.pause_light),
-            (RFS, "Настоящий полный экран (Alt+Enter)", r.exclusive_fs),
-            (RMOTION, "Меньше движения и тряски камеры", st.xon("motion")),
-            (RFSO, "Без «оптимизации во весь экран»", st.xon("fso")),
-            (RWINOPT, "Оптимизация оконных игр (Windows)", st.xon("winopt")),
-            (RMOUSE, "Мышь без ускорения (точнее прицел)", st.xon("mouse")),
+            (RLIGHT, "Заморозить свет (FPS)", r.pause_light),
+            (RDPI, "Без масштаба Windows", r.no_dpi),
+            (RMOTION, "Меньше тряски камеры", st.xon("motion")),
+            (RFS, "Полный экран Alt+Enter", r.exclusive_fs),
+            (RFSO, "Без FSO-оптимизации", st.xon("fso")),
+            (RFULL, "Сразу во весь экран", st.xon("rfull")),
+            (RWINOPT, "Оптимизация окон", st.xon("winopt")),
+            (RANIM, "Без анимаций Windows", st.xon("anim")),
+            (RMOUSE, "Мышь без ускорения", st.xon("mouse")),
+            (RSTATS, "Счётчик FPS и пинга", st.xon("pstats")),
+            (RBADGE, "Без всплывающих наград", st.xon("nobadge")),
+            (RPLIST, "Скрыть таблицу игроков", st.xon("noplist")),
+            (RCHAT, "Чат свёрнут при входе", st.xon("nochat")),
+            (RSTICKY, "Без залипания Shift", st.xon("sticky")),
+            (RWINKEY, "Без кнопки Win в игре", st.xon("nowin")),
         ];
         for (i, (id, t, on)) in checks.iter().enumerate() {
             self.checkbox(hdc, *id, &self.rchk_rect(i), t, *on);
@@ -4538,10 +4725,10 @@ impl App {
         } else {
             (self.rbx_status.clone(), INK2())
         };
-        text(hdc, &st, &self.row(500, 34), f.small, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        text(hdc, &st, &self.row(512, 32), f.small, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
 
         // ----- свои текстуры, звуки и оформление (отдельные страницы) -----
-        self.label(hdc, "ТЕКСТУРЫ, ЗВУКИ И ОФОРМЛЕНИЕ ROBLOX · ФАЙЛЫ НА ТВОЁМ ПК, БЕЗ БАНА", 540);
+        self.label(hdc, "ТЕКСТУРЫ, ЗВУКИ И ОФОРМЛЕНИЕ ROBLOX · ФАЙЛЫ НА ТВОЁМ ПК, БЕЗ БАНА", 552);
         self.action_btn(hdc, TEXOPEN, &self.texopen_rect(), "Текстуры и звуки  →", false);
         self.action_btn(hdc, UIOPEN, &self.uiopen_rect(), "Оформление Roblox  →", false);
         let n = self.settings.tex.len();
@@ -4738,33 +4925,62 @@ impl App {
                 text(hdc, name, &cr, f.small, if sel { SEL_TEXT() } else { INK() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
         }
-        let (tm, tc) = self.msg_color(&self.tex_msg, "Нажми на узор — сразу поставится. Видишь только ты. Графика в Roblox — от 3 и выше, иначе текстуры не видны.");
-        text(hdc, &tm, &self.row(294, 34), f.small, tc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        if !imgs.is_empty() && self.tex_colored() {
+            // цвет солнца / луны: чистые цвета (бледные Roblox высвечивает почти в белый)
+            let first = self.texcol_rect(0);
+            text(hdc, "Цвет:", &rect(self.cl(), first.top, first.left - self.s(6), first.bottom), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            let cur = self.body_color();
+            for i in 0..=8 {
+                let r = self.texcol_rect(i);
+                let id = TEXCOL0 + i as u32;
+                let sel = if i == 0 { cur.is_empty() } else { rbxtex::BODY_COLORS[i - 1].0 == cur };
+                let border = if sel { INK() } else if self.hover == id { INK3() } else { LINE() };
+                if i == 0 {
+                    card(hdc, &r, CARD(), border, self.s(2));
+                    text(hdc, "узор", &r, f.small, INK2(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                } else {
+                    let v = u32::from_str_radix(rbxtex::BODY_COLORS[i - 1].0, 16).unwrap_or(0xFFFFFF);
+                    card(hdc, &r, rgb((v >> 16) as u8, (v >> 8) as u8, v as u8), border, self.s(2));
+                }
+                if sel {
+                    let o = rect(r.left - self.s(2), r.top - self.s(2), r.right + self.s(2), r.bottom + self.s(2));
+                    frame(hdc, &o, INK(), 1);
+                }
+            }
+            let last = self.texcol_rect(8);
+            let (tm, tc) = self.msg_color(&self.tex_msg, "Нажми на форму — встанет в выбранном цвете. Если в игре есть дымка (Atmosphere), края солнца Roblox светит своим цветом.");
+            text(hdc, &tm, &rect(last.right + self.s(12), last.top - self.s(6), self.cr(), last.bottom + self.s(18)), f.small, tc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        } else {
+            let (tm, tc) = self.msg_color(&self.tex_msg, "Нажми на узор — сразу поставится. Видишь только ты. Графика в Roblox — от 3 и выше, иначе текстуры не видны.");
+            text(hdc, &tm, &self.row(294, 34), f.small, tc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        }
 
         self.label(hdc, "ЗВУКИ ПЕРСОНАЖА · В ИГРАХ СО СТАНДАРТНЫМИ ЗВУКАМИ", 340);
         if snds.is_empty() {
             text(hdc, "В этой версии Roblox звуков персонажа на ПК нет.", &self.row(364, 24), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
-        for (row, id) in snds.iter().take(6).enumerate() {
+        for (row, id) in snds.iter().take(SND_ROWS).enumerate() {
             text(hdc, Self::tex_name(id), &self.snd_name_rect(row), f.body, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let opts = Self::snd_opts(id);
+            let n = opts.len();
             let cur = match self.tex_src(id) {
                 None => 0,
                 Some(s) if s == rbxtex::MUTE => 1,
-                Some(_) => 2,
+                Some(s) if s == rbxtex::OOF && n == 4 => 2,
+                Some(_) => n - 1,
             };
-            for (opt, t) in ["Родной", "Без звука", "Свой файл…"].iter().enumerate() {
-                self.option(hdc, SND0 + (row * 3 + opt) as u32, &self.snd_rect(row, opt), t, cur == opt, f.small);
+            for (opt, t) in opts.iter().enumerate() {
+                self.option(hdc, SND0 + (row * 4 + opt) as u32, &self.snd_rect(row, opt, n), t, cur == opt, f.small);
             }
         }
-        let (sm, sc) = self.msg_color(&self.snd_msg, "Свой звук — файл MP3, OGG или WAV (до 8 МБ). Слышишь только ты.");
-        text(hdc, &sm, &self.row(470, 34), f.small, sc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        let (sm, sc) = self.msg_color(&self.snd_msg, "Свой звук — MP3, OGG или WAV до 8 МБ. Слышишь только ты. «Oof!» — классический звук смерти Roblox.");
+        text(hdc, &sm, &self.row(494, 30), f.small, sc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         self.note(
             hdc,
-            "Честно: с ПК Roblox берёт только пластик, шипы, солнце, луну, стандартное небо и звуки персонажа. У пластика он берёт только светлоту \
-             и умножает её на цвет детали — цветной узор не покажет, а светлее / темнее / гладко — да. Солнце и луна видны почти везде, стандартное небо — \
-             только в играх без своего неба. Остальное (металл, своё небо игры, скины) приходит с серверов — это не меняет никто без читов. Бана нет.",
-            512,
-            72,
+            "Честно: с ПК Roblox берёт пластик, шипы, солнце, луну, стандартное небо и стандартные звуки персонажа. Небо и звуки, которые игра \
+             поставила свои (MWT, Warfare Tycoon и т.п.), приходят с серверов — их не меняет никто без читов. Бана нет.",
+            530,
+            44,
         );
     }
 

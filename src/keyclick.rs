@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MAPVK_VK_TO_VSC,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, SetWindowsHookExW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN,
+    CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, SetWindowsHookExW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN,
     WM_SYSKEYDOWN,
 };
 
@@ -45,10 +45,34 @@ pub static HOOK_OK: AtomicBool = AtomicBool::new(false);
 /// Открыт чат игры («/» в Roblox) — пока пишешь, ничего не повторяем и не кликаем.
 /// Закрывается Enter, Esc или кликом мышью.
 static CHAT: AtomicBool = AtomicBool::new(false);
+/// Нажатие Win съели — и отпускание тоже.
+static WIN_SWALLOW: AtomicBool = AtomicBool::new(false);
 /// Общая кнопка-запуск: держишь её — работают ВСЕ назначенные клавиши (0 — нет, 2 — ПКМ, иначе vk).
 pub static TRIGGER: AtomicU32 = AtomicU32::new(0);
 /// Как работают от общей кнопки: 0 — все разом (каждая со своей задержкой), 1 — по очереди.
 pub static GROUP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// «Без кнопки Win в игре»: пока окно игры впереди, Win не открывает «Пуск» и не сворачивает игру.
+pub static NO_WIN: AtomicBool = AtomicBool::new(false);
+/// Процесс игры (0 — игры нет) — главное окно обновляет раз в тик.
+pub static GAME_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Окно игры сейчас на переднем плане.
+fn game_in_front() -> bool {
+    let pid = GAME_PID.load(Relaxed);
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let w = GetForegroundWindow();
+        if w.is_null() {
+            return false;
+        }
+        let mut p = 0u32;
+        GetWindowThreadProcessId(w, &mut p);
+        p == pid
+    }
+}
 
 pub fn chat_open() -> bool {
     CHAT.load(Relaxed)
@@ -159,6 +183,18 @@ unsafe extern "system" fn kb_hook(code: i32, wp: usize, lp: isize) -> isize {
         if k.dwExtraInfo != MAGIC {
             let vk = (k.vkCode & 0xFF) as usize;
             let down = wp == WM_KEYDOWN as usize || wp == WM_SYSKEYDOWN as usize;
+            // кнопка Win в игре: «Пуск» выкидывал из игры посреди боя
+            if (vk == 0x5B || vk == 0x5C) && NO_WIN.load(Relaxed) {
+                if down {
+                    let sw = game_in_front();
+                    WIN_SWALLOW.store(sw, Relaxed);
+                    if sw {
+                        return 1;
+                    }
+                } else if WIN_SWALLOW.swap(false, Relaxed) {
+                    return 1;
+                }
+            }
             let was = PHYS[vk].swap(down, Relaxed);
             if down && !was {
                 match vk {
