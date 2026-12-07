@@ -1157,6 +1157,8 @@ fn replay_merge(parts: Vec<(PathBuf, f64)>, want: f64, tmp: PathBuf) {
                     format!("{cut:.2}"),
                     "-i".into(),
                     list.to_string_lossy().into_owned(),
+                    // без пересжатия резать можно только по ключевым кадрам (они у кусков редкие) —
+                    // ролик вышел бы на несколько секунд длиннее; если срезать надо, пересжимаем быстро
                     "-c".into(),
                     "copy".into(),
                     "-avoid_negative_ts".into(),
@@ -1165,9 +1167,23 @@ fn replay_merge(parts: Vec<(PathBuf, f64)>, want: f64, tmp: PathBuf) {
                     "+faststart".into(),
                     out.to_string_lossy().into_owned(),
                 ];
+                let mut args = args;
+                if cut > 0.3 {
+                    let at = args.iter().position(|a| a == "-c").unwrap_or(0);
+                    args.splice(
+                        at..at + 2,
+                        ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k"]
+                            .iter()
+                            .map(|s| s.to_string()),
+                    );
+                }
                 match crate::ffmpeg::run(&ff, &args, want, |_| {}) {
                     Ok(()) if std::fs::metadata(&out).map(|m| m.len() > 1000).unwrap_or(false) => {
-                        crate::trace(&format!("replay: склеено FFmpeg без пересжатия ({} кусков, срезано {cut:.1} с)", parts.len()));
+                        crate::trace(&format!(
+                            "replay: склеено FFmpeg ({} кусков, срезано {cut:.1} с, {})",
+                            parts.len(),
+                            if cut > 0.3 { "пересжато" } else { "без пересжатия" }
+                        ));
                         return Ok(out);
                     }
                     Ok(()) => crate::trace("replay: FFmpeg дал пустой файл — склеиваю движком Windows"),
