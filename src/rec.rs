@@ -160,7 +160,24 @@ pub fn set_notify(hwnd: isize) {
     NOTIFY.store(hwnd, Relaxed);
 }
 
+/// Ошибка Windows «на диске нет места» (по-русски и по-английски, код 0x80070070).
+pub fn disk_full(m: &str) -> bool {
+    let l = m.to_lowercase();
+    ["недостаточно места", "not enough space", "disk is full", "диск заполнен", "0x80070070", "0x80070027"]
+        .iter()
+        .any(|k| l.contains(k))
+}
+
 fn push(e: Event) {
+    // место на диске кончилось — сразу говорим, что делать
+    let e = match e {
+        Event::Failed(m) if disk_full(&m) => Event::Failed(format!(
+            "{m}. На диске {}: кончилось место — открой вкладку «Место на диске»: почисти мусор одной кнопкой или \
+             перенеси записи на другой диск.",
+            crate::disk::drive_of(&out_dir()).unwrap_or('C')
+        )),
+        e => e,
+    };
     if let Ok(mut v) = EVENTS.lock() {
         v.push(e);
     }
@@ -177,8 +194,36 @@ pub fn take_events() -> Vec<Event> {
 }
 
 /// Папка «Видео\AutoClicker».
+static OUT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Своя папка для записей (например, на диске D:); None — обычная «Видео\AutoClicker».
+pub fn set_out_dir(p: Option<PathBuf>) {
+    if let Ok(mut g) = OUT_DIR.lock() {
+        *g = p;
+    }
+}
+
+/// Папка записей: своя (если выбрана), иначе «Видео\AutoClicker».
 pub fn out_dir() -> PathBuf {
+    if let Some(p) = OUT_DIR.lock().ok().and_then(|g| g.clone()) {
+        return p;
+    }
+    default_out_dir()
+}
+
+/// Обычная папка записей: «%USERPROFILE%\Videos\AutoClicker», если она уже есть (там старые записи),
+/// иначе «AutoClicker» в папке «Видео» — где бы она сейчас ни была (её могли перенести на другой диск).
+pub fn default_out_dir() -> PathBuf {
     let base = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"));
+    let legacy = base.join("Videos").join("AutoClicker");
+    if legacy.is_dir() {
+        return legacy;
+    }
+    if let Some(v) = crate::disk::known_path(crate::disk::KF_VIDEOS) {
+        if v.is_dir() {
+            return v.join("AutoClicker");
+        }
+    }
     let videos = base.join("Videos");
     let v = if videos.is_dir() { videos } else { base };
     v.join("AutoClicker")

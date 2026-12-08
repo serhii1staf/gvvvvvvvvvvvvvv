@@ -276,7 +276,7 @@ jobs:
             ClickAt $pt.X $pt.Y
           }
           # вкладки — карточки в левой колонке (как tab_rect в main.rs)
-          function Tab($i) { ClickApp 122 (107 + $i * 38) }
+          function Tab($i) { ClickApp 122 (106 + $i * 35) }
           function Alive($what) {
             if ($p.HasExited) {
               $ev = (Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1002,1026} -MaxEvents 3 -ErrorAction SilentlyContinue |
@@ -969,7 +969,7 @@ jobs:
                   Write-Host "Порядок кадров (полоска): $([BarCheck]::Run([IO.File]::ReadAllBytes($rawf), 160, 90))"
                 }
               } catch { Write-Host "::warning::Проверка ровности записи не удалась: $_" }
-              ClickApp 640 471                             # запись в списке → редактор
+              ClickApp 640 317                             # запись в списке → редактор
               Start-Sleep -Seconds 5
               Alive "открыть редактор"
               # обрезка: тянем левую ручку вправо, правую — влево
@@ -1016,9 +1016,9 @@ jobs:
               Start-Sleep -Seconds 2
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-record-thumbs.png"
-              ClickApp 281 523                             # квадратик второй записи (исходная)
+              ClickApp 281 371                             # квадратик второй записи (исходная)
               Start-Sleep -Milliseconds 400
-              ClickApp 620 437                             # «✨ ИИ-монтаж (1)»
+              ClickApp 878 271                             # «✨ ИИ-монтаж (1)»
               Start-Sleep -Seconds 1
               Set-Clipboard -Value 'Нарезка моих убийств под фонк, динамично, заголовок ТЕСТ, короткие подписи, в конце GG'
               ClickApp 521 562                             # поле ввода чата
@@ -1061,7 +1061,7 @@ jobs:
                 Write-Host "::notice::ИИ-монтаж: $($mfile.Name) $($mfile.Length) байт"
                 Tab 8
                 Start-Sleep -Seconds 1
-                ClickApp 640 471                           # свежий ИИ-монтаж — первый в списке
+                ClickApp 640 317                           # свежий ИИ-монтаж — первый в списке
                 Start-Sleep -Seconds 4
                 ClickApp 290 579                           # смотреть: заставка
                 Start-Sleep -Milliseconds 900
@@ -1093,15 +1093,15 @@ jobs:
             # галочка «Повтор» на вкладке «Запись» (Roblox на раннере без окна — повтор ждёт игру)
             Tab 8
             Start-Sleep -Milliseconds 600
-            ClickApp 330 387                               # «Повтор: держать последние»
+            ClickApp 330 232                               # «Повтор: держать последние»
             Start-Sleep -Milliseconds 400
             if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -notmatch 'x_rpl=1') { Write-Host "::error::Галочка «Повтор» не включилась"; exit 1 }
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-replay.png"
-            ClickApp 330 387                               # обратно выкл
+            ClickApp 330 232                               # обратно выкл
             Start-Sleep -Milliseconds 300
             # ---- «↗ Поделиться» на первой записи (свежий повтор): Discord/Telegram — файл в буфер, копия 9:16 ----
-            ClickApp 768 477
+            ClickApp 834 317                               # «↗ Поделиться» на первой записи
             Start-Sleep -Seconds 1
             Alive "страница «Поделиться»"
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
@@ -1132,6 +1132,66 @@ jobs:
             AppShot "docs/screenshot-share-done.png"
             ClickApp 883 104                               # «← К записям»
             Start-Sleep -Milliseconds 500
+            # ---- «Настройки записи»: записи — на диск D: и обратно (вместе со старыми роликами) ----
+            $nBefore = @(Get-ChildItem $vd -Filter '*.mp4').Count
+            ClickApp 863 104                               # «Настройки записи…»
+            Start-Sleep -Milliseconds 600
+            Alive "страница «Настройки записи»"
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-rec-settings.png"
+            $drvD = Get-PSDrive -Name D -ErrorAction SilentlyContinue
+            if ($drvD) {
+              $dDir = 'D:\AutoClicker записи'
+              ClickApp 521 421                             # «Диск D:»
+              for ($k = 0; $k -lt 60 -and -not ((Test-Path $tr) -and (Select-String -Path $tr -Pattern 'disk: перенос' -Quiet)); $k++) { Start-Sleep -Seconds 1 }
+              Start-Sleep -Milliseconds 800
+              $nD = @(Get-ChildItem $dDir -Filter '*.mp4' -ErrorAction SilentlyContinue).Count
+              $iniD = Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw
+              $mvTrace = (Get-Content $tr | Where-Object { $_ -like 'disk:*' } | Select-Object -Last 3) -join ' | '
+              if ($nD -lt $nBefore -or $nBefore -eq 0 -or $iniD -notmatch 'x_rec_dir=D:') { Write-Host "::error::Записи не переехали на D: (было $nBefore, на D: $nD): $mvTrace"; exit 1 }
+              [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+              AppShot "docs/screenshot-rec-settings-d.png"
+              Clear-Content $tr -ErrorAction SilentlyContinue
+              ClickApp 346 421                             # «Диск C:» — обратно
+              for ($k = 0; $k -lt 60 -and -not ((Test-Path $tr) -and (Select-String -Path $tr -Pattern 'disk: перенос' -Quiet)); $k++) { Start-Sleep -Seconds 1 }
+              Start-Sleep -Milliseconds 800
+              $nC = @(Get-ChildItem $vd -Filter '*.mp4' -ErrorAction SilentlyContinue).Count
+              $iniC = Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw
+              if ($nC -lt $nBefore -or $iniC -match 'x_rec_dir=') { Write-Host "::error::Записи не вернулись на C: (было $nBefore, стало $nC)"; exit 1 }
+              Add-Content (Join-Path $env:TEMP 'ci-new.txt') "Записи → D: и обратно: $nBefore роликов, на D: было $nD, вернулось $nC"
+            } else {
+              Add-Content (Join-Path $env:TEMP 'ci-new.txt') "Диска D: на раннере нет — перенос записей не проверял"
+            }
+            ClickApp 883 104                               # «← К записям»
+            Start-Sleep -Milliseconds 400
+            # ---- «Место на диске»: старый мусор во временной папке удаляется, свежие файлы — нет ----
+            $junkOld = Join-Path $env:TEMP 'ci-junk-old.bin'
+            $junkNew = Join-Path $env:TEMP 'ci-junk-new.bin'
+            $fs = [IO.File]::Create($junkOld); $fs.SetLength(150MB); $fs.Close()
+            (Get-Item $junkOld).LastWriteTime = (Get-Date).AddDays(-3)
+            $fs = [IO.File]::Create($junkNew); $fs.SetLength(20MB); $fs.Close()
+            Clear-Content $tr -ErrorAction SilentlyContinue
+            Tab 9
+            for ($k = 0; $k -lt 120 -and -not ((Test-Path $tr) -and (Select-String -Path $tr -Pattern 'disk: мусор посчитан' -Quiet)); $k++) { Start-Sleep -Seconds 1 }
+            Start-Sleep -Seconds 3
+            Alive "вкладка «Место на диске»"
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-disk.png"
+            ClickApp 330 298                               # снять «Скачанные обновления Windows» (на раннере — без прав)
+            ClickApp 680 298                               # снять «Оптимизация доставки»
+            Start-Sleep -Milliseconds 300
+            ClickApp 610 366                               # «Освободить место»
+            for ($k = 0; $k -lt 180 -and -not ((Test-Path $tr) -and (Select-String -Path $tr -Pattern 'disk: очистка:' -Quiet)); $k++) { Start-Sleep -Seconds 1 }
+            Start-Sleep -Seconds 1
+            $clTrace = (Get-Content $tr | Where-Object { $_ -like 'disk: очистка*' } | Select-Object -Last 1)
+            if (Test-Path $junkOld) { Write-Host "::error::Старый мусор во временной папке не удалился: $clTrace"; exit 1 }
+            if (-not (Test-Path $junkNew)) { Write-Host "::error::Удалился свежий файл из временной папки (его могла использовать программа)"; exit 1 }
+            Remove-Item $junkNew -Force -ErrorAction SilentlyContinue
+            if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -notmatch 'x_dsk_sel=1111110000') { Write-Host "::error::Галочки очистки не запомнились"; exit 1 }
+            Start-Sleep -Seconds 8                         # пусть посчитает большие папки для скриншота
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-disk-clean.png"
+            Add-Content (Join-Path $env:TEMP 'ci-new.txt') "Место на диске: $clTrace"
             # ---- «Настройки» в шапке: убрать раздел из меню и вернуть ----
             ClickApp 578 20                                # «Настройки»
             Start-Sleep -Milliseconds 500
@@ -1140,10 +1200,10 @@ jobs:
             if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -notmatch 'x_hide_tabs=4') { Write-Host "::error::Раздел FPS не убрался из меню"; exit 1 }
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-settings.png"
-            ClickApp 376 315                               # «Показать все разделы»
+            ClickApp 376 349                               # «Показать все разделы»
             Start-Sleep -Milliseconds 400
             if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -match 'x_hide_tabs=\d') { Write-Host "::error::Разделы не вернулись"; exit 1 }
-            ClickApp 844 315                               # «Готово»
+            ClickApp 844 349                               # «Готово»
             Start-Sleep -Milliseconds 400
             Alive "настройки разделов"
             Add-Content (Join-Path $env:TEMP 'ci-new.txt') "Настройки: раздел FPS убирается из меню и возвращается; Повтор, Поделиться — работают"

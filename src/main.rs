@@ -28,6 +28,7 @@ mod overlay;
 mod player;
 mod settings;
 mod share;
+mod disk;
 mod sysinfo;
 mod thumbs;
 mod fpsmeter;
@@ -35,6 +36,7 @@ mod xhair;
 mod zoom;
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -73,8 +75,8 @@ const SB: i32 = 236;
 /// левый край содержимого вкладки
 const CX: i32 = SB + 26;
 const TAB_Y: i32 = 90;
-const TAB_H: i32 = 35;
-const TAB_GAP: i32 = 3;
+const TAB_H: i32 = 33;
+const TAB_GAP: i32 = 2;
 const WIN_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
 const ID_EDIT: usize = 100;
@@ -251,10 +253,10 @@ const SH_BACK: u32 = 660;
 const SH_T0: u32 = 661; // 661..=666
 /// «Настройки» в шапке и страница настроек (какие разделы показывать в меню, тема)
 const SETBTN: u32 = 670;
-const SET_TAB0: u32 = 671; // 671..=678 — разделы 1..8
-const SET_ALL: u32 = 679;
-const SET_BACK: u32 = 680;
-const SET_THEME0: u32 = 681; // 681..=682 — светлая / тёмная
+const SET_TAB0: u32 = 671; // 671..=679 — разделы 1..9
+const SET_ALL: u32 = 684;
+const SET_BACK: u32 = 685;
+const SET_THEME0: u32 = 686; // 686..=687 — светлая / тёмная
 const RMOTION: u32 = 214;
 const RWINOPT: u32 = 215;
 const RFSO: u32 = 216;
@@ -288,12 +290,27 @@ const TAB_AI: u8 = 7;
 /// запись игры, скриншоты, редактор
 const TAB_REC: u8 = 8;
 /// страница профиля, игры и сервера Roblox (открывается из карточки слева)
-const TAB_RBX: u8 = 9;
+const TAB_RBX: u8 = 11;
 /// страница «Настройки» (из шапки)
 const TAB_SET: u8 = 10;
+/// «Место на диске»: очистка мусора и перенос папок на другой диск
+const TAB_DISK: u8 = 9;
+/// id кнопки этой вкладки (1..=9 — первые девять; 10 занят чипами интервала)
+const TAB_DISK_ID: u32 = 459;
+/// вкладка «Место на диске»
+const DSK_CLEAN: u32 = 520;
+const DSK_CAT0: u32 = 521; // 521..=530 — пункты очистки
+const DSK_OPEN0: u32 = 531; // 531..=538 — «Открыть» у большой папки
+const DSK_MOVE0: u32 = 540; // 540..=547 — «Перенести на D:»
+const DSK_APPS: u32 = 549;
+const DSK_DRV0: u32 = 550; // 550..=553 — карточки дисков
+/// «Настройки записи» (отдельная страница, чтобы на главной было только нужное)
+const REC_SETS: u32 = 560;
+const REC_SET_BACK: u32 = 561;
+const REC_DRV0: u32 = 562; // 562..=564 — куда сохранять: диск
 /// имена разделов для ИИ ([[hide:fps]]) — по порядку вкладок 1..8
-const TAB_KEYS: [&str; 8] = ["zoom", "where", "gfx", "fps", "xhair", "smart", "ai", "rec"];
-const TAB_NAMES: [(&str, &str); 9] = [
+const TAB_KEYS: [&str; 9] = ["zoom", "where", "gfx", "fps", "xhair", "smart", "ai", "rec", "disk"];
+const TAB_NAMES: [(&str, &str); 10] = [
     ("Кликер", "интервал, кнопка, режим"),
     ("Зум", "приближение на ПКМ"),
     ("Где", "только в игре, индикатор"),
@@ -303,6 +320,7 @@ const TAB_NAMES: [(&str, &str); 9] = [
     ("Умный подбор", "анализ ПК, авто-FPS"),
     ("ИИ-помощник", "настоящий ИИ, советы"),
     ("Запись", "видео, скриншоты, обрезка"),
+    ("Место на диске", "очистка, перенос на D:"),
 ];
 const AI_QUESTIONS: [(&str, &str); 3] = [
     ("Проанализируй мой ПК", "Проанализируй мой компьютер и текущую нагрузку. Что мешает FPS и что включить?"),
@@ -436,6 +454,11 @@ struct App {
     tab: u8,
     /// вкладка «Запись»: 0 — запись и список, 1 — редактор
     rec_view: u8,
+    /// «Место на диске»: что чистить, итог, «Точно?» у переноса, последний виденный результат замера
+    dsk_sel: [bool; 10],
+    dsk_msg: String,
+    dsk_confirm: Option<PathBuf>,
+    dsk_gen: u64,
     rec_msg: String,
     rec_files: Vec<std::path::PathBuf>,
     /// идёт замер FPS (без ускорения → с ускорением)
@@ -691,6 +714,10 @@ impl App {
 
     // ---------- раскладка ----------
     // боковая панель
+    /// id кнопки вкладки в меню
+    fn tab_id(i: usize) -> u32 {
+        if i == TAB_DISK as usize { TAB_DISK_ID } else { TAB0 + i as u32 }
+    }
     fn tab_rect(&self, i: usize) -> RECT {
         self.r(M, TAB_Y + self.tab_slot(i) as i32 * (TAB_H + TAB_GAP), SB - M - 14, TAB_H)
     }
@@ -734,7 +761,7 @@ impl App {
         let mut v = Vec::new();
         for part in w.split([',', ';', ' ', '/']).filter(|x| !x.is_empty()) {
             let t = TAB_KEYS.iter().position(|k| *k == part).map(|i| i + 1).or_else(|| {
-                let pairs: [(&str, usize); 10] = [
+                let pairs: [(&str, usize); 14] = [
                     ("зум", 1),
                     ("где", 2),
                     ("граф", 3),
@@ -745,6 +772,10 @@ impl App {
                     ("умн", 6),
                     ("ии", 7),
                     ("запис", 8),
+                    ("диск", 9),
+                    ("мест", 9),
+                    ("памят", 9),
+                    ("очист", 9),
                 ];
                 pairs.iter().find(|(k, _)| part.contains(k)).map(|(_, t)| *t)
             });
@@ -784,13 +815,13 @@ impl App {
         self.cols(2, i % 2, 156 + (i / 2) as i32 * 34, 30)
     }
     fn set_all_rect(&self) -> RECT {
-        self.cols(3, 0, 300, 30)
+        self.cols(3, 0, 334, 30)
     }
     fn set_back_rect(&self) -> RECT {
-        self.cols(3, 2, 300, 30)
+        self.cols(3, 2, 334, 30)
     }
     fn set_theme_rect(&self, i: usize) -> RECT {
-        self.cols(2, i, 370, 30)
+        self.cols(2, i, 404, 30)
     }
     fn start_rect(&self) -> RECT {
         // от низа окна: + SHIFT, потому что r() поднимает всё ниже шапки
@@ -1167,7 +1198,7 @@ impl App {
         let mut v = Vec::with_capacity(32);
         for i in 0..TAB_NAMES.len() {
             if !self.tab_hidden(i) {
-                v.push((TAB0 + i as u32, self.tab_rect(i)));
+                v.push((Self::tab_id(i), self.tab_rect(i)));
             }
         }
         match self.tab {
@@ -1247,9 +1278,8 @@ impl App {
                     v.push((ED_PLAY, self.ed_prev_rect()));
                 }
             }
-            TAB_REC => {
-                v.push((REC_GO, self.rec_go_rect()));
-                v.push((REC_SHOT, self.rec_shot_rect()));
+            TAB_REC if self.rec_view == 3 => {
+                v.push((REC_SET_BACK, self.ed_back_rect()));
                 v.push((REC_CUR, self.rec_chk_rect(0)));
                 v.push((REC_AUDIO, self.rec_chk_rect(1)));
                 v.push((REC_CROP, self.rec_chk_rect(2)));
@@ -1264,19 +1294,49 @@ impl App {
                     v.push((REC_HK0 + i as u32, self.rec_hk_rect(i)));
                 }
                 v.push((REC_RPL_HK, self.rec_hk_rect(2)));
-                v.push((REC_FOLDER, self.rec_folder_rect()));
-                v.push((REC_RPL_ON, self.rpl_chk_rect()));
                 for i in 0..RPL_LENS.len() {
                     v.push((REC_RPL_LEN0 + i as u32, self.rpl_len_rect(i)));
                 }
-                v.push((REC_RPL_SAVE, self.rpl_save_rect()));
-                v.push((REC_JOIN, self.rec_join_rect()));
+                for i in 0..disk::drives().len().min(3) {
+                    v.push((REC_DRV0 + i as u32, self.rec_drv_rect(i)));
+                }
+                v.push((REC_FOLDER, self.rec_folder_rect()));
+            }
+            TAB_REC => {
+                v.push((REC_GO, self.rec_go_rect()));
+                v.push((REC_SHOT, self.rec_shot_rect()));
+                v.push((REC_SETS, self.rec_sets_rect()));
+                v.push((REC_RPL_ON, self.rpl_chk_rect()));
+                if rec::replay_running() {
+                    v.push((REC_RPL_SAVE, self.rpl_save_rect()));
+                }
+                if self.rec_sel.len() >= 2 || self.rec_joining {
+                    v.push((REC_JOIN, self.rec_join_rect()));
+                }
                 v.push((REC_AIMT, self.rec_aimt_rect()));
                 for i in 0..self.rec_files.len().min(self.rec_n()) {
                     v.push((REC_SHARE0 + i as u32, self.rec_share_rect(i)));
                     v.push((REC_DIR0 + i as u32, self.rec_dir_rect(i)));
                     v.push((REC_SEL0 + i as u32, self.rec_sel_rect(i)));
                     v.push((REC_FILE0 + i as u32, self.rec_file_rect(i)));
+                }
+            }
+            TAB_DISK => {
+                let ds = disk::drives().len().min(4);
+                for i in 0..ds {
+                    v.push((DSK_DRV0 + i as u32, self.dsk_drv_rect(i, ds)));
+                }
+                for i in 0..disk::CAT_NAMES.len() {
+                    v.push((DSK_CAT0 + i as u32, self.dsk_cat_rect(i)));
+                }
+                v.push((DSK_CLEAN, self.dsk_clean_rect()));
+                v.push((DSK_APPS, self.dsk_apps_rect()));
+                let other = disk::other_drive(disk::system_letter()).is_some();
+                for (i, b) in disk::big().iter().take(self.dsk_n()).enumerate() {
+                    v.push((DSK_OPEN0 + i as u32, self.dsk_open_rect(i)));
+                    if b.kf.is_some() && other {
+                        v.push((DSK_MOVE0 + i as u32, self.dsk_move_rect(i)));
+                    }
                 }
             }
             TAB_RBX => {
@@ -1668,9 +1728,15 @@ impl App {
     unsafe fn on_click(&mut self, id: u32) {
         trace(&format!("click {id}"));
         match id {
-            TAB0..=9 => {
-                self.tab = (id - TAB0) as u8;
+            TAB0..=9 | TAB_DISK_ID => {
+                self.tab = if id == TAB_DISK_ID { TAB_DISK } else { (id - TAB0) as u8 };
                 self.click_view = 0;
+                if self.tab == TAB_DISK {
+                    disk::refresh_drives();
+                    if !disk::scanned_recently(120) && !disk::scan_busy() && !disk::clean_busy() {
+                        disk::start_scan();
+                    }
+                }
                 if self.tab == TAB_REC {
                     self.rec_files = rec::recent(REC_NMAX);
                     self.rec_sel.retain(|p| p.exists());
@@ -1842,7 +1908,7 @@ impl App {
                 self.invalidate();
                 return;
             }
-            SET_TAB0..=678 => {
+            SET_TAB0..=679 => {
                 let t = (id - SET_TAB0) as usize + 1;
                 let hide = !self.tab_hidden(t);
                 self.set_tab_hidden(t, hide);
@@ -1851,11 +1917,84 @@ impl App {
                 self.settings.set_x("hide_tabs", "");
                 self.on_tabs_changed();
             }
-            SET_THEME0..=682 => {
+            SET_THEME0..=687 => {
                 let dark = id == SET_THEME0 + 1;
                 if self.settings.dark != dark {
                     self.settings.dark = dark;
                     self.apply_theme();
+                }
+            }
+            REC_SETS => {
+                if self.capturing {
+                    self.stop_capture();
+                }
+                disk::refresh_drives();
+                self.rec_view = 3;
+            }
+            REC_SET_BACK => {
+                if self.capturing {
+                    self.stop_capture();
+                }
+                self.rec_view = 0;
+                self.rec_files = rec::recent(REC_NMAX);
+            }
+            REC_DRV0..=564 => {
+                if let Some(d) = disk::drives().get((id - REC_DRV0) as usize).cloned() {
+                    self.rec_pick_drive(d.letter);
+                }
+            }
+            DSK_CAT0..=530 => {
+                let i = (id - DSK_CAT0) as usize;
+                self.dsk_sel[i] = !self.dsk_sel[i];
+                let v: String = self.dsk_sel.iter().map(|&b| if b { '1' } else { '0' }).collect();
+                self.settings.set_x("dsk_sel", &v);
+            }
+            DSK_CLEAN => {
+                if !disk::clean_busy() {
+                    if !self.dsk_sel.iter().any(|&b| b) {
+                        self.dsk_msg = "Отметь галочками, что почистить.".into();
+                    } else {
+                        self.dsk_msg.clear();
+                        self.dsk_confirm = None;
+                        disk::start_clean(self.dsk_sel, self.hwnd as isize);
+                    }
+                }
+            }
+            DSK_APPS => open_url("ms-settings:appsfeatures"),
+            DSK_DRV0..=553 => {
+                if let Some(d) = disk::drives().get((id - DSK_DRV0) as usize) {
+                    open_url(&format!("{}:\\", d.letter));
+                }
+            }
+            DSK_OPEN0..=538 => {
+                if let Some(b) = disk::big().get((id - DSK_OPEN0) as usize) {
+                    open_url(&b.path.to_string_lossy());
+                }
+            }
+            DSK_MOVE0..=547 => {
+                let big = disk::big();
+                let other = disk::other_drive(disk::system_letter());
+                if let (Some(b), Some(d)) = (big.get((id - DSK_MOVE0) as usize), other) {
+                    if let Some(kf) = b.kf {
+                        if disk::move_busy() {
+                            self.dsk_msg = "Уже переношу — подожди, пока закончится.".into();
+                        } else if kf == disk::KF_VIDEOS && (rec::recording() || rec::replay_saving()) {
+                            self.dsk_msg = "Не сейчас: идёт запись в «Видео». Останови её и нажми ещё раз.".into();
+                        } else if self.dsk_confirm.as_ref() == Some(&b.path) {
+                            self.dsk_confirm = None;
+                            self.dsk_msg.clear();
+                            let dst = disk::move_target(d.letter, &b.path);
+                            disk::start_move(b.name.clone(), b.path.clone(), dst, Some(kf), false);
+                        } else {
+                            self.dsk_confirm = Some(b.path.clone());
+                            self.dsk_msg = format!(
+                                "«{}» ({}) переедет в {} — и Windows будет класть новые файлы туда. Нажми ещё раз, чтобы начать.",
+                                b.name,
+                                disk::size_text(b.size),
+                                disk::move_target(d.letter, &b.path).display()
+                            );
+                        }
+                    }
                 }
             }
             REC_RPL_ON => {
@@ -2683,6 +2822,11 @@ impl App {
             } else {
                 "вкл, ждёт игру"
             }
+        );
+        c += &format!(
+            "\nДиски: {}. Записи программы сохраняются в {}.",
+            disk::summary(),
+            rec::out_dir().display()
         );
         let tips = sysinfo::tips(sp, &l, self.game.is_roblox());
         if !tips.is_empty() {
@@ -4394,7 +4538,7 @@ impl App {
                 continue;
             }
             let r = self.tab_rect(i);
-            let id = TAB0 + i as u32;
+            let id = Self::tab_id(i);
             let sel = self.tab as usize == i;
             let (bg, border, fg, fg2) = if sel {
                 (SEL(), SEL(), SEL_TEXT(), SEL_SUB())
@@ -5577,42 +5721,51 @@ impl App {
     fn rec_shot_rect(&self) -> RECT {
         self.cols(2, 1, 118, 52)
     }
+    /// «Настройки записи…» — справа от заголовка
+    fn rec_sets_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 190, 90, 190, 28)
+    }
+    // страница «Настройки записи»
     /// 0 — без курсора, 1 — звук, 2 — срезать панель, 3 — рамка и всплывашка
     fn rec_chk_rect(&self, i: usize) -> RECT {
-        self.cols(2, i % 2, 236 + (i / 2) as i32 * 28, 26)
+        self.cols(2, i % 2, 124 + (i / 2) as i32 * 30, 28)
     }
     /// 0–1 — кадры в секунду, 2–4 — качество
     fn rec_opt_rect(&self, i: usize) -> RECT {
-        self.cols(5, i, 296, 30)
+        self.cols(5, i, 190, 30)
     }
-    /// 0 — клавиша записи, 1 — клавиша скриншота, 2 — «Сохранить повтор»
+    /// 0 — клавиша записи, 1 — скриншота, 2 — «Повтора»
     fn rec_hk_rect(&self, i: usize) -> RECT {
-        self.cols(4, i, 334, 30)
-    }
-    fn rec_folder_rect(&self) -> RECT {
-        self.cols(4, 3, 334, 30)
-    }
-    // «Повтор»: галочка, длина, кнопка «Сохранить»
-    fn rpl_chk_rect(&self) -> RECT {
-        self.r(CX, 372, 232, 30)
+        self.cols(3, i, 254, 30)
     }
     fn rpl_len_rect(&self, i: usize) -> RECT {
-        self.r(CX + 238 + i as i32 * 66, 372, 60, 30)
+        self.cols(4, i, 318, 30)
+    }
+    /// куда сохранять: диски (до трёх) и «Открыть папку»
+    fn rec_drv_rect(&self, i: usize) -> RECT {
+        self.cols(4, i, 406, 30)
+    }
+    fn rec_folder_rect(&self) -> RECT {
+        self.cols(4, 3, 406, 30)
+    }
+    // главная: «Повтор» одной строкой (кнопка «Сохранить» — только пока он идёт)
+    fn rpl_chk_rect(&self) -> RECT {
+        let w = if rec::replay_running() { self.cw() - 196 } else { self.cw() };
+        self.r(CX, 216, w, 32)
     }
     fn rpl_save_rect(&self) -> RECT {
-        let x = 238 + 4 * 66 + 4;
-        self.r(CX + x, 372, self.cw() - x, 30)
+        self.r(CX + self.cw() - 190, 216, 190, 32)
     }
     fn rec_join_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 250, 424, 250, 26)
+        self.r(CX + self.cw() - 160 - 8 - 210, 258, 210, 26)
     }
     fn rec_file_rect(&self, i: usize) -> RECT {
-        self.row(456 + i as i32 * 46, 42)
+        self.row(292 + i as i32 * 54, 50)
     }
     /// «↗ Поделиться» на карточке записи (слева от «В папке»)
     fn rec_share_rect(&self, i: usize) -> RECT {
         let r = self.rec_file_rect(i);
-        rect(r.right - self.s(118 + 8 + 128), r.top + self.s(6), r.right - self.s(118 + 8), r.bottom - self.s(6))
+        rect(r.right - self.s(8 + 44 + 8 + 128), r.top + self.s(9), r.right - self.s(8 + 44 + 8), r.bottom - self.s(9))
     }
     // страница «Поделиться»
     fn sh_prev_rect(&self) -> RECT {
@@ -5630,10 +5783,10 @@ impl App {
         let top = r.top + self.s(4);
         rect(cb.right, top, cb.right + h * 16 / 9, top + h)
     }
-    /// кнопка «папка» справа на карточке записи
+    /// значок «папка» справа на карточке записи
     fn rec_dir_rect(&self, i: usize) -> RECT {
         let r = self.rec_file_rect(i);
-        rect(r.right - self.s(118), r.top + self.s(6), r.right - self.s(8), r.bottom - self.s(6))
+        rect(r.right - self.s(8 + 44), r.top + self.s(9), r.right - self.s(8), r.bottom - self.s(9))
     }
     fn ed_dir_rect(&self) -> RECT {
         self.r(CX + self.cw() - 150 - 8 - 160, 90, 160, 28)
@@ -5645,10 +5798,38 @@ impl App {
     }
     /// сколько записей влезает в окно
     fn rec_n(&self) -> usize {
-        ((self.lh + SHIFT - 30 - 456) / 46).clamp(2, REC_NMAX as i32) as usize
+        ((self.lh + SHIFT - 30 - 292) / 54).clamp(2, REC_NMAX as i32) as usize
     }
     fn rec_aimt_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 250 - 8 - 160, 424, 160, 26)
+        self.r(CX + self.cw() - 160, 258, 160, 26)
+    }
+    // ---------- вкладка «Место на диске» ----------
+    fn dsk_drv_rect(&self, i: usize, n: usize) -> RECT {
+        self.cols(n.clamp(1, 4) as i32, i, 114, 50)
+    }
+    fn dsk_cat_rect(&self, i: usize) -> RECT {
+        self.cols(2, i % 2, 194 + (i / 2) as i32 * 30, 28)
+    }
+    fn dsk_clean_rect(&self) -> RECT {
+        self.row(346, 40)
+    }
+    fn dsk_apps_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 220, 410, 220, 26)
+    }
+    fn dsk_row_rect(&self, i: usize) -> RECT {
+        self.row(442 + i as i32 * 34, 30)
+    }
+    /// сколько больших папок влезает
+    fn dsk_n(&self) -> usize {
+        ((self.lh + SHIFT - 30 - 442) / 34).clamp(3, 8) as usize
+    }
+    fn dsk_open_rect(&self, i: usize) -> RECT {
+        let r = self.dsk_row_rect(i);
+        rect(r.right - self.s(5 + 86), r.top + self.s(3), r.right - self.s(5), r.bottom - self.s(3))
+    }
+    fn dsk_move_rect(&self, i: usize) -> RECT {
+        let r = self.dsk_row_rect(i);
+        rect(r.right - self.s(5 + 86 + 6 + 140), r.top + self.s(3), r.right - self.s(5 + 86 + 6), r.bottom - self.s(3))
     }
     /// низ области редактора (над строкой состояния), в старых координатах
     fn ed_bottom(&self) -> i32 {
@@ -5852,6 +6033,45 @@ impl App {
         rec::window_of(self.game.pid).or_else(rec::find_roblox).unwrap_or(0)
     }
 
+    /// «Куда сохранять записи»: другой диск — новые записи идут туда, старые переезжают вместе с ними.
+    unsafe fn rec_pick_drive(&mut self, l: char) {
+        let cur = rec::out_dir();
+        if disk::drive_of(&cur) == Some(l) {
+            return;
+        }
+        if rec::recording() || rec::starting() || rec::finishing() || rec::replay_saving() || self.rec_joining {
+            self.rec_msg = "Не сейчас: идёт запись или сохранение — останови её, потом выбирай диск.".into();
+            return;
+        }
+        if disk::move_busy() {
+            self.rec_msg = "Уже переношу файлы — подожди немного.".into();
+            return;
+        }
+        let def = rec::default_out_dir();
+        let dst = if disk::drive_of(&def) == Some(l) { def.clone() } else { PathBuf::from(format!("{l}:\\AutoClicker записи")) };
+        let has = std::fs::read_dir(&cur).map(|mut d| d.next().is_some()).unwrap_or(false);
+        if !has {
+            self.apply_rec_dir(&dst);
+            self.rec_msg = format!("✓ Новые записи будут на диске {l}: — {}", dst.display());
+            return;
+        }
+        disk::start_move(format!("Записи → {l}:"), cur, dst, None, true);
+        self.rec_msg = format!("Переношу записи на диск {l}:…");
+    }
+    /// Запомнить папку записей (обычная — без своей настройки).
+    fn apply_rec_dir(&mut self, dst: &std::path::Path) {
+        if dst == rec::default_out_dir().as_path() {
+            self.settings.set_x("rec_dir", "");
+            rec::set_out_dir(None);
+        } else {
+            self.settings.set_x("rec_dir", &dst.to_string_lossy());
+            rec::set_out_dir(Some(dst.to_path_buf()));
+        }
+        self.save();
+        self.rec_files = rec::recent(REC_NMAX);
+        self.rec_sel.clear();
+    }
+
     unsafe fn rec_toggle(&mut self, hotkey: bool) {
         if rec::recording() {
             rec::stop();
@@ -5859,6 +6079,20 @@ impl App {
             self.rec_msg = "Сохраняю запись…".into();
             self.invalidate();
             return;
+        }
+        // места нет — запись всё равно оборвётся с ошибкой; лучше сразу сказать, что делать
+        let od = rec::out_dir();
+        if let Some((free, _)) = disk::free_space(&od) {
+            if free < 500 * 1_048_576 {
+                self.rec_msg = format!(
+                    "Не начал запись: на диске {}: свободно всего {} — ролик не влезет. Вкладка «Место на диске»: почисти мусор \
+                     одной кнопкой, или выбери для записей другой диск в «Настройках записи».",
+                    disk::drive_of(&od).unwrap_or('C'),
+                    disk::size_text(free)
+                );
+                self.invalidate();
+                return;
+            }
         }
         let h = self.rec_target(hotkey);
         // на время обычной записи «Повтор» отдыхает (вторая запись того же окна — лишняя нагрузка)
@@ -6217,10 +6451,14 @@ impl App {
             self.draw_share(hdc);
             return;
         }
+        if self.rec_view == 3 {
+            self.draw_rec_settings(hdc);
+            return;
+        }
         let f = &self.fonts;
-        let o = self.rec_opts();
         let (k1, k2) = (keys::name(self.rec_vk(0)), keys::name(self.rec_vk(1)));
-        self.label(hdc, "ЗАПИСЬ ИГРЫ И СКРИНШОТЫ · КАК ВИДИШЬ ТЫ", 96);
+        self.label(hdc, "ЗАПИСЬ ИГРЫ И СКРИНШОТЫ", 96);
+        self.option(hdc, REC_SETS, &self.rec_sets_rect(), "Настройки записи…", false, f.small);
         let go = if rec::starting() {
             "Запускаю запись…".to_string()
         } else if rec::recording() {
@@ -6233,100 +6471,56 @@ impl App {
         };
         self.action_btn(hdc, REC_GO, &self.rec_go_rect(), &go, true);
         self.action_btn(hdc, REC_SHOT, &self.rec_shot_rect(), &format!("Скриншот   ({k2})"), false);
-        let def = if self.rec_hk_fail {
-            format!("{k1} / {k2} заняты другой программой — смени клавиши ниже или пользуйся кнопками.")
-        } else {
+        // места на диске мало — говорим сразу, до записи
+        let od = rec::out_dir();
+        let low = disk::free_space(&od).filter(|f| f.0 < 3 * 1_073_741_824);
+        let def = if let Some((free, _)) = low {
             format!(
-                "{k1} и {k2} работают прямо в игре. Пишется окно игры как есть: скины, текстуры, небо. Интерфейс Roblox \
-                 спрятать нельзя (это может только автор игры) — можно срезать верхнюю панель."
+                "На диске {}: осталось {} — места мало, запись может оборваться. Почисти диск во вкладке «Место на диске» \
+                 или выбери другой диск в «Настройках записи».",
+                disk::drive_of(&od).unwrap_or('C'),
+                disk::size_text(free)
             )
+        } else if self.rec_hk_fail {
+            format!("{k1} / {k2} заняты другой программой — смени клавиши в «Настройках записи» или жми кнопки.")
+        } else {
+            format!("{k1} и {k2} работают прямо в игре. Готовые ролики — ниже: нажми, чтобы посмотреть и обрезать.")
         };
         let (m, mc) = self.msg_color(&self.rec_msg, &def);
-        let mc = if m.starts_with('●') { RED } else { mc };
+        let mc = if m.starts_with('●') || (self.rec_msg.is_empty() && low.is_some()) { RED } else { mc };
         text(hdc, &m, &self.row(176, 36), f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-
-        self.label(hdc, "НАСТРОЙКИ", 218);
-        let chk = [
-            (REC_CUR, "Без курсора мыши", o.hide_cursor),
-            (REC_AUDIO, "Звук игры (что слышно в наушниках)", o.audio),
-            (REC_CROP, "Срезать верхнюю панель Roblox", o.crop_top),
-            (REC_OVL, "Красная рамка и всплывающий скриншот", self.rec_ovl()),
-        ];
-        for (i, (id, t, on)) in chk.iter().enumerate() {
-            self.checkbox(hdc, *id, &self.rec_chk_rect(i), t, *on);
-        }
-        let opts = ["30 кадров", "60 кадров", "Обычное", "Высокое", "Максимум"];
-        for (i, t) in opts.iter().enumerate() {
-            let sel = match i {
-                0 => o.fps == 30,
-                1 => o.fps == 60,
-                _ => o.quality as usize == i - 2,
-            };
-            let id = if i < 2 { REC_FPS0 + i as u32 } else { REC_Q0 + (i - 2) as u32 };
-            self.option(hdc, id, &self.rec_opt_rect(i), t, sel, f.small);
-        }
-        for i in 0..3usize {
-            let wait = self.capturing && self.cap_target == (i + 1) as u8;
-            let t = if wait {
-                "Нажми клавишу… (Esc)".to_string()
-            } else {
-                format!("{}: {}", ["Запись", "Скриншот", "Повтор"][i], keys::name(self.rec_vk(i)))
-            };
-            let id = if i < 2 { REC_HK0 + i as u32 } else { REC_RPL_HK };
-            self.option(hdc, id, &self.rec_hk_rect(i), &t, wait, f.small);
-        }
-        self.option(hdc, REC_FOLDER, &self.rec_folder_rect(), "Папка с записями", false, f.small);
 
         // «Повтор» — последние N секунд игры всегда под рукой (как «Клип» в Medal)
         let rpl_on = self.settings.xon("rpl");
         let secs = self.replay_secs();
         let k3 = keys::name(self.rec_vk(2));
-        self.checkbox(hdc, REC_RPL_ON, &self.rpl_chk_rect(), "Повтор: держать последние", rpl_on);
-        for (i, t) in ["15 с", "30 с", "1 мин", "2 мин"].iter().enumerate() {
-            self.option(hdc, REC_RPL_LEN0 + i as u32, &self.rpl_len_rect(i), t, secs == RPL_LENS[i], f.small);
-        }
-        let saving = rec::replay_saving();
-        let st = if saving { "Сохраняю повтор…".to_string() } else { format!("Сохранить повтор ({k3})") };
-        if rec::replay_running() && !saving {
-            self.action_btn(hdc, REC_RPL_SAVE, &self.rpl_save_rect(), &st, true);
-        } else {
-            self.option(hdc, REC_RPL_SAVE, &self.rpl_save_rect(), &st, saving, f.small);
-        }
-        let (line, lc) = if !rpl_on {
-            (
-                format!(
-                    "Как «Клип» в Medal: программа всё время держит последние секунды игры, а {k3} сохраняет их в ролик — \
-                     даже если запись не включал."
-                ),
-                INK3(),
-            )
+        let len = if secs >= 60 { format!("{} мин", secs / 60) } else { format!("{secs} с") };
+        let running = rec::replay_running();
+        let lbl = if !rpl_on {
+            format!("Повтор: всегда держать последние {len} игры — {k3} сохранит их, даже если запись не включал")
         } else if self.rpl_hk_fail {
-            (format!("{k3} занята другой программой — выбери другую клавишу «Повтор» выше (или жми кнопку)."), RED)
-        } else if rec::replay_running() {
+            format!("Повтор включён, но {k3} занята другой программой — смени клавишу в «Настройках записи»")
+        } else if running {
             let h = rec::replay_have().round() as u32;
-            (
-                format!(
-                    "● Повтор идёт: держу {}:{:02} из {}:{:02} · {k3} в игре — сохранить",
-                    h / 60,
-                    h % 60,
-                    secs / 60,
-                    secs % 60
-                ),
-                RED,
-            )
+            format!("Повтор идёт: держу {}:{:02} из {}:{:02} · {k3} в игре — сохранить", h / 60, h % 60, secs / 60, secs % 60)
         } else {
-            ("Повтор начнётся сам, когда запустишь Roblox (на время обычной записи он отдыхает).".to_string(), INK2())
+            format!("Повтор включён ({len}) — начнётся сам, когда запустишь Roblox")
         };
-        text(hdc, &line, &self.row(406, 18), f.small, lc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        self.checkbox(hdc, REC_RPL_ON, &self.rpl_chk_rect(), &lbl, rpl_on);
+        if running {
+            if rec::replay_saving() {
+                self.option(hdc, REC_RPL_SAVE, &self.rpl_save_rect(), "Сохраняю повтор…", true, f.small);
+            } else {
+                self.action_btn(hdc, REC_RPL_SAVE, &self.rpl_save_rect(), &format!("Сохранить ({k3})"), true);
+            }
+        }
 
-        self.label(hdc, "ТВОИ ЗАПИСИ", 430);
+        self.label(hdc, "ТВОИ ЗАПИСИ", 264);
         let n = self.rec_sel.len();
         if self.rec_joining {
             self.option(hdc, REC_JOIN, &self.rec_join_rect(), "Склеиваю…", true, f.small);
         } else if n >= 2 {
             self.action_btn(hdc, REC_JOIN, &self.rec_join_rect(), &format!("Склеить отмеченные ({n})"), true);
-        } else {
-            self.option(hdc, REC_JOIN, &self.rec_join_rect(), "Склеить: отметь 2+ квадратика", false, f.small);
         }
         let mt = if montage::busy() {
             "✨ Монтирую…".to_string()
@@ -6339,8 +6533,8 @@ impl App {
         if self.rec_files.is_empty() {
             text(
                 hdc,
-                &format!("Пока пусто. Начни запись ({k1}) в игре, останови ({k1}) — ролик появится здесь."),
-                &self.row(456, 30),
+                &format!("Пока пусто. Нажми {k1} в игре, потом ещё раз {k1} — ролик появится здесь."),
+                &self.row(292, 30),
                 f.small,
                 INK3(),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -6381,7 +6575,7 @@ impl App {
                     if i.bytes > 0 {
                         v.push(format!("{:.1} МБ", i.bytes as f64 / 1_048_576.0));
                     }
-                    v.push("▶ смотреть, ✂ обрезать".into());
+                    v.push("нажми — смотреть и обрезать".into());
                     v.join(" · ")
                 }
                 None => "загружаю превью…".to_string(),
@@ -6397,9 +6591,185 @@ impl App {
             let dh = self.hover == REC_DIR0 + i as u32;
             card(hdc, &dr, if dh { SEL() } else { CARD_HOVER() }, if dh { SEL() } else { LINE() }, 0);
             let tc = if dh { SEL_TEXT() } else { INK() };
-            let ic = rect(dr.left + self.s(9), dr.top, dr.left + self.s(29), dr.bottom);
-            folder_icon(hdc, &ic, tc, self.scale);
-            text(hdc, "В папке", &rect(ic.right + self.s(6), dr.top, dr.right - self.s(4), dr.bottom), f.small, tc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            folder_icon(hdc, &dr, tc, self.scale);
+        }
+    }
+
+    /// «Настройки записи»: всё, что меняют редко, — отдельно от главной страницы.
+    unsafe fn draw_rec_settings(&self, hdc: HDC) {
+        let f = &self.fonts;
+        let o = self.rec_opts();
+        self.label(hdc, "НАСТРОЙКИ ЗАПИСИ", 96);
+        self.option(hdc, REC_SET_BACK, &self.ed_back_rect(), "← К записям", false, f.small);
+        let chk = [
+            (REC_CUR, "Без курсора мыши", o.hide_cursor),
+            (REC_AUDIO, "Звук игры (что слышно в наушниках)", o.audio),
+            (REC_CROP, "Срезать верхнюю панель Roblox", o.crop_top),
+            (REC_OVL, "Красная рамка и всплывающий скриншот", self.rec_ovl()),
+        ];
+        for (i, (id, t, on)) in chk.iter().enumerate() {
+            self.checkbox(hdc, *id, &self.rec_chk_rect(i), t, *on);
+        }
+        let opts = ["30 кадров", "60 кадров", "Обычное", "Высокое", "Максимум"];
+        for (i, t) in opts.iter().enumerate() {
+            let sel = match i {
+                0 => o.fps == 30,
+                1 => o.fps == 60,
+                _ => o.quality as usize == i - 2,
+            };
+            let id = if i < 2 { REC_FPS0 + i as u32 } else { REC_Q0 + (i - 2) as u32 };
+            self.option(hdc, id, &self.rec_opt_rect(i), t, sel, f.small);
+        }
+        self.label(hdc, "КЛАВИШИ — РАБОТАЮТ ПРЯМО В ИГРЕ", 236);
+        for i in 0..3usize {
+            let wait = self.capturing && self.cap_target == (i + 1) as u8;
+            let t = if wait {
+                "Нажми клавишу… (Esc)".to_string()
+            } else {
+                format!("{}: {}", ["Запись", "Скриншот", "Повтор"][i], keys::name(self.rec_vk(i)))
+            };
+            let id = if i < 2 { REC_HK0 + i as u32 } else { REC_RPL_HK };
+            self.option(hdc, id, &self.rec_hk_rect(i), &t, wait, f.small);
+        }
+        self.label(hdc, "ПОВТОР — СКОЛЬКО ПОСЛЕДНИХ СЕКУНД ДЕРЖАТЬ", 300);
+        let secs = self.replay_secs();
+        for (i, t) in ["15 секунд", "30 секунд", "1 минута", "2 минуты"].iter().enumerate() {
+            self.option(hdc, REC_RPL_LEN0 + i as u32, &self.rpl_len_rect(i), t, secs == RPL_LENS[i], f.small);
+        }
+        self.label(hdc, "КУДА СОХРАНЯТЬ ЗАПИСИ", 364);
+        let od = rec::out_dir();
+        let cur = disk::drive_of(&od);
+        let free = disk::free_space(&od).map(|f| format!(" · свободно {}", disk::size_text(f.0))).unwrap_or_default();
+        text(
+            hdc,
+            &format!("Сейчас: {}{free}", od.display()),
+            &self.row(382, 18),
+            f.small,
+            INK2(),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS,
+        );
+        for (i, d) in disk::drives().iter().take(3).enumerate() {
+            let t = format!("Диск {}: · {} свободно", d.letter, disk::size_text(d.free));
+            self.option(hdc, REC_DRV0 + i as u32, &self.rec_drv_rect(i), &t, cur == Some(d.letter), f.small);
+        }
+        self.option(hdc, REC_FOLDER, &self.rec_folder_rect(), "Открыть папку", false, f.small);
+        let (mv, pct) = disk::move_progress();
+        let hint = if disk::move_busy() {
+            format!("Переношу «{mv}»… {pct}%")
+        } else if !self.rec_msg.is_empty() && (self.rec_msg.contains("перен") || self.rec_msg.contains("диск")) {
+            self.rec_msg.clone()
+        } else {
+            "Мало места на диске C:? Выбери другой диск — новые записи пойдут туда, а старые переедут вместе с ними. \
+             Почистить диск от мусора — вкладка «Место на диске»."
+                .to_string()
+        };
+        let hc = if hint.starts_with('✓') { GREEN } else if hint.starts_with("Не ") { RED } else { INK3() };
+        text(hdc, &hint, &self.row(446, 54), f.small, hc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+
+    /// Вкладка «Место на диске»: диски, очистка мусора одной кнопкой, что занимает место и перенос на D:.
+    unsafe fn draw_disk(&self, hdc: HDC) {
+        let f = &self.fonts;
+        let sys = disk::system_letter();
+        let gb = 1_073_741_824u64;
+        self.label(hdc, "ДИСКИ КОМПЬЮТЕРА", 96);
+        let ds = disk::drives();
+        let n = ds.len().min(4);
+        for (i, d) in ds.iter().take(4).enumerate() {
+            let r = self.dsk_drv_rect(i, n);
+            let id = DSK_DRV0 + i as u32;
+            card(hdc, &r, if self.hover == id { CARD_HOVER() } else { CARD() }, LINE(), self.s(2));
+            let low = d.free < d.total / 10 || d.free < 5 * gb;
+            let pad = self.s(10);
+            let mut name = if d.label.is_empty() { format!("Диск {}:", d.letter) } else { format!("{}: {}", d.letter, d.label) };
+            if d.letter == sys {
+                name += " · Windows";
+            }
+            let t1 = rect(r.left + pad, r.top + self.s(4), r.right - pad, r.top + self.s(23));
+            text(hdc, &name, &t1, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let t2 = rect(r.left + pad, r.top + self.s(22), r.right - pad, r.top + self.s(38));
+            let st = format!("свободно {} из {}", disk::size_text(d.free), disk::size_text(d.total));
+            text(hdc, &st, &t2, f.small, if low { RED } else { INK2() }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            // полоска: сколько занято
+            let bar = rect(r.left + pad, r.bottom - self.s(10), r.right - pad, r.bottom - self.s(5));
+            fill(hdc, &bar, LINE());
+            let used = d.total.saturating_sub(d.free) as f64 / d.total.max(1) as f64;
+            let w = ((bar.right - bar.left) as f64 * used.clamp(0.0, 1.0)) as i32;
+            fill(hdc, &rect(bar.left, bar.top, bar.left + w, bar.bottom), if low { RED } else { SEL() });
+        }
+
+        self.label(hdc, "ОЧИСТКА — ТОЛЬКО МУСОР, ТВОИ ФАЙЛЫ НЕ ТРОГАЮ", 176);
+        let sz = disk::cat_sizes();
+        let scanning = disk::scan_busy();
+        let mut sum = 0u64;
+        for i in 0..disk::CAT_NAMES.len() {
+            let st = match sz[i] {
+                Some(b) => disk::size_text(b),
+                None if scanning => "считаю…".to_string(),
+                None => "—".to_string(),
+            };
+            if self.dsk_sel[i] {
+                sum += sz[i].unwrap_or(0);
+            }
+            let t = format!("{} — {st}", disk::CAT_NAMES[i]);
+            self.checkbox(hdc, DSK_CAT0 + i as u32, &self.dsk_cat_rect(i), &t, self.dsk_sel[i]);
+        }
+        if disk::clean_busy() {
+            self.option(hdc, DSK_CLEAN, &self.dsk_clean_rect(), "Чищу… (Windows может спросить разрешение)", true, f.body);
+        } else {
+            let bt = if scanning && sum == 0 {
+                "Считаю, сколько можно освободить…".to_string()
+            } else {
+                format!("Освободить место: {}", disk::size_text(sum))
+            };
+            self.action_btn(hdc, DSK_CLEAN, &self.dsk_clean_rect(), &bt, true);
+        }
+        let other = disk::other_drive(sys);
+        let (mv, pct) = disk::move_progress();
+        let (m, mc) = if disk::move_busy() {
+            (format!("Переношу «{mv}»… {pct}% (можно пользоваться компьютером)"), INK2())
+        } else if !self.dsk_msg.is_empty() {
+            self.msg_color(&self.dsk_msg, "")
+        } else if scanning {
+            (format!("Считаю: {}…", disk::scan_now()), INK3())
+        } else if other.is_none() {
+            ("Кэш программы создадут заново. Другого диска нет — переносить некуда, только чистить.".to_string(), INK3())
+        } else {
+            ("Кэш программы создадут заново. Для обновлений и гибернации Windows спросит разрешение.".to_string(), INK3())
+        };
+        text(hdc, &m, &self.row(390, 18), f.small, mc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        self.label(hdc, &format!("ЧТО ЗАНИМАЕТ МЕСТО НА {sys}:"), 416);
+        self.option(hdc, DSK_APPS, &self.dsk_apps_rect(), "Удалить программы и игры…", false, f.small);
+        let big = disk::big();
+        if big.is_empty() {
+            let t = if scanning { "Считаю размеры папок…" } else { "" };
+            text(hdc, t, &self.row(442, 30), f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        let maxb = big.first().map(|b| b.size).unwrap_or(1).max(1);
+        for (i, b) in big.iter().take(self.dsk_n()).enumerate() {
+            let r = self.dsk_row_rect(i);
+            card(hdc, &r, CARD(), LINE(), self.s(2));
+            let op = self.dsk_open_rect(i);
+            let mr = self.dsk_move_rect(i);
+            let nr = rect(r.left + self.s(10), r.top, r.left + self.s(262), r.bottom);
+            text(hdc, &b.name, &nr, f.body, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let sr = rect(nr.right, r.top, nr.right + self.s(70), r.bottom);
+            text(hdc, &disk::size_text(b.size), &sr, f.body_b, INK(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            let (x0, x1) = (sr.right + self.s(12), mr.left - self.s(12));
+            if x1 > x0 {
+                let cy = (r.top + r.bottom) / 2;
+                let bar = rect(x0, cy - self.s(3), x1, cy + self.s(3));
+                fill(hdc, &bar, LINE());
+                let w = ((x1 - x0) as f64 * (b.size as f64 / maxb as f64)) as i32;
+                fill(hdc, &rect(x0, bar.top, x0 + w.max(1), bar.bottom), if b.kf.is_some() { SEL() } else { INK3() });
+            }
+            self.option(hdc, DSK_OPEN0 + i as u32, &op, "Открыть", false, f.small);
+            if let (Some(_), Some(d)) = (b.kf, other.as_ref()) {
+                let sure = self.dsk_confirm.as_ref() == Some(&b.path);
+                let t = if sure { "Точно? Ещё раз".to_string() } else { format!("Перенести на {}:", d.letter) };
+                self.option(hdc, DSK_MOVE0 + i as u32, &mr, &t, sure, f.small);
+            }
         }
     }
 
@@ -6491,14 +6861,14 @@ impl App {
         let hidden = (1..TAB_NAMES.len()).filter(|&t| self.tab_hidden(t)).count();
         self.option(hdc, SET_ALL, &self.set_all_rect(), "Показать все разделы", hidden == 0, f.small);
         self.action_btn(hdc, SET_BACK, &self.set_back_rect(), "Готово", true);
-        self.label(hdc, "ОФОРМЛЕНИЕ", 350);
+        self.label(hdc, "ОФОРМЛЕНИЕ", 384);
         self.option(hdc, SET_THEME0, &self.set_theme_rect(0), "Светлая тема", !self.settings.dark, f.small);
         self.option(hdc, SET_THEME0 + 1, &self.set_theme_rect(1), "Тёмная тема", self.settings.dark, f.small);
         text(
             hdc,
             "Что будет со скрытым разделом: зум на ПКМ и свой прицел выключаются, у «Записи» не работают её клавиши и \
              «Повтор». Настройки графики, FPS и остального остаются как были — раздел просто не мешает в меню.",
-            &self.row(414, 60),
+            &self.row(446, 60),
             f.small,
             INK3(),
             DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
@@ -7467,6 +7837,7 @@ impl App {
             TAB_SMART => self.draw_smart(hdc),
             TAB_AI => self.draw_ai(hdc),
             TAB_REC => self.draw_rec(hdc),
+            TAB_DISK => self.draw_disk(hdc),
             TAB_RBX => self.draw_rbx_page(hdc),
             _ => self.draw_where(hdc),
         }
@@ -7913,6 +8284,66 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if (rec::replay_running() || rec::replay_saving()) && a.ticks % 10 == 0 && a.tab == TAB_REC {
                         a.invalidate();
                     }
+                    // «Место на диске»: замер, очистка и перенос идут в фоне
+                    let dg = disk::GEN.load(Relaxed);
+                    if dg != a.dsk_gen {
+                        a.dsk_gen = dg;
+                        if a.tab == TAB_DISK || (a.tab == TAB_REC && a.rec_view == 3) {
+                            a.invalidate();
+                        }
+                    }
+                    if let Some(m) = disk::take_clean() {
+                        a.dsk_msg = m;
+                        a.invalidate();
+                    }
+                    if let Some(r) = disk::take_move() {
+                        let msg = match r {
+                            Ok(m) => {
+                                if m.rec {
+                                    a.apply_rec_dir(&m.dst);
+                                }
+                                if m.kf == Some(disk::KF_VIDEOS) {
+                                    a.rec_files = rec::recent(REC_NMAX);
+                                }
+                                let left = if m.skipped > 0 {
+                                    format!(" {} файл(ов) заняты другими программами — остались на старом месте.", m.skipped)
+                                } else {
+                                    String::new()
+                                };
+                                format!("✓ «{}»: перенёс {} в {}.{left}", m.what, disk::size_text(m.moved), m.dst.display())
+                            }
+                            Err(e) => format!("Не перенёс: {e}"),
+                        };
+                        a.dsk_msg = msg.clone();
+                        a.rec_msg = msg;
+                        a.save();
+                        a.invalidate();
+                    }
+                    if disk::move_busy() && a.ticks % 5 == 0 && (a.tab == TAB_DISK || a.tab == TAB_REC) {
+                        a.invalidate();
+                    }
+                    if a.tab == TAB_DISK && a.ticks % 30 == 15 && !disk::scan_busy() {
+                        disk::refresh_drives();
+                        a.invalidate();
+                    }
+                    // место кончается прямо во время записи — останавливаем, пока ролик ещё можно дописать
+                    if rec::recording() && a.ticks % 20 == 5 {
+                        let od = rec::out_dir();
+                        if let Some((free, _)) = disk::free_space(&od) {
+                            if free < 300 * 1_048_576 {
+                                rec::stop();
+                                overlay::rec_stop();
+                                let l = disk::drive_of(&od).unwrap_or('C');
+                                overlay::note(a.rec_win, &format!("Место на диске {l}: кончается — запись остановлена"), 4.0);
+                                a.rec_msg = format!(
+                                    "Место на диске {l}: почти кончилось — остановил запись, чтобы ролик сохранился. Почисти диск \
+                                     во вкладке «Место на диске» или выбери для записей другой диск."
+                                );
+                                trace(&format!("rec: мало места ({free} байт) — стоп"));
+                                a.invalidate();
+                            }
+                        }
+                    }
                     // копия 9:16 для TikTok / Shorts
                     if let Some(r) = share::take_vertical() {
                         a.sh_msg = match r {
@@ -8232,6 +8663,10 @@ fn main() {
         clicker::enable_fast_timer();
         let settings = settings::load();
         DARK.store(settings.dark, Relaxed);
+        // записи на другом диске (выбрано в «Настройках записи»)
+        if !settings.x("rec_dir").is_empty() {
+            rec::set_out_dir(Some(PathBuf::from(settings.x("rec_dir"))));
+        }
 
         let icon_big = LoadImageW(hinst, 1 as _, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE) as HICON;
         let icon_small = LoadImageW(hinst, 1 as _, IMAGE_ICON, 16, 16, 0) as HICON;
@@ -8398,6 +8833,13 @@ fn main() {
             cap_prev: [false; 256],
             tab: TAB_CLICKER,
             rec_view: 0,
+            dsk_sel: {
+                let v: Vec<bool> = settings.x("dsk_sel").chars().map(|c| c == '1').collect();
+                if v.len() == 10 { std::array::from_fn(|i| v[i]) } else { disk::CAT_DEFAULT }
+            },
+            dsk_msg: String::new(),
+            dsk_confirm: None,
+            dsk_gen: 0,
             rec_msg: String::new(),
             rec_files: Vec::new(),
             fps_test: None,
