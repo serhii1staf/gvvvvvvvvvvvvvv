@@ -1,7 +1,5 @@
 //! Рисование: бумажная фактура, «бумажные» карточки, текст. Только GDI.
 
-use std::ptr::null_mut;
-
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 

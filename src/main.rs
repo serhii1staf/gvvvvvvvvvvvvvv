@@ -191,6 +191,9 @@ const TAB_NAMES: [(&str, &str); 9] = [
     ("ИИ-помощник", "настоящий ИИ, советы"),
     ("Безопасность", "вирусы, майнеры, программы"),
 ];
+/// последний допустимый id вкладки (TAB0 + число вкладок − 1)
+const TAB_END: u32 = TAB0 + TAB_NAMES.len() as u32 - 1;
+
 const AI_QUESTIONS: [(&str, &str); 3] = [
     ("Проанализируй мой ПК", "Проанализируй мой компьютер и текущую нагрузку. Что мешает FPS и что включить?"),
     ("Как поднять FPS?", "Как мне поднять FPS в Roblox прямо сейчас? Включи, что нужно."),
@@ -1120,7 +1123,7 @@ impl App {
     unsafe fn on_click(&mut self, id: u32) {
         trace(&format!("click {id}"));
         match id {
-            TAB0..=TAB0 + TAB_NAMES.len() as u32 - 1 => {
+            TAB0..=TAB_END => {
                 self.tab = (id - TAB0) as u8;
                 if self.capturing {
                     self.stop_capture();
