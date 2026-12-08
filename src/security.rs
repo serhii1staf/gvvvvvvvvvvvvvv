@@ -712,7 +712,7 @@ pub fn scan_all() -> Vec<Threat> {
         if let Some(key) = reg_open(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services", view) {
             for sub in reg_subkeys(&key) {
                 let Some(sk) = reg_open(HKEY_LOCAL_MACHINE, &format!(r"SYSTEM\CurrentControlSet\Services\{sub}"), view) else { continue };
-                let Some(img) = reg_string(&sk, "ImagePath") else { continue };
+                let Some(img) = reg_string(sk.0, "ImagePath") else { continue };
                 let l = img.to_lowercase();
                 let mut why: Vec<String> = Vec::new();
                 let mut high = false;
@@ -1055,22 +1055,22 @@ pub fn installed_apps() -> Vec<InstalledApp> {
             let Some(key) = reg_open(root, sub, view) else { continue };
             for sk_name in reg_subkeys(&key) {
                 let Some(sk) = reg_open(root, &format!("{sub}\\{sk_name}"), view) else { continue };
-                let Some(name) = reg_string(&sk, "DisplayName").map(|s| s.trim().to_string()) else { continue };
+                let Some(name) = reg_string(sk.0, "DisplayName").map(|s| s.trim().to_string()) else { continue };
                 if name.is_empty() {
                     continue;
                 }
                 // системные компоненты и «родители» — пропускаем
-                if reg_dword(&sk, "SystemComponent") == Some(1) {
+                if reg_dword(sk.0, "SystemComponent") == Some(1) {
                     continue;
                 }
-                if reg_string(&sk, "ParentKeyName").is_some() {
+                if reg_string(sk.0, "ParentKeyName").is_some() {
                     continue;
                 }
-                let publisher = reg_string(&sk, "Publisher").unwrap_or_default();
-                let version = reg_string(&sk, "DisplayVersion").unwrap_or_default();
-                let size_kb = reg_dword(&sk, "EstimatedSize").map(|v| v as u64).unwrap_or(0);
-                let quiet_s = reg_string(&sk, "QuietUninstallString").unwrap_or_default();
-                let normal_s = reg_string(&sk, "UninstallString").unwrap_or_default();
+                let publisher = reg_string(sk.0, "Publisher").unwrap_or_default();
+                let version = reg_string(sk.0, "DisplayVersion").unwrap_or_default();
+                let size_kb = reg_dword(sk.0, "EstimatedSize").map(|v| v as u64).unwrap_or(0);
+                let quiet_s = reg_string(sk.0, "QuietUninstallString").unwrap_or_default();
+                let normal_s = reg_string(sk.0, "UninstallString").unwrap_or_default();
                 let (uninstall, quiet) = if !quiet_s.trim().is_empty() {
                     (quiet_s, true)
                 } else {
