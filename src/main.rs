@@ -1378,7 +1378,7 @@ impl App {
                 if self.sec_view == 0 {
                     v.push((SEC_SCAN, self.sec_btn_rect(0)));
                     v.push((SEC_DEFENDER, self.sec_btn_rect(1)));
-                    if self.sec_threats.iter().any(|t| t.high) {
+                    if self.sec_threats.iter().any(|t| t.high && Self::sec_movable(t)) {
                         v.push((SEC_DELALL, self.sec_btn_rect(2)));
                     }
                     if self.sec_quarantine_n > 0 {
@@ -1959,6 +1959,10 @@ impl App {
                 weapons::ICONS[i].store(k.min(weapons::WEAPON_COUNT as u8 - 1), Relaxed);
             }
         }
+    }
+    /// Находку можно убрать в карантин без прав администратора (не совет и не системная настройка).
+    fn sec_movable(t: &security::Threat) -> bool {
+        !matches!(t.act, security::Act::Info(_) | security::Act::Elevated(_))
     }
     /// Перечитать список установленных программ, самые большие — сверху.
     fn reload_apps(&mut self) {
@@ -2922,7 +2926,7 @@ impl App {
                 let all: Vec<security::Threat> = self
                     .sec_threats
                     .iter()
-                    .filter(|t| t.high && !matches!(t.act, security::Act::Info(_) | security::Act::Elevated(_)))
+                    .filter(|t| t.high && Self::sec_movable(t))
                     .cloned()
                     .collect();
                 if all.is_empty() {
@@ -8614,7 +8618,7 @@ impl App {
              Круг на экране прозрачный для мыши: сквозь него можно кликать.",
             &self.row(ny, 40),
             f.small,
-            INK3(),
+            INK2(),
             DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
         );
     }
@@ -8646,8 +8650,9 @@ impl App {
             let dbusy = security::DEFENDER_BUSY.load(Relaxed);
             self.option(hdc, SEC_DEFENDER, &self.sec_btn_rect(1), if dbusy { "Защитник проверяет…" } else { "+ Защитником Windows" }, dbusy, f.body_b);
             let high = self.sec_threats.iter().filter(|t| t.high).count();
-            if high > 0 {
-                self.action_btn(hdc, SEC_DELALL, &self.sec_btn_rect(2), &format!("Убрать всё опасное ({high})"), true);
+            let movable = self.sec_threats.iter().filter(|t| t.high && Self::sec_movable(t)).count();
+            if movable > 0 {
+                self.action_btn(hdc, SEC_DELALL, &self.sec_btn_rect(2), &format!("Убрать всё опасное ({movable})"), true);
             }
             let qn = self.sec_quarantine_n as u64;
             let qt = if qn == 0 {
@@ -8755,14 +8760,18 @@ impl App {
             }
             let has = self.sec_apps_sel < self.sec_apps.len();
             let un = if has { format!("Удалить «{}»", self.sec_apps[self.sec_apps_sel].name) } else { "Выбери программу выше".to_string() };
-            self.action_btn(hdc, SEC_UNINSTALL, &self.sec_uninstall_rect(), &un, has);
+            if has {
+                self.action_btn(hdc, SEC_UNINSTALL, &self.sec_uninstall_rect(), &un, true);
+            } else {
+                self.option(hdc, SEC_UNINSTALL, &self.sec_uninstall_rect(), &un, false, f.body_b);
+            }
             self.option(hdc, SEC_REFRESH, &self.sec_refresh_rect(), "Обновить список", false, f.small);
             let m: &str = if self.sec_msg.is_empty() {
                 "Удаляет штатный деинсталлятор программы — как «Параметры → Приложения». Перед этим объясню, что будет."
             } else {
                 &self.sec_msg
             };
-            text(hdc, m, &self.row(590, 34), f.small, if self.sec_msg.is_empty() { INK3() } else { msg_col(m) }, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+            text(hdc, m, &self.row(590, 34), f.small, if self.sec_msg.is_empty() { INK2() } else { msg_col(m) }, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         }
     }
 
