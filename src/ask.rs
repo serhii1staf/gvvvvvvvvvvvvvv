@@ -198,17 +198,17 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, ui: &Ui) {
     // пункты
     let mut y = s(ui, 78);
     for line in ui.lines.iter() {
-        let dot = rect(pad, y + s(5), pad + s(6), y + s(11));
+        let dot = rect(pad, y + s(ui, 5), pad + s(ui, 6), y + s(ui, 11));
         crate::gfx::fill(hdc, &dot, rgb(255, 120, 170));
-        let hh = text_height(hdc, line, ui.font_body, w - pad - s(18));
-        text(hdc, line, &rect(pad + s(18), y, w - pad, y + hh), ui.font_body, rgb(233, 227, 246), DT_LEFT | DT_WORDBREAK);
-        y += hh + s(6);
+        let hh = text_height(hdc, line, ui.font_body, w - pad - s(ui, 18));
+        text(hdc, line, &rect(pad + s(ui, 18), y, w - pad, y + hh), ui.font_body, rgb(233, 227, 246), DT_LEFT | DT_WORDBREAK);
+        y += hh + s(ui, 6);
     }
 
     // разделитель и подсказка
-    let ly = h - s(80);
+    let ly = h - s(ui, 80);
     crate::gfx::fill(hdc, &rect(pad, ly, w - pad, ly + 1), rgb(66, 50, 96));
-    text(hdc, "Ничего не произойдёт без твоего согласия · Esc — отказаться", &rect(pad, ly + s(6), w - pad, ly + s(22)), ui.font_small, rgb(150, 138, 178), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    text(hdc, "Ничего не произойдёт без твоего согласия · Esc — отказаться", &rect(pad, ly + s(ui, 6), w - pad, ly + s(ui, 22)), ui.font_small, rgb(150, 138, 178), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
     // кнопки
     let ok = ok_rect(ui);
