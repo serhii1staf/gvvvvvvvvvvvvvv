@@ -696,7 +696,8 @@ jobs:
               if ($sb[0] -ne 0xFF -or $sb[1] -ne 0xD8 -or -not (Test-Path "$sun.autoclicker-orig")) { Write-Host "::error::Солнце не заменено (нужен JPEG): $($sb[0]) $($sb[1])"; exit 1 }
               $h1 = (Get-FileHash $sun).Hash
               ClickApp 561 307                             # цвет «Голубой» — сердце перекрашивается
-              Start-Sleep -Seconds 2
+              for ($k = 0; $k -lt 20 -and (Get-FileHash $sun).Hash -eq $h1; $k++) { Start-Sleep -Milliseconds 500 }
+              Start-Sleep -Milliseconds 500
               $sb = [IO.File]::ReadAllBytes($sun)
               if ($sb[0] -ne 0xFF -or $sb[1] -ne 0xD8 -or (Get-FileHash $sun).Hash -eq $h1) { Write-Host "::error::Солнце не перекрасилось в голубой"; exit 1 }
               # JPEG должен открываться (как его откроет Roblox) — заодно картинка для docs
