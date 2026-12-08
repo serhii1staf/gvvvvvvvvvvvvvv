@@ -2915,7 +2915,7 @@ impl App {
         let f = &self.fonts;
         let compact = self.side_compact;
         let sb_px = self.s(self.sb());
-        for (i, (name, cap)) in TAB_NAMES.iter().enumerate() {
+        for (i, (name, _cap)) in TAB_NAMES.iter().enumerate() {
             let r = self.tab_rect(i);
             let id = TAB0 + i as u32;
             let sel = self.tab as usize == i;

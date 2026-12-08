@@ -162,7 +162,7 @@ fn weapon_shapes(kind: u8) -> Vec<Vec<Pt>> {
                 let a = a0 + (a1 - a0) * i as f32 / n as f32;
                 limb.push((cx + r_in * a.cos(), r_in * a.sin()));
             }
-            polys.push(limb);
+            poly(&limb);
             poly(&[(0.43, -0.70), (0.475, -0.66), (0.475, 0.66), (0.43, 0.70)]);
             poly(&[(-0.15, -0.05), (0.50, -0.05), (0.50, 0.05), (-0.15, 0.05)]);
             poly(&[(0.50, -0.13), (0.78, 0.0), (0.50, 0.13)]);
