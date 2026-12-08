@@ -205,7 +205,7 @@ pub fn load() -> Settings {
             ("wheel_icons", Some(_)) => {
                 let icons: Vec<u8> = v.split(',').filter_map(|t| t.trim().parse::<u8>().ok()).collect();
                 for (i, ic) in icons.iter().take(9).enumerate() {
-                    s.wheel_icons[i] = ic.min((WEAPON_COUNT - 1) as u8);
+                    s.wheel_icons[i] = (*ic).min((WEAPON_COUNT - 1) as u8);
                 }
             }
             ("turbo", Some(n)) => SHARED.turbo.store(n != 0, Relaxed),

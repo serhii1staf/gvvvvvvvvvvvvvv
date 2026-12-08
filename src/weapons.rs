@@ -440,7 +440,7 @@ pub fn render(scale: f32, slots: u8, sel: u8, icons: &[u8; 9]) -> Img {
     let cell = (ph * 0.30).round() as i32;
     let dw = cell * 3 + cell;
     let dx = c as i32 - dw / 2 + cell / 2;
-    let dy = (py0 + (ph - cell * 5) / 2.0) as i32;
+    let dy = (py0 + (ph - cell as f32 * 5.0) / 2.0) as i32;
     cv.digit(dx, dy, cell, sel + 1, (1.0, 1.0, 1.0), 0.98);
     cv.into_img()
 }

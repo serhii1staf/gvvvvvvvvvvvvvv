@@ -1274,7 +1274,7 @@ impl App {
                 self.sec_scanning = true;
                 self.sec_threats.clear();
                 self.sec_msg.clear();
-                let hwnd_ = self.hwnd;
+                let hwnd_ = self.hwnd as isize;
                 std::thread::spawn(move || {
                     let found = security::scan_all();
                     let high = found.iter().filter(|t| t.high).count();
@@ -1282,7 +1282,7 @@ impl App {
                         *g = found;
                     }
                     unsafe {
-                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd_, WM_APP_SCAN, high, 0);
+                        PostMessageW(hwnd_ as HWND, WM_APP_SCAN, high, 0);
                     }
                 });
                 self.invalidate();
@@ -2994,7 +2994,7 @@ impl App {
 
     /// Иконка вкладки (GDI), рисуется в квадрате size×size с центром (cx, cy).
     unsafe fn tab_icon(&self, hdc: HDC, idx: usize, cx: i32, cy: i32, size: i32, color: u32) {
-        let u = |v: f32| (v * size as f32 / 20.0).round() as i32; // 20 — условная единица
+        let u = |v: i32| (v as f32 * size as f32 / 20.0).round() as i32; // 20 — условная единица
         let pen = CreatePen(PS_SOLID, self.s(2).max(2), color);
         let op = SelectObject(hdc, pen);
         let brush_null = GetStockObject(NULL_BRUSH);
