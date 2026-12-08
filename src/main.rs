@@ -6682,7 +6682,7 @@ impl App {
             let low = d.free < d.total / 10 || d.free < 5 * gb;
             let pad = self.s(10);
             let mut name = if d.label.is_empty() { format!("Диск {}:", d.letter) } else { format!("{}: {}", d.letter, d.label) };
-            if d.letter == sys {
+            if d.letter == sys && !d.label.to_lowercase().contains("windows") {
                 name += " · Windows";
             }
             let t1 = rect(r.left + pad, r.top + self.s(4), r.right - pad, r.top + self.s(23));
