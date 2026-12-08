@@ -231,7 +231,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, ui: &Ui) {
     text(hdc, &ui.ok_label, &ok, ui.font_btn, rgb(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
-fn round_btn(hdc: HDC, r: &RECT, fill_c: u32, border: u32) {
+unsafe fn round_btn(hdc: HDC, r: &RECT, fill_c: u32, border: u32) {
     let rad = (r.bottom - r.top) / 2;
     let brush = CreateSolidBrush(fill_c);
     let pen = CreatePen(PS_SOLID, 1, border);

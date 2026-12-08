@@ -4882,10 +4882,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_APP_TEX => {
-            match wp {
-                1 => a.on_tex_scan(),
-                2 => a.on_tex_enqueue(),
-                _ => a.on_tex_done(),
+            if wp == 1 {
+                a.on_tex_scan();
+            } else {
+                a.on_tex_done();
             }
             a.invalidate();
             0
@@ -5235,7 +5235,7 @@ fn main() {
         weapons::SLOTS.store(settings.wheel_slots, Relaxed);
         weapons::GAME_ACTIVE.store(false, Relaxed);
         for (i, ic) in settings.wheel_icons.iter().enumerate() {
-            weapons::ICONS[i].store(ic.min((weapons::WEAPON_COUNT - 1) as u8), Relaxed);
+            weapons::ICONS[i].store((*ic).min((weapons::WEAPON_COUNT - 1) as u8), Relaxed);
         }
 
         let icon_big = LoadImageW(hinst, 1 as _, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE) as HICON;
