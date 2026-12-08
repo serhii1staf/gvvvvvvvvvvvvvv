@@ -1,5 +1,7 @@
 //! Рисование: бумажная фактура, «бумажные» карточки, текст. Только GDI.
 
+use std::ptr::null_mut;
+
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 
@@ -31,40 +33,35 @@ macro_rules! themed {
 }
 
 themed! {
-    INK = rgb(38, 34, 28), rgb(238, 228, 210);
-    INK2 = rgb(112, 102, 86), rgb(178, 166, 146);
-    INK3 = rgb(150, 139, 120), rgb(122, 112, 98);
-    CARD = rgb(250, 247, 239), rgb(46, 42, 38);
-    CARD_HOVER = rgb(236, 228, 211), rgb(62, 56, 49);
+    INK = rgb(43, 31, 68), rgb(243, 237, 255);
+    INK2 = rgb(99, 84, 135), rgb(201, 189, 232);
+    INK3 = rgb(134, 119, 168), rgb(157, 143, 198);
+    CARD = rgb(224, 209, 240), rgb(59, 47, 85);
+    CARD_HOVER = rgb(236, 224, 249), rgb(72, 57, 102);
     /// неактивная карточка
-    CARD_OFF = rgb(238, 232, 219), rgb(38, 35, 32);
-    SHADOW = rgb(208, 197, 176), rgb(16, 14, 12);
-    LINE = rgb(196, 184, 162), rgb(84, 76, 66);
-    /// выбранный вариант: тёмные чернила / в тёмной теме — янтарь
-    SEL = rgb(52, 47, 40), rgb(234, 190, 112);
-    SEL_HOVER = rgb(28, 25, 21), rgb(246, 206, 136);
-    SEL_TEXT = rgb(248, 243, 232), rgb(30, 25, 18);
-    SEL_SUB = rgb(196, 184, 160), rgb(92, 70, 36);
-    KRAFT_INK = rgb(74, 52, 26), rgb(244, 216, 170);
-    KRAFT_SUB = rgb(96, 70, 38), rgb(206, 176, 128);
+    CARD_OFF = rgb(210, 198, 228), rgb(47, 37, 69);
+    SHADOW = rgb(83, 57, 118), rgb(13, 8, 26);
+    LINE = rgb(244, 235, 252), rgb(114, 94, 159);
+    /// выбранный вариант: розовая / фиолетовая «конфетка»
+    SEL = rgb(224, 56, 122), rgb(150, 99, 255);
+    SEL_HOVER = rgb(204, 37, 103), rgb(134, 79, 241);
+    SEL_TEXT = rgb(255, 255, 255), rgb(255, 255, 255);
+    SEL_SUB = rgb(252, 207, 227), rgb(228, 215, 255);
+    KRAFT_INK = rgb(255, 255, 255), rgb(246, 241, 255);
+    KRAFT_SUB = rgb(255, 210, 234), rgb(211, 193, 255);
     /// цвет свечения выбранного / активного
-    GLOW = rgb(190, 52, 36), rgb(240, 186, 96);
+    GLOW = rgb(244, 114, 182), rgb(192, 132, 252);
 }
 
-pub fn paper() -> (u8, u8, u8) {
-    if dark() { (33, 30, 27) } else { (243, 237, 224) }
-}
-pub fn kraft() -> (u8, u8, u8) {
-    if dark() { (74, 56, 36) } else { (198, 165, 118) }
-}
-/// Обратная совместимость: картон для заголовка окна.
-pub const KRAFT: (u8, u8, u8) = (198, 165, 118);
-pub const RED: u32 = rgb(190, 52, 36);
-pub const RED_HOVER: u32 = rgb(170, 42, 28);
-pub const GREEN: u32 = rgb(46, 140, 72);
-pub const GREEN_HOVER: u32 = rgb(36, 120, 60);
+
+pub const RED: u32 = rgb(226, 45, 73);
+pub const RED_HOVER: u32 = rgb(193, 29, 56);
+pub const GREEN: u32 = rgb(47, 171, 100);
+pub const GREEN_HOVER: u32 = rgb(36, 148, 82);
 /// «включено, но здесь не работает» (не та программа / виден курсор)
-pub const AMBER: u32 = rgb(236, 172, 32);
+pub const AMBER: u32 = rgb(245, 179, 59);
+/// радиус скругления стеклянных карточек
+pub const RADIUS: i32 = 13;
 
 // ---------------- свечение и картинки (прямо в пикселях буфера) ----------------
 
@@ -259,13 +256,120 @@ pub unsafe fn hline_dotted(hdc: HDC, x1: i32, x2: i32, y: i32, c: u32, step: i32
     }
 }
 
-/// Бумажная карточка: тень со сдвигом + заливка + тонкая рамка.
+// ---------------- стеклянные панели (AA, с альфой) ----------------
+
+/// Знаковое расстояние до скруглённого прямоугольника (отрицательное — внутри).
+#[inline]
+fn sd_round(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, rad: f32) -> f32 {
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let qx = (px - cx).abs() - (w * 0.5 - rad);
+    let qy = (py - cy).abs() - (h * 0.5 - rad);
+    let ax = qx.max(0.0);
+    let ay = qy.max(0.0);
+    (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - rad
+}
+
+/// Артефакт кэша панелей (на поток — рисуем GDI всегда из одного потока).
+struct Panel {
+    key: (i32, i32, i32, u32, u32, u32), // w, h, rad, tint, alpha*100, hi*100
+    mem: windows_sys::Win32::Graphics::Gdi::HDC,
+    bmp: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+    old: windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
+}
+
+thread_local! {
+    static PANEL: std::cell::RefCell<Option<Panel>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Стеклянная панель: вертикальный градиент (сверху светлее), тонкая светлая окантовка,
+/// всё с альфа-смешиванием поверх фона. rad — радиус скругления; alpha/hi — в 0..1.
+pub unsafe fn glass(hdc: HDC, r: &RECT, rad: i32, tint: u32, alpha: f32, hi: f32) {
+    let w = (r.right - r.left).max(1);
+    let h = (r.bottom - r.top).max(1);
+    let rad = rad.max(1).min(w / 2).min(h / 2);
+    let a_q = (alpha * 100.0).round() as u32;
+    let h_q = (hi * 100.0).round() as u32;
+    let key = (w, h, rad, tint, a_q, h_q);
+    PANEL.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let ok_key = matches!(slot.as_ref(), Some(p) if p.key == key);
+        if !ok_key {
+            // пересоздать/перерисовать панель
+            if let Some(p) = slot.take() {
+                SelectObject(p.mem, p.old);
+                DeleteObject(p.bmp);
+                DeleteDC(p.mem);
+            }
+            let screen = GetDC(null_mut());
+            let mem = CreateCompatibleDC(screen);
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut core::ffi::c_void = null_mut();
+            let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            ReleaseDC(null_mut(), screen);
+            if bmp.is_null() || bits.is_null() {
+                if !mem.is_null() {
+                    DeleteDC(mem);
+                }
+                return;
+            }
+            let n = (w * h) as usize;
+            let buf = std::slice::from_raw_parts_mut(bits as *mut u32, n);
+            let (tr, tg, tb) = (((tint >> 16) & 0xFF) as f32, ((tint >> 8) & 0xFF) as f32, (tint & 0xFF) as f32);
+            for y in 0..h {
+                let ty = y as f32 + 0.5;
+                let t = ty / h as f32;
+                // градиент: сверху плотнее и светлее
+                let a = (alpha * (1.22 - 0.44 * t)).clamp(0.0, 0.96);
+                let sheen = (1.0 - t * 2.6).clamp(0.0, 1.0) * 0.22;
+                for x in 0..w {
+                    let d = sd_round(x as f32 + 0.5, ty, 0.0, 0.0, w as f32, h as f32, rad as f32);
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        buf[(y * w + x) as usize] = 0;
+                        continue;
+                    }
+                    // окантовка: линия ~1.3 px внутри края
+                    let in_d = -d;
+                    let edge = if in_d < 1.3 { (1.0 - (in_d.max(0.0)) / 1.3).clamp(0.0, 1.0) * hi } else { 0.0 };
+                    let mix = |b: f32| {
+                        let e = b + (255.0 - b) * (sheen * 0.6 + edge * 0.75);
+                        e.clamp(0.0, 255.0)
+                    };
+                    let (cr, cg, cb) = (mix(tr), mix(tg), mix(tb));
+                    let aa = (a + edge * hi * 0.4).min(1.0) * cov;
+                    let to = |v: f32| v.round().clamp(0.0, 255.0) as u32;
+                    buf[(y * w + x) as usize] = to(aa * 255.0) << 24 | to(cr * aa) << 16 | to(cg * aa) << 8 | to(cb * aa);
+                }
+            }
+            let old = SelectObject(mem, bmp);
+            *slot = Some(Panel { key, mem, bmp, old });
+        }
+        if let Some(p) = slot.as_ref() {
+            let bf = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            AlphaBlend(hdc, r.left, r.top, w, h, p.mem, 0, 0, w, h, bf);
+        }
+    });
+}
+
+/// Стеклянная карточка: под матовую подсветку подложка с альфой, без жёсткой тени.
+/// Темнее заливка → плотнее стекло, чтобы текст оставался читаемым.
 pub unsafe fn card(hdc: HDC, r: &RECT, fill_c: u32, border: u32, sh: i32) {
-    if sh > 0 {
-        fill(hdc, &rect(r.left + sh, r.top + sh, r.right + sh, r.bottom + sh), SHADOW());
-    }
-    fill(hdc, r, fill_c);
-    frame(hdc, r, border, 1);
+    let _ = (border, sh);
+    let mx = ((fill_c >> 16) & 0xFF).max((fill_c >> 8) & 0xFF).max(fill_c & 0xFF);
+    let alpha = if mx > 200 { 0.66 } else if mx > 120 { 0.8 } else { 0.88 };
+    glass(hdc, r, RADIUS, fill_c, alpha, 0.55);
 }
 
 pub unsafe fn disc(hdc: HDC, cx: i32, cy: i32, rad: i32, c: u32, border: u32) {
@@ -403,97 +507,243 @@ pub unsafe fn blit_pixels(hdc: HDC, x: i32, y: i32, w: i32, h: i32, px: &[u32]) 
     StretchDIBits(hdc, x, y, w, h, 0, 0, w, h, px.as_ptr() as _, &bi, DIB_RGB_COLORS, SRCCOPY);
 }
 
-// ---------------- фактура ----------------
+// ---------------- фон окна: арт с горами и стеклянная панель ----------------
 
-struct Rng(u32);
-impl Rng {
-    fn next(&mut self) -> u32 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.0 = x;
-        x
+/// Декодированная картинка фона (один раз): пиксели 0x00RRGGBB.
+static BG: std::sync::OnceLock<(usize, usize, Vec<u32>)> = std::sync::OnceLock::new();
+
+/// Размер JPEG из заголовка (SOF), чтобы не полагаться на API декодера.
+fn jpeg_dimensions(data: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 2usize; // FFD8
+    while i + 9 < data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let m = data[i + 1];
+        if m == 0xC0 || m == 0xC1 || m == 0xC2 {
+            let h = ((data[i + 5] as usize) << 8) | data[i + 6] as usize;
+            let w = ((data[i + 7] as usize) << 8) | data[i + 8] as usize;
+            return Some((w, h));
+        }
+        if m == 0xD8 || m == 0x01 || (0xD0..=0xD7).contains(&m) {
+            i += 2;
+            continue;
+        }
+        let ln = ((data[i + 2] as usize) << 8) | data[i + 3] as usize;
+        if ln < 2 {
+            return None;
+        }
+        i += 2 + ln;
     }
-    fn range(&mut self, n: u32) -> i32 {
-        (self.next() % n.max(1)) as i32
+    None
+}
+
+fn bg_art() -> Option<&'static (usize, usize, Vec<u32>)> {
+    let art = BG.get_or_init(|| {
+        let data: &[u8] = include_bytes!("../assets/bg.jpg");
+        let (w, h) = jpeg_dimensions(data).unwrap_or((0, 0));
+        let mut out: Vec<u32> = Vec::new();
+        if w > 0 && h > 0 {
+            let mut dec = jpeg_decoder::Decoder::new(data);
+            if let Ok(px) = dec.decode() {
+                if px.len() == w * h * 3 {
+                    for c in px.chunks_exact(3) {
+                        out.push(rgb(c[0], c[1], c[2]));
+                    }
+                } else if px.len() == w * h {
+                    for &v in &px {
+                        out.push(rgb(v, v, v));
+                    }
+                } else if px.len() == w * h * 4 {
+                    for c in px.chunks_exact(4) {
+                        out.push(rgb(c[0], c[1], c[2]));
+                    }
+                }
+            }
+        }
+        (w, h, out)
+    });
+    if art.0 > 0 && art.2.len() == art.0 * art.1 {
+        Some(art)
+    } else {
+        None
     }
 }
 
-fn px(c: (u8, u8, u8), d: i32) -> u32 {
-    let f = |v: u8| (v as i32 + d).clamp(0, 255) as u32;
-    f(c.0) << 16 | f(c.1) << 8 | f(c.2)
+/// Залить область скруглённым прямоугольником с вертикальным градиентом альфы (в буфере фона).
+#[allow(clippy::too_many_arguments)]
+fn paint_round(
+    out: &mut [u32],
+    stride: i32,
+    r: (i32, i32, i32, i32),
+    rad: i32,
+    col: (f32, f32, f32),
+    a_top: f32,
+    a_bot: f32,
+    border: Option<((f32, f32, f32), f32)>,
+) {
+    let (x0, y0, x1, y1) = (r.0.max(0), r.1.max(0), r.2.min(stride - 1), r.3.min((out.len() / stride as usize) as i32 - 1));
+    let w = (r.2 - r.0) as f32;
+    let h = (r.3 - r.1) as f32;
+    for y in y0..y1 {
+        let t = (y - r.1) as f32 / h.max(1.0);
+        let a = a_top + (a_bot - a_top) * t;
+        for x in x0..x1 {
+            let d = sd_round(x as f32 + 0.5, y as f32 + 0.5, r.0 as f32, r.1 as f32, w, h, rad as f32);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let i = (y * stride + x) as usize;
+            out[i] = blend(out[i], col.0, col.1, col.2, a * cov);
+            if let Some((bc, ba)) = border {
+                let in_d = -d;
+                if in_d < 1.4 {
+                    let edge = (1.0 - in_d.max(0.0) / 1.4).clamp(0.0, 1.0) * ba;
+                    out[i] = blend(out[i], bc.0, bc.1, bc.2, edge * cov);
+                }
+            }
+        }
+    }
 }
 
-/// Верхняя граница «оторванного» края картонной шапки для столбца x.
-fn torn_edge(x: i32, base: i32, scale: f32, rng_seed: u32) -> i32 {
-    let p = (11.0 * scale).max(4.0);
-    let t = (x as f32 % p) / p;
-    let tooth = if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
-    let jitter = ((x as u32).wrapping_mul(2654435761).wrapping_add(rng_seed) >> 29) as f32 * 0.35 * scale;
-    base + (tooth * 4.0 * scale + jitter) as i32
-}
-
-/// Фон окна: бумага + картонная шапка высотой header с зубчатым краем и тенью.
-pub fn paper_texture(w: i32, h: i32, header: i32, scale: f32) -> Vec<u32> {
+/// Фон окна: сгенерированный арт (горы и озеро на закате), поверх — затемнения для читаемости,
+/// боковая «стеклянная» панель навигации и подпись в углу. Кэшируется по размеру (см. paint).
+pub fn background_texture(w: i32, h: i32, panel: (i32, i32, i32, i32)) -> Vec<u32> {
     let (w, h) = (w.max(1), h.max(1));
     let mut out = vec![0u32; (w * h) as usize];
-    let mut rng = Rng(0x9E37_79B9);
-    let edge: Vec<i32> = (0..w).map(|x| torn_edge(x, header, scale, 7)).collect();
-    let (paper, kraft) = (paper(), kraft());
-    // волокна на светлой бумаге темнее фона, на тёмной — светлее
-    let fiber_sign = if dark() { -1 } else { 1 };
 
-    // мягкие пятна (неравномерность бумаги)
-    let blotch = |x: i32, y: i32| -> i32 {
-        let fx = x as f32 / (90.0 * scale);
-        let fy = y as f32 / (70.0 * scale);
-        ((fx.sin() * 1.3 + (fy * 1.7 + fx * 0.6).sin() + (fy * 0.5).cos() * 0.8) * 1.4) as i32
-    };
+    if let Some((bw, bh, art)) = bg_art() {
+        let (bw, bh) = (*bw as i32, *bh as i32);
+        // cover: масштабируем так, чтобы заполнить кадр, центрируем
+        let k = (w as f32 / bw as f32).max(h as f32 / bh as f32);
+        let sw = w as f32 / k;
+        let sh = h as f32 / k;
+        let ox = (bw as f32 - sw) * 0.5;
+        let oy = (bh as f32 - sh) * 0.5;
+        let sample = |fx: f32, fy: f32| -> (f32, f32, f32) {
+            let fx = fx.clamp(0.0, bw as f32 - 1.001);
+            let fy = fy.clamp(0.0, bh as f32 - 1.001);
+            let (x0, y0) = (fx as i32, fy as i32);
+            let (x1, y1) = ((x0 + 1).min(bw - 1), (y0 + 1).min(bh - 1));
+            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+            let px_at = |x: i32, y: i32| -> (f32, f32, f32) {
+                let c = art[(y * bw + x) as usize];
+                (((c >> 16) & 0xFF) as f32, ((c >> 8) & 0xFF) as f32, (c & 0xFF) as f32)
+            };
+            let (r00, g00, b00) = px_at(x0, y0);
+            let (r10, g10, b10) = px_at(x1, y0);
+            let (r01, g01, b01) = px_at(x0, y1);
+            let (r11, g11, b11) = px_at(x1, y1);
+            let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            (
+                lerp(lerp(r00, r10, tx), lerp(r01, r11, tx), ty),
+                lerp(lerp(g00, g10, tx), lerp(g01, g11, tx), ty),
+                lerp(lerp(b00, b10, tx), lerp(b01, b11, tx), ty),
+            )
+        };
+        for y in 0..h {
+            let fy = oy + (y as f32 + 0.5) / k;
+            for x in 0..w {
+                let fx = ox + (x as f32 + 0.5) / k;
+                let (r, g, b) = sample(fx, fy);
+                // мягкое затемнение всего кадра — чтоб стекло «читалось»
+                let dim = 0.82;
+                let i = (y * w + x) as usize;
+                out[i] = rgb((r * dim) as u8, (g * dim) as u8, (b * dim) as u8);
+            }
+        }
+    } else {
+        // запасной градиент, если картинка не прочиталась
+        let (top, bot) = if dark() { ((52, 32, 84), (16, 10, 30)) } else { ((152, 92, 158), (64, 34, 96)) };
+        for y in 0..h {
+            let t = y as f32 / h.max(1) as f32;
+            let c = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
+            let v = rgb(c(top.0, bot.0), c(top.1, bot.1), c(top.2, bot.2));
+            for x in 0..w {
+                out[(y * w + x) as usize] = v;
+            }
+        }
+    }
 
+    // затемнение верхней полосы (под заголовок) и нижней (под подвал)
+    let top_fade = (h as f32 * 0.16) as i32;
+    for y in 0..h {
+        let a_top = (1.0 - y as f32 / top_fade.max(1) as f32).clamp(0.0, 1.0);
+        if a_top > 0.0 {
+            let k = 1.0 - 0.34 * a_top;
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                out[i] = scale_px(out[i], k);
+            }
+        }
+        // нижняя полоса
+        let y_from = h - (h as f32 * 0.12) as i32;
+        if y >= y_from {
+            let t = (y - y_from) as f32 / ((h - y_from).max(1)) as f32;
+            let k = 1.0 - 0.38 * t;
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                out[i] = scale_px(out[i], k);
+            }
+        }
+    }
+
+    // виньетка по углам
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let max_d = (cx * cx + cy * cy).sqrt();
     for y in 0..h {
         for x in 0..w {
-            let e = edge[x as usize];
-            let n = rng.range(9) - 4;
-            let v = if y < e {
-                let grain = if rng.range(7) == 0 { -6 } else { 0 };
-                px(kraft, n + grain + blotch(x, y) * 2 - (y * 6 / e.max(1)))
-            } else {
-                let d = y - e;
-                let shade = if d < (4.0 * scale) as i32 { -14 + d * 14 / (4.0 * scale).max(1.0) as i32 } else { 0 };
-                // лёгкая виньетка у краёв
-                let edge_dist = x.min(w - 1 - x).min(h - 1 - y) as f32 / (24.0 * scale);
-                let vig = if edge_dist < 1.0 { (-(1.0 - edge_dist) * 7.0) as i32 } else { 0 };
-                px(paper, n / 2 + shade + blotch(x, y) + vig)
-            };
-            out[(y * w + x) as usize] = v;
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let d = (dx * dx + dy * dy).sqrt() / max_d;
+            if d > 0.72 {
+                let k = 1.0 - (d - 0.72) * 0.55;
+                let i = (y * w + x) as usize;
+                out[i] = scale_px(out[i], k);
+            }
         }
     }
 
-    // волокна
-    let fibers = (w * h) / (650.0 * scale * scale).max(1.0) as i32;
-    for _ in 0..fibers {
-        let mut x = rng.range(w as u32) as f32;
-        let mut y = rng.range(h as u32) as f32;
-        let ang = rng.range(628) as f32 / 100.0;
-        let len = (6 + rng.range(18)) as f32 * scale;
-        let (dx, dy) = (ang.cos(), ang.sin());
-        let dark = (5 + rng.range(6)) * fiber_sign;
-        let mut t = 0.0;
-        while t < len {
-            let (ix, iy) = (x as i32, y as i32);
-            if ix >= 0 && iy >= 0 && ix < w && iy < h {
-                let i = (iy * w + ix) as usize;
-                let c = out[i];
-                let f = |s: u32| ((s & 0xFF) as i32 - dark).clamp(0, 255) as u32;
-                out[i] = f(c >> 16) << 16 | f(c >> 8) << 8 | f(c);
+    // боковая «стеклянная» панель (навигация): светлее фона, мягкая окантовка и тень справа
+    let dark = dark();
+    let (fa, fb, ba, bw_) = if dark {
+        (0.82f32, 0.60f32, 0.16f32, 9i32)
+    } else {
+        (0.80f32, 0.62f32, 0.55f32, 9i32)
+    };
+    // тень справа от панели
+    for x in 0..bw_ {
+        let k = (1.0 - x as f32 / bw_ as f32) * 0.16;
+        for y in panel.1.max(0)..panel.3.min(h) {
+            let xx = panel.2 + x;
+            if xx >= 0 && xx < w {
+                let i = (y * w + xx) as usize;
+                out[i] = scale_px(out[i], 1.0 - k);
             }
-            x += dx;
-            y += dy;
-            t += 1.0;
         }
     }
+    let panel_col = if dark { (32.0, 23.0, 49.0) } else { (255.0, 255.0, 255.0) };
+    paint_round(
+        &mut out,
+        w,
+        panel,
+        26,
+        panel_col,
+        fa,
+        fb,
+        Some(((255.0, 255.0, 255.0), ba)),
+    );
+
     out
+}
+
+/// Умножение цвета на коэффициент (сохраняет яркость по каналам).
+#[inline]
+fn scale_px(c: u32, k: f32) -> u32 {
+    let f = |s: u32| (((s & 0xFF) as f32 * k).clamp(0.0, 255.0)) as u32;
+    f(c >> 16) << 16 | f(c >> 8) << 8 | f(c)
 }
 
 /// Кружок-индикатор: premultiplied BGRA, с мягкой тенью и бликом.

@@ -676,3 +676,39 @@ pub fn kick_redraw(h: HWND) {
         );
     }
 }
+
+/// «Держать память чистой»: попросили Windows выгрузить из рабочей памяти фоновые программы
+/// (не игру, не систему, не этот автокликер). Данные никуда не деваются — Windows подгрузит
+/// страницы обратно, когда программа понадобится; просто сейчас памяти свободнее.
+/// Возвращает, сколько процессов выгружено. Ничего не удаляет и не закрывает.
+pub unsafe fn trim_background(game_pid: Option<u32>) -> usize {
+    use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA};
+    let self_pid = std::process::id();
+    // системные и голосовые/античит-процессы не трогаем
+    const KEEP: &[&str] = &[
+        "csrss", "wininit", "services", "lsass", "winlogon", "smss", "dwm", "fontdrv", "registry", "system", "svchost",
+        "searchhost", "shellexperience", "startmenuexperience", "textinputhost",
+        "discord", "voicemeeter", "easyanticheat", "battleye", "vgc", "vgk",
+        "applicationframe", "runtimebroker", "taskmgr", "autoclicker",
+    ];
+    let mut n = 0usize;
+    for (pid, name) in processes() {
+        if pid == self_pid || Some(pid) == game_pid {
+            continue;
+        }
+        let low = name.to_lowercase();
+        if KEEP.iter().any(|k| low.starts_with(k)) {
+            continue;
+        }
+        let h = OpenProcess(PROCESS_SET_QUOTA, 0, pid);
+        if h.is_null() {
+            continue;
+        }
+        if EmptyWorkingSet(h) != 0 {
+            n += 1;
+        }
+        windows_sys::Win32::Foundation::CloseHandle(h);
+    }
+    n
+}

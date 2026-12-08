@@ -14,9 +14,12 @@ mod net;
 mod rbxinfo;
 mod ai;
 mod rbxset;
+mod ask;
 mod rbxtex;
+mod security;
 mod settings;
 mod sysinfo;
+mod weapons;
 mod xhair;
 mod zoom;
 
@@ -35,7 +38,7 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use clicker::{SHARED, TRIGGER_HOLD, TRIGGER_LMB, WM_APP_PICKED, WM_APP_RMB, WM_APP_STATE};
+use clicker::{SHARED, TRIGGER_HOLD, TRIGGER_LMB, WM_APP_PICKED, WM_APP_RMB, WM_APP_STATE, WM_APP_WEAPONS};
 use gfx::*;
 
 pub const MAX_INTERVAL: u32 = 600_000;
@@ -49,15 +52,14 @@ const MIN_W: i32 = 900;
 const MIN_H: i32 = 680;
 const M: i32 = 22;
 const HEADER: i32 = 74;
-/// ширина боковой панели с вкладками
-const SB: i32 = 236;
-/// левый край содержимого вкладки
-const CX: i32 = SB + 26;
+/// ширина боковой панели с вкладками (развёрнутая / свёрнутая)
+const SB: i32 = 244;
+const SB_C: i32 = 72;
 /// максимальная ширина содержимого (на широком экране не растягиваем бесконечно)
 const CMAX: i32 = 760;
-const TAB_Y: i32 = 98;
-const TAB_H: i32 = 37;
-const TAB_GAP: i32 = 4;
+const TAB_Y: i32 = 84;
+const TAB_H: i32 = 30;
+const TAB_GAP: i32 = 2;
 const WIN_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
 const ID_EDIT: usize = 100;
@@ -68,15 +70,17 @@ const TIMER_CAPTURE: usize = 2;
 const TIMER_ZOOM: usize = 3;
 const WM_APP_RESTARTED: u32 = 0x8000 + 20;
 const WM_APP_TEX: u32 = 0x8000 + 23;
+const WM_APP_SCAN: u32 = 0x8000 + 26;
 
 // кликабельные элементы
-const TAB0: u32 = 1; // 1..=9 (9 — страница Roblox, открывается из карточки слева)
-const CHIP0: u32 = 10; // 10..=15
-const KEYBOX: u32 = 20;
-const TRIG0: u32 = 30; // 30..=32
-const BTN0: u32 = 40; // 40..=42
-const ACT0: u32 = 50; // 50..=51
-const IND: u32 = 60;
+const TAB0: u32 = 1; // 1..=TAB_NAMES.len() (вкладки; Roblox открывается карточкой слева)
+const CHIP0: u32 = 20; // 20..=25
+const KEYBOX: u32 = 30;
+const TRIG0: u32 = 40; // 40..=42
+const BTN0: u32 = 50; // 50..=52
+const ACT0: u32 = 60; // 60..=61
+const INDTOP: u32 = 245; // кружок-индикатор в шапке (рядом с темой)
+const SIDETAB: u32 = 246; // свернуть / развернуть боковую панель
 const START: u32 = 70;
 const ZON: u32 = 80;
 const ZMODE0: u32 = 81; // 81..=82
@@ -145,6 +149,25 @@ const TEXBACK: u32 = 330;
 const TEXOPEN: u32 = 331;
 const TEXFIX: u32 = 332;
 const SND0: u32 = 340; // 340..=357 — звук (ряд*3 + 0 родной / 1 без звука / 2 свой файл)
+// вкладка «Оружие»
+const WG_EN: u32 = 400;
+const WG_GAME: u32 = 401;
+const WG_MINUS: u32 = 402;
+const WG_PLUS: u32 = 403;
+const WG_SLOT0: u32 = 410; // 410..=418 — клик по ячейке переключает оружие
+// вкладка «Безопасность»
+const SEC_VIEW0: u32 = 420;
+const SEC_VIEW1: u32 = 421;
+const SEC_SCAN: u32 = 422;
+const SEC_DELALL: u32 = 423;
+const SEC_RESTORE: u32 = 424;
+const SEC_PURGE: u32 = 425;
+const SEC_DEL0: u32 = 430; // 430..=437 — «Удалить» у строки угрозы
+const SEC_UP: u32 = 438;
+const SEC_DOWN: u32 = 439;
+const SEC_REFRESH: u32 = 440;
+const SEC_UNINSTALL: u32 = 441;
+const SEC_APP0: u32 = 450; // 450..=458 — строки списка программ
 
 const TAB_CLICKER: u8 = 0;
 const TAB_ZOOM: u8 = 1;
@@ -154,17 +177,21 @@ const TAB_BOOST: u8 = 4;
 const TAB_XHAIR: u8 = 5;
 const TAB_SMART: u8 = 6;
 const TAB_AI: u8 = 7;
+const TAB_WEAPONS: u8 = 8;
+const TAB_SEC: u8 = 9;
 /// страница профиля, игры и сервера Roblox (открывается из карточки слева)
-const TAB_RBX: u8 = 8;
-const TAB_NAMES: [(&str, &str); 8] = [
+const TAB_RBX: u8 = 10;
+const TAB_NAMES: [(&str, &str); 10] = [
     ("Кликер", "интервал, кнопка, режим"),
     ("Зум", "приближение на ПКМ"),
-    ("Где", "только в игре, индикатор"),
+    ("Где", "только в игре"),
     ("Графика", "цвета экрана, Roblox"),
     ("FPS", "ускорение, рестарт Roblox"),
     ("Прицел", "свой прицел, картинка"),
     ("Умный подбор", "анализ ПК, авто-FPS"),
     ("ИИ-помощник", "настоящий ИИ, советы"),
+    ("Оружие", "колесо мыши, клавиши 1–9"),
+    ("Безопасность", "вирусы, майнеры, программы"),
 ];
 const AI_QUESTIONS: [(&str, &str); 3] = [
     ("Проанализируй мой ПК", "Проанализируй мой компьютер и текущую нагрузку. Что мешает FPS и что включить?"),
@@ -174,6 +201,8 @@ const AI_QUESTIONS: [(&str, &str); 3] = [
 
 /// Результат перезапуска Roblox из фонового потока.
 static RESTART_MSG: Mutex<String> = Mutex::new(String::new());
+/// Результат фонового сканирования безопасности (забирает окно по WM_APP_SCAN).
+static SCAN_RES: Mutex<Vec<security::Threat>> = Mutex::new(Vec::new());
 /// результат замены текстуры из фонового потока: (материал, источник, итог)
 static TEX_DONE: Mutex<Option<(String, String, Result<usize, String>)>> = Mutex::new(None);
 /// что нашлось в установленном Roblox: (картинки, звуки, как выглядят родные текстуры)
@@ -183,7 +212,8 @@ static TEX_SCAN: Mutex<Option<TexScan>> = Mutex::new(None);
 static TEX_Q: AtomicU32 = AtomicU32::new(0);
 
 const CHIPS: [u32; 6] = [1, 10, 50, 100, 500, 1000];
-const BOOST_IDS: [u32; 9] = [BPRIO, BBG, BPOWER, BGPU, BDVR, BFPS, BGM, BWHITE, BMIN];
+const BMEM: u32 = 243; // «Держать память чистой» — с предварительным согласием
+const BOOST_IDS: [u32; 10] = [BPRIO, BBG, BPOWER, BGPU, BDVR, BFPS, BGM, BWHITE, BMIN, BMEM];
 
 struct Fonts {
     title: HFONT,
@@ -306,6 +336,20 @@ struct App {
     tex_scan: Option<TexScan>,
     /// готовые картинки-плитки для предпросмотра: (ключ, размер в px, картинка)
     tiles: RefCell<Vec<(String, i32, Img)>>,
+    /// боковая панель свёрнута в иконки
+    side_compact: bool,
+    /// круговой HUD оружия (оверлей слева внизу)
+    hud: weapons::Hud,
+    /// вкладка «Безопасность»: 0 — проверка, 1 — программы
+    sec_view: u8,
+    sec_threats: Vec<security::Threat>,
+    sec_scanning: bool,
+    sec_msg: String,
+    sec_apps: Vec<security::InstalledApp>,
+    sec_apps_loaded: bool,
+    sec_apps_scroll: usize,
+    sec_apps_sel: usize,
+    sec_quarantine_n: usize,
 }
 
 static APP: AtomicPtr<App> = AtomicPtr::new(null_mut());
@@ -396,38 +440,61 @@ impl App {
     fn r(&self, l: i32, t: i32, w: i32, h: i32) -> RECT {
         rect(self.s(l), self.s(t), self.s(l + w), self.s(t + h))
     }
+    /// ширина боковой панели
+    fn sb(&self) -> i32 {
+        if self.side_compact { SB_C } else { SB }
+    }
+    /// левый край содержимого вкладки
+    fn cx(&self) -> i32 {
+        self.sb() + 22
+    }
     /// ширина содержимого вкладки (логическая)
     fn cw(&self) -> i32 {
-        (self.lw - M - CX).min(CMAX)
+        (self.lw - M - self.cx()).min(CMAX)
     }
     /// левый/правый край содержимого в пикселях
     fn cl(&self) -> i32 {
-        self.s(CX)
+        self.s(self.cx())
     }
     fn cr(&self) -> i32 {
-        self.s(CX + self.cw())
+        self.s(self.cx() + self.cw())
     }
     fn cols(&self, n: i32, i: usize, y: i32, h: i32) -> RECT {
         let gap = 6;
         let w = (self.cw() - gap * (n - 1)) / n;
-        self.r(CX + i as i32 * (w + gap), y, w, h)
+        self.r(self.cx() + i as i32 * (w + gap), y, w, h)
     }
     fn row(&self, y: i32, h: i32) -> RECT {
-        self.r(CX, y, self.cw(), h)
+        self.r(self.cx(), y, self.cw(), h)
     }
 
     // ---------- раскладка ----------
     // боковая панель
     fn tab_rect(&self, i: usize) -> RECT {
-        self.r(M, TAB_Y + i as i32 * (TAB_H + TAB_GAP), SB - M - 14, TAB_H)
+        let y = TAB_Y + i as i32 * (TAB_H + TAB_GAP);
+        if self.side_compact {
+            let side = 26;
+            let cx = self.sb() / 2;
+            let cy = y + TAB_H / 2;
+            self.r(cx - side / 2, cy - side / 2, side, side)
+        } else {
+            let w = self.sb() - M - 14;
+            self.r(M, y, w, TAB_H)
+        }
     }
     /// Карточка Roblox с аватаркой показывается, когда Roblox запущен и мы знаем профиль / игру.
     fn rbx_card(&self) -> bool {
         self.game.is_roblox() && (self.rbx.user_id != 0 || (self.rbx.in_game && !self.rbx.game_name.is_empty()))
     }
     fn side_game_rect(&self) -> RECT {
-        let h = if self.rbx_card() { 92 } else { 40 };
-        self.r(M, TAB_Y + TAB_NAMES.len() as i32 * (TAB_H + TAB_GAP) + 4, SB - M - 14, h)
+        if self.side_compact {
+            let side = 42;
+            let x = (self.sb() - side) / 2;
+            self.r(x, TAB_Y + TAB_NAMES.len() as i32 * (TAB_H + TAB_GAP) + 8, side, side)
+        } else {
+            let h = if self.rbx_card() { 80 } else { 40 };
+            self.r(M, TAB_Y + TAB_NAMES.len() as i32 * (TAB_H + TAB_GAP) + 4, self.sb() - M - 14, h)
+        }
     }
     fn rbx_prof_rect(&self) -> RECT {
         let g = self.side_game_rect();
@@ -438,14 +505,19 @@ impl App {
         rect(g.left, g.top + self.s(51), g.right, g.bottom)
     }
     fn theme_rect(&self) -> RECT {
-        self.r(self.lw - M - 78 - 14 - 112, 20, 112, 30)
+        self.r(self.lw - M - 30 - 8 - 112, 20, 112, 30)
     }
     fn start_rect(&self) -> RECT {
-        self.r(M, self.lh - 148, SB - M - 14, 52)
+        if self.side_compact {
+            let x = (self.sb() - 46) / 2;
+            self.r(x, self.lh - 122, 46, 46)
+        } else {
+            self.r(M, self.lh - 122, self.sb() - M - 14, 46)
+        }
     }
     // вкладка «Кликер»
     fn field_rect(&self) -> RECT {
-        self.r(CX, 116, self.cw() / 2 - 3, 50)
+        self.r(self.cx(), 116, self.cw() / 2 - 3, 50)
     }
     fn chip_rect(&self, i: usize) -> RECT {
         self.cols(6, i, 176, 28)
@@ -454,7 +526,7 @@ impl App {
         self.cols(3, i, 238, 38)
     }
     fn key_rect(&self) -> RECT {
-        self.r(CX, 286, 160, 44)
+        self.r(self.cx(), 286, 160, 44)
     }
     fn btn_rect(&self, i: usize) -> RECT {
         self.cols(3, i, 364, 34)
@@ -463,44 +535,44 @@ impl App {
         self.cols(2, i, 430, 34)
     }
     fn gameclk_rect(&self) -> RECT {
-        self.r(CX, 474, self.cw() / 2 - 3, 24)
+        self.r(self.cx(), 474, self.cw() / 2 - 3, 24)
     }
     fn turbo_rect(&self) -> RECT {
-        self.r(CX + self.cw() / 2 + 3, 474, self.cw() / 2 - 3, 24)
+        self.r(self.cx() + self.cw() / 2 + 3, 474, self.cw() / 2 - 3, 24)
     }
     // вкладка «Графика»
     fn gcol_rect(&self, i: usize) -> RECT {
         self.cols(8, i, 114, 30)
     }
     fn rrow_rect(&self, row: i32, i: usize) -> RECT {
-        let x0 = CX + 86;
-        let w = (CX + self.cw() - x0 - 18) / 4;
+        let x0 = self.cx() + 86;
+        let w = (self.cx() + self.cw() - x0 - 18) / 4;
         self.r(x0 + i as i32 * (w + 6), 198 + row * 31, w, 26)
     }
     fn rchk_rect(&self, i: usize) -> RECT {
         let half = self.cw() / 2;
         let (col, row) = ((i % 2) as i32, (i / 2) as i32);
-        self.r(CX + col * (half + 6), 326 + row * 26, half - 6, 22)
+        self.r(self.cx() + col * (half + 6), 326 + row * 26, half - 6, 22)
     }
     fn rbtn_rect(&self, i: usize) -> RECT {
         match i {
-            0 => self.r(CX, 410, 210, 32),
-            1 => self.r(CX + 218, 410, 110, 32),
-            _ => self.r(CX + self.cw() - 230, 410, 230, 32),
+            0 => self.r(self.cx(), 410, 210, 32),
+            1 => self.r(self.cx() + 218, 410, 110, 32),
+            _ => self.r(self.cx() + self.cw() - 230, 410, 230, 32),
         }
     }
     fn texopen_rect(&self) -> RECT {
-        self.r(CX, 516, 270, 46)
+        self.r(self.cx(), 516, 270, 46)
     }
     // страница «Текстуры и звуки»
     fn texback_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 170, 90, 170, 28)
+        self.r(self.cx() + self.cw() - 170, 90, 170, 28)
     }
     fn texrep_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 170 - 196, 90, 186, 28)
+        self.r(self.cx() + self.cw() - 170 - 196, 90, 186, 28)
     }
     fn texfix_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 250, 158, 250, 24)
+        self.r(self.cx() + self.cw() - 250, 158, 250, 24)
     }
     fn texmat_rect(&self, i: usize) -> RECT {
         self.cols(8, i, 126, 30)
@@ -518,24 +590,24 @@ impl App {
     fn snd_name_rect(&self, row: usize) -> RECT {
         let half = (self.cw() - 14) / 2;
         let col = (row / 3) as i32;
-        self.r(CX + col * (half + 14), 364 + (row % 3) as i32 * 34, 104, 28)
+        self.r(self.cx() + col * (half + 14), 364 + (row % 3) as i32 * 34, 104, 28)
     }
     fn snd_rect(&self, row: usize, opt: usize) -> RECT {
         let half = (self.cw() - 14) / 2;
         let col = (row / 3) as i32;
-        let x0 = CX + col * (half + 14) + 106;
+        let x0 = self.cx() + col * (half + 14) + 106;
         let w = (half - 106 - 12) / 3;
         self.r(x0 + opt as i32 * (w + 6), 364 + (row % 3) as i32 * 34, w, 28)
     }
     // вкладка «FPS»
     fn restart_rect(&self) -> RECT {
-        self.r(CX, 116, 250, 46)
+        self.r(self.cx(), 116, 250, 46)
     }
     fn bchk_rect(&self, i: usize) -> RECT {
-        self.row(196 + i as i32 * 38, 22)
+        self.row(192 + i as i32 * 34, 20)
     }
     fn undo_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 220, 116, 220, 46)
+        self.r(self.cx() + self.cw() - 220, 116, 220, 46)
     }
     // вкладка «ИИ-помощник»
     fn ai_chat_rect(&self) -> RECT {
@@ -545,13 +617,13 @@ impl App {
         self.cols(4, i, 482, 30)
     }
     fn ai_input_rect(&self) -> RECT {
-        self.r(CX, 522, self.cw() - 150, 40)
+        self.r(self.cx(), 522, self.cw() - 150, 40)
     }
     fn ai_send_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 142, 522, 142, 40)
+        self.r(self.cx() + self.cw() - 142, 522, 142, 40)
     }
     fn ai_settings_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 250, 572, 250, 36)
+        self.r(self.cx() + self.cw() - 250, 572, 250, 36)
     }
     fn ai_auto_rect(&self) -> RECT {
         if self.ai_view == 1 {
@@ -565,34 +637,34 @@ impl App {
         self.cols(5, i, 114, 48)
     }
     fn ai_keybox_rect(&self) -> RECT {
-        self.r(CX, 232, self.cw() - 400, 40)
+        self.r(self.cx(), 232, self.cw() - 400, 40)
     }
     fn ai_paste_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 392, 232, 120, 40)
+        self.r(self.cx() + self.cw() - 392, 232, 120, 40)
     }
     fn ai_getkey_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 264, 232, 264, 40)
+        self.r(self.cx() + self.cw() - 264, 232, 264, 40)
     }
     fn ai_test_rect(&self) -> RECT {
-        self.r(CX, 282, 200, 38)
+        self.r(self.cx(), 282, 200, 38)
     }
     fn ai_mprev_rect(&self) -> RECT {
-        self.r(CX, 352, 44, 40)
+        self.r(self.cx(), 352, 44, 40)
     }
     fn ai_mbox_rect(&self) -> RECT {
-        self.r(CX + 50, 352, self.cw() - 50 - 230, 40)
+        self.r(self.cx() + 50, 352, self.cw() - 50 - 230, 40)
     }
     fn ai_mnext_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 224, 352, 44, 40)
+        self.r(self.cx() + self.cw() - 224, 352, 44, 40)
     }
     fn ai_mrefresh_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 174, 352, 174, 40)
+        self.r(self.cx() + self.cw() - 174, 352, 174, 40)
     }
     fn ai_long_rect(&self) -> RECT {
         self.row(448, 22)
     }
     fn ai_back_rect(&self) -> RECT {
-        self.r(CX, 524, 250, 46)
+        self.r(self.cx(), 524, 250, 46)
     }
     // вкладка «Прицел»
     fn xstyle_rect(&self, i: usize) -> RECT {
@@ -605,23 +677,23 @@ impl App {
         self.cols(3, i, 260, 32)
     }
     fn ximg_rect(&self) -> RECT {
-        self.r(CX, 314, self.cw() - 198, 44)
+        self.r(self.cx(), 314, self.cw() - 198, 44)
     }
     fn xpick_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 190, 314, 190, 44)
+        self.r(self.cx() + self.cw() - 190, 314, 190, 44)
     }
     fn xprev_rect(&self) -> RECT {
-        self.r(CX, 384, 210, 130)
+        self.r(self.cx(), 384, 210, 130)
     }
     fn xcur_rect(&self) -> RECT {
-        self.r(CX + 226, 384, self.cw() - 226, 38)
+        self.r(self.cx() + 226, 384, self.cw() - 226, 38)
     }
     // вкладка «Умный подбор»
     fn smart_live_rect(&self) -> RECT {
         self.row(354, 22)
     }
     fn smart_apply_rect(&self) -> RECT {
-        self.r(CX, 410, 300, 46)
+        self.r(self.cx(), 410, 300, 46)
     }
     // страница Roblox
     fn rbx_prof_card(&self) -> RECT {
@@ -671,16 +743,79 @@ impl App {
         self.cols(2, i, 116, 38)
     }
     fn prog_rect(&self) -> RECT {
-        self.r(CX, 166, self.cw() - 118, 44)
+        self.r(self.cx(), 166, self.cw() - 118, 44)
     }
     fn pick_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 110, 166, 110, 44)
+        self.r(self.cx() + self.cw() - 110, 166, 110, 44)
     }
     fn hidcur_rect(&self) -> RECT {
         self.row(268, 22)
     }
-    fn ind_rect(&self) -> RECT {
-        self.row(352, 22)
+    fn ind_top_rect(&self) -> RECT {
+        self.r(self.lw - M - 30, 17, 30, 30)
+    }
+    fn side_collapse_rect(&self) -> RECT {
+        let side = 34;
+        self.r(self.sb() - side / 2, self.lh - 160, side, side) // круг на границе панели, как в референсе
+    }
+    // вкладка «Оружие»
+    fn wg_en_rect(&self) -> RECT {
+        self.row(112, 24)
+    }
+    fn wg_game_rect(&self) -> RECT {
+        self.row(140, 24)
+    }
+    fn wg_minus_rect(&self) -> RECT {
+        self.r(self.cx(), 208, 44, 44)
+    }
+    fn wg_count_rect(&self) -> RECT {
+        self.r(self.cx() + 56, 210, 44, 40)
+    }
+    fn wg_plus_rect(&self) -> RECT {
+        self.r(self.cx() + 112, 208, 44, 44)
+    }
+    fn wg_cell_rect(&self, i: usize) -> RECT {
+        let (row, col) = (i / 5, i % 5);
+        let gap = 10;
+        let w = (self.cw() - gap * 4) / 5;
+        self.r(self.cx() + col as i32 * (w + gap), 296 + row as i32 * (92 + 10), w, 92)
+    }
+    // вкладка «Безопасность»
+    fn sec_view_rect(&self, i: usize) -> RECT {
+        self.cols(2, i, 104, 30)
+    }
+    fn sec_scan_rect(&self) -> RECT {
+        self.r(self.cx(), 152, 214, 44)
+    }
+    fn sec_delall_rect(&self) -> RECT {
+        self.r(self.cx() + 224, 152, 236, 44)
+    }
+    fn sec_restore_rect(&self) -> RECT {
+        self.r(self.cx(), 226, 190, 30)
+    }
+    fn sec_purge_rect(&self) -> RECT {
+        self.r(self.cx() + 202, 226, 190, 30)
+    }
+    fn sec_threat_rect(&self, i: usize) -> RECT {
+        self.row(296 + i as i32 * 47, 43)
+    }
+    fn sec_row_del_rect(&self, i: usize) -> RECT {
+        self.r(self.cr() - 100, 296 + i as i32 * 47 + 8, 92, 27)
+    }
+    fn sec_up_rect(&self) -> RECT {
+        self.r(self.cr() - 66, 152, 28, 26)
+    }
+    fn sec_down_rect(&self) -> RECT {
+        self.r(self.cr() - 32, 152, 28, 26)
+    }
+    fn sec_app_rect(&self, i: usize) -> RECT {
+        self.row(182 + i as i32 * 42, 38)
+    }
+    fn sec_uninstall_rect(&self) -> RECT {
+        self.r(self.cx(), 600, 250, 40)
+    }
+    fn sec_refresh_rect(&self) -> RECT {
+        self.r(self.cx() + 262, 600, 160, 40)
     }
 
     fn items(&self) -> Vec<(u32, RECT)> {
@@ -825,21 +960,65 @@ impl App {
                     v.push((ZCROSS, self.zcross_rect()));
                 }
             }
+            TAB_WEAPONS => {
+                v.push((WG_EN, self.wg_en_rect()));
+                v.push((WG_GAME, self.wg_game_rect()));
+                v.push((WG_MINUS, self.wg_minus_rect()));
+                v.push((WG_PLUS, self.wg_plus_rect()));
+                let slots = self.settings.wheel_slots.clamp(weapons::SLOT_MIN, weapons::SLOT_MAX) as usize;
+                for i in 0..slots {
+                    v.push((WG_SLOT0 + i as u32, self.wg_cell_rect(i)));
+                }
+            }
+            TAB_SEC => {
+                for i in 0..2 {
+                    v.push((SEC_VIEW0 + i as u32, self.sec_view_rect(i)));
+                }
+                if self.sec_view == 0 {
+                    v.push((SEC_SCAN, self.sec_scan_rect()));
+                    if !self.sec_threats.is_empty() {
+                        v.push((SEC_DELALL, self.sec_delall_rect()));
+                    }
+                    v.push((SEC_RESTORE, self.sec_restore_rect()));
+                    v.push((SEC_PURGE, self.sec_purge_rect()));
+                    let show = self.sec_threats.len().min(6);
+                    for i in 0..show {
+                        v.push((SEC_DEL0 + i as u32, self.sec_row_del_rect(i)));
+                    }
+                } else {
+                    v.push((SEC_UP, self.sec_up_rect()));
+                    v.push((SEC_DOWN, self.sec_down_rect()));
+                    let start = self.sec_apps_scroll;
+                    let show = self.sec_apps.len().saturating_sub(start).min(9);
+                    for i in 0..show {
+                        v.push((SEC_APP0 + i as u32, self.sec_app_rect(i)));
+                    }
+                    if self.sec_apps_sel != usize::MAX && self.sec_apps_sel < self.sec_apps.len() {
+                        v.push((SEC_UNINSTALL, self.sec_uninstall_rect()));
+                    }
+                    v.push((SEC_REFRESH, self.sec_refresh_rect()));
+                }
+            }
             _ => {
                 for i in 0..2 {
                     v.push((WHERE0 + i as u32, self.where_rect(i)));
                 }
                 v.push((PICK, self.pick_rect()));
                 v.push((HIDCUR, self.hidcur_rect()));
-                v.push((IND, self.ind_rect()));
             }
         }
         v.push((START, self.start_rect()));
         v.push((THEME, self.theme_rect()));
+        v.push((INDTOP, self.ind_top_rect()));
+        v.push((SIDETAB, self.side_collapse_rect()));
         if self.rbx_card() {
-            v.push((RBXPROF, self.rbx_prof_rect()));
-            if self.rbx.in_game && self.rbx.place_id != 0 {
-                v.push((RBXGAME, self.rbx_game_rect()));
+            if self.side_compact {
+                v.push((RBXPROF, self.side_game_rect()));
+            } else {
+                v.push((RBXPROF, self.rbx_prof_rect()));
+                if self.rbx.in_game && self.rbx.place_id != 0 {
+                    v.push((RBXGAME, self.rbx_game_rect()));
+                }
             }
         }
         v
@@ -971,7 +1150,7 @@ impl App {
     unsafe fn on_click(&mut self, id: u32) {
         trace(&format!("click {id}"));
         match id {
-            TAB0..=9 => {
+            TAB0..=10 => {
                 self.tab = (id - TAB0) as u8;
                 if self.capturing {
                     self.stop_capture();
@@ -980,7 +1159,7 @@ impl App {
                 self.invalidate();
                 return;
             }
-            CHIP0..=15 => {
+            CHIP0..=25 => {
                 let v = CHIPS[(id - CHIP0) as usize];
                 SHARED.interval_ms.store(v, Relaxed);
                 self.set_edit_value(v);
@@ -992,12 +1171,266 @@ impl App {
                     self.start_capture();
                 }
             }
-            TRIG0..=32 => SHARED.trigger.store((id - TRIG0) as u8, Relaxed),
-            BTN0..=42 => SHARED.button.store((id - BTN0) as u8, Relaxed),
-            ACT0..=51 => SHARED.action.store((id - ACT0) as u8, Relaxed),
-            IND => {
+            TRIG0..=42 => SHARED.trigger.store((id - TRIG0) as u8, Relaxed),
+            BTN0..=52 => SHARED.button.store((id - BTN0) as u8, Relaxed),
+            ACT0..=61 => SHARED.action.store((id - ACT0) as u8, Relaxed),
+            BMEM => {
+                if self.settings.boost_mem {
+                    self.settings.boost_mem = false;
+                    self.save();
+                    self.boost_msg = "«Держать память чистой» выключено.".into();
+                    self.invalidate();
+                    return;
+                }
+                let title = "Выгружать фоновые программы из памяти?";
+                let why = "Когда игре не хватает памяти, она начинает спотыкаться";
+                let lines = vec![
+                    "Окно игры остаётся на переднем плане, а фоновые программы (браузер, лаунчеры, облако) Windows выгружает из оперативной памяти на диск.".to_string(),
+                    "Ничего не закрывается и не удаляется: когда ты вернёшься к программе, Windows подгрузит её обратно — просто на секунду дольше откроется.".to_string(),
+                    "Игра, Roblox, Discord/голос, античит и системные службы не трогаются.".to_string(),
+                    "Выгрузка делается при первом появлении игры — и больше не повторяется, пока ты не включишь галочку заново.".to_string(),
+                    "Сначала объяснение — потом «Да» или «Нет». Без «Да» программа ничего не делает.".to_string(),
+                ];
+                let lines_ref: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+                let ok = ask::confirm(self.hwnd, self.scale, &ask::Params { title, why, lines: &lines_ref, ok_label: "Включить", danger: false });
+                if ok {
+                    self.settings.boost_mem = true;
+                    self.save();
+                    let n = boost::trim_background(None);
+                    self.boost_msg = format!("✓ Выгрузил из памяти {n} фоновых программ. Игре стало просторнее.");
+                } else {
+                    self.boost_msg = "«Держать память чистой» осталось выключенным — ничего не тронуто.".into();
+                }
+                self.invalidate();
+            }
+            INDTOP => {
                 self.settings.indicator = !self.settings.indicator;
                 self.refresh_indicator();
+            }
+            // ---------- вкладка «Оружие» ----------
+            WG_EN => {
+                self.settings.wheel = !self.settings.wheel;
+                weapons::ENABLED.store(self.settings.wheel, Relaxed);
+                self.save();
+                if self.settings.wheel {
+                    weapons::SELECTED.store(0, Relaxed);
+                    weapons::GAME_ACTIVE.store(self.game_pid_foreground(), Relaxed);
+                }
+                self.hud.update(self.scale);
+                self.invalidate();
+            }
+            WG_GAME => {
+                self.settings.wheel_game_only = !self.settings.wheel_game_only;
+                weapons::ONLY_GAME.store(self.settings.wheel_game_only, Relaxed);
+                self.save();
+                self.hud.update(self.scale);
+                self.invalidate();
+            }
+            WG_MINUS => {
+                let cur = self.settings.wheel_slots.clamp(weapons::SLOT_MIN, weapons::SLOT_MAX);
+                self.settings.wheel_slots = cur.saturating_sub(1).max(weapons::SLOT_MIN);
+                weapons::SLOTS.store(self.settings.wheel_slots, Relaxed);
+                let sel = weapons::SELECTED.load(Relaxed);
+                if sel >= self.settings.wheel_slots {
+                    weapons::SELECTED.store(0, Relaxed);
+                }
+                self.save();
+                self.hud.update(self.scale);
+                self.invalidate();
+            }
+            WG_PLUS => {
+                let cur = self.settings.wheel_slots.clamp(weapons::SLOT_MIN, weapons::SLOT_MAX);
+                self.settings.wheel_slots = (cur + 1).min(weapons::SLOT_MAX);
+                weapons::SLOTS.store(self.settings.wheel_slots, Relaxed);
+                self.save();
+                self.hud.update(self.scale);
+                self.invalidate();
+            }
+            WG_SLOT0..=418 => {
+                let i = (id - WG_SLOT0) as usize;
+                if i < 9 {
+                    let cur = self.settings.wheel_icons[i] as usize;
+                    let next = (cur + 1) % weapons::WEAPON_COUNT;
+                    self.settings.wheel_icons[i] = next as u8;
+                    weapons::ICONS[i].store(next as u8, Relaxed);
+                    self.save();
+                    self.hud.update(self.scale);
+                    self.invalidate();
+                }
+            }
+            // ---------- вкладка «Безопасность» ----------
+            SEC_VIEW0 | SEC_VIEW1 => {
+                self.sec_view = (id - SEC_VIEW0) as u8;
+                self.sec_msg.clear();
+                if self.sec_view == 1 && !self.sec_apps_loaded {
+                    self.reload_apps();
+                }
+                self.invalidate();
+            }
+            SEC_SCAN => {
+                if self.sec_scanning {
+                    return;
+                }
+                self.sec_scanning = true;
+                self.sec_threats.clear();
+                self.sec_msg.clear();
+                let hwnd_ = self.hwnd;
+                std::thread::spawn(move || {
+                    let found = security::scan_all();
+                    let high = found.iter().filter(|t| t.high).count();
+                    if let Ok(mut g) = SCAN_RES.lock() {
+                        *g = found;
+                    }
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd_, WM_APP_SCAN, high, 0);
+                    }
+                });
+                self.invalidate();
+            }
+            SEC_DEL0..=437 => {
+                let i = (id - SEC_DEL0) as usize;
+                let show = self.sec_threats.len().min(6);
+                if i < show {
+                    let t = self.sec_threats[i].clone();
+                    if let security::Act::Info(advice) = &t.act {
+                        self.sec_msg = advice.clone();
+                        self.invalidate();
+                        return;
+                    }
+                    if self.ask_quarantine(&t) {
+                        match security::quarantine(&t) {
+                            Ok(msg) => {
+                                self.sec_msg = msg;
+                                self.sec_threats.remove(i);
+                            }
+                            Err(e) => self.sec_msg = format!("Не убралось: {e}"),
+                        }
+                        self.sec_quarantine_n = security::quarantine_count();
+                        self.invalidate();
+                    }
+                }
+            }
+            SEC_DELALL => {
+                let all = self.sec_threats.clone();
+                if all.is_empty() {
+                    return;
+                }
+                if self.ask_quarantine_all(&all) {
+                    let mut ok_n = 0;
+                    let mut fail: Vec<String> = Vec::new();
+                    for t in &all {
+                        match security::quarantine(t) {
+                            Ok(_) => ok_n += 1,
+                            Err(e) => fail.push(e),
+                        }
+                    }
+                    self.sec_threats.clear();
+                    self.sec_quarantine_n = security::quarantine_count();
+                    self.sec_msg = if fail.is_empty() {
+                        format!("✓ Убрал в карантин: {ok_n}")
+                    } else {
+                        format!("✓ Убрал: {ok_n} · не вышло: {}", fail.len())
+                    };
+                    self.invalidate();
+                }
+            }
+            SEC_RESTORE => {
+                if self.sec_quarantine_n == 0 {
+                    self.sec_msg = "Карантин пуст — возвращать нечего.".into();
+                    self.invalidate();
+                    return;
+                }
+                let n = self.sec_quarantine_n;
+                let title = format!("Вернуть из карантина {n} {}?", plural(n as u64, "файл", "файла", "файлов"));
+                let why = "Обратимость — страховка от ошибки программы";
+                let lines = vec![
+                    "Файлы вернутся туда, откуда были перемещены.".to_string(),
+                    "Если там действительно был майнер или вирус — он снова сможет запускаться.".to_string(),
+                    "Делай это, только если уверен, что находка — ложная тревога.".to_string(),
+                ];
+                let lines_ref: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+                let ok = ask::confirm(self.hwnd, self.scale, &ask::Params { title: &title, why, lines: &lines_ref, ok_label: "Вернуть", danger: true });
+                if ok {
+                    let (good, bad) = security::restore_all();
+                    self.sec_quarantine_n = security::quarantine_count();
+                    self.sec_msg = if bad == 0 {
+                        format!("✓ Вернул: {good}")
+                    } else {
+                        format!("Вернул: {good} · не вышло: {bad}")
+                    };
+                    self.invalidate();
+                }
+            }
+            SEC_PURGE => {
+                if self.sec_quarantine_n == 0 {
+                    self.sec_msg = "Карантин пуст.".into();
+                    self.invalidate();
+                    return;
+                }
+                let n = self.sec_quarantine_n;
+                let title = format!("Удалить {n} {} из карантина навсегда?", plural(n as u64, "файл", "файла", "файлов"));
+                let why = "Очистка освобождает место, но обратной дороги нет";
+                let lines = vec![
+                    "Файлы будут удалены безвозвратно (в корзину не попадут).".to_string(),
+                    "Если среди них окажется что-то важное — восстановить будет неоткуда.".to_string(),
+                ];
+                let lines_ref: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+                let ok = ask::confirm(self.hwnd, self.scale, &ask::Params { title: &title, why, lines: &lines_ref, ok_label: "Удалить навсегда", danger: true });
+                if ok {
+                    let n2 = security::purge();
+                    self.sec_quarantine_n = 0;
+                    self.sec_msg = format!("Карантин очищен: удалено {n2}");
+                    self.invalidate();
+                }
+            }
+            SEC_UP => {
+                self.sec_apps_scroll = self.sec_apps_scroll.saturating_sub(9);
+                self.invalidate();
+            }
+            SEC_DOWN => {
+                let max_start = self.sec_apps.len().saturating_sub(1);
+                self.sec_apps_scroll = (self.sec_apps_scroll + 9).min(max_start);
+                self.invalidate();
+            }
+            SEC_APP0..=458 => {
+                let vi = (id - SEC_APP0) as usize;
+                self.sec_apps_sel = self.sec_apps_scroll + vi;
+                self.invalidate();
+            }
+            SEC_REFRESH => {
+                self.reload_apps();
+                self.sec_msg = "✓ Список обновлён".into();
+                self.invalidate();
+            }
+            SEC_UNINSTALL => {
+                let i = self.sec_apps_sel;
+                if i >= self.sec_apps.len() {
+                    return;
+                }
+                let app_ = self.sec_apps[i].clone();
+                let title = format!("Удалить «{}»?", app_.name);
+                let why = "Программа не удаляет ничего молча";
+                let mut lines = vec![
+                    format!("Запустится официальный деинсталлятор «{}».", app_.name),
+                    if app_.quiet {
+                        "У неё есть тихий ключ — удаление пройдёт без окон.".to_string()
+                    } else {
+                        "Покажется окно мастера удаления — в нём можно нажать «Отмена».".to_string()
+                    },
+                ];
+                if !app_.publisher.is_empty() {
+                    lines.push(format!("Издатель: {}", app_.publisher));
+                }
+                lines.push("Откажешься — программа останется как есть.".to_string());
+                let lines_ref: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+                let ok = ask::confirm(self.hwnd, self.scale, &ask::Params { title: &title, why, lines: &lines_ref, ok_label: "Удалить", danger: true });
+                if ok {
+                    self.sec_msg = match security::uninstall_app(&app_) {
+                        Ok(()) => format!("✓ Удаление «{}» запущено", app_.name),
+                        Err(e) => format!("Не удалось: {e}"),
+                    };
+                    self.invalidate();
+                }
             }
             ZON => self.settings.zoom_on = !self.settings.zoom_on,
             ZMODE0..=82 => self.settings.zoom_mode = (id - ZMODE0) as u8,
@@ -1020,6 +1453,14 @@ impl App {
             THEME => {
                 self.settings.dark = !self.settings.dark;
                 self.apply_theme();
+            }
+            SIDETAB => {
+                self.side_compact = !self.side_compact;
+                self.settings.side_compact = self.side_compact;
+                self.save();
+                self.invalidate_texture();
+                self.update_size();
+                return;
             }
             RBXPROF | RBXGAME => {
                 // профиль и игра открываются прямо в окне (кнопка «в браузере» — там же)
@@ -1250,6 +1691,11 @@ impl App {
     }
 
     // ---------- тема ----------
+    fn invalidate_texture(&mut self) {
+        self.texture.clear();
+        self.tex_size = (0, 0);
+    }
+
     unsafe fn apply_theme(&mut self) {
         DARK.store(self.settings.dark, Relaxed);
         self.texture.clear();
@@ -1554,6 +2000,56 @@ impl App {
             "undo" => self.undo_all(),
             _ => {}
         }
+    }
+
+    /// Диалог: почему убираем в карантин именно этот файл. true — пользователь согласился.
+    unsafe fn ask_quarantine(&mut self, t: &security::Threat) -> bool {
+        let title = format!("«{}» — в карантин?", t.title);
+        let why = "Почему программа просит разрешение";
+        let mut lines: Vec<String> = vec![format!("Что нашёл: {}", t.where_)];
+        if !t.why.is_empty() {
+            lines.push(format!("Почему подозрительно: {}", t.why));
+        }
+        if t.pid != 0 {
+            lines.push(format!("Процесс с pid {} будет остановлен.", t.pid));
+        }
+        lines.push("Файл переместится в карантин — запуститься он не сможет.".to_string());
+        lines.push("Всё обратимо: кнопка «Вернуть всё из карантина» всегда здесь.".to_string());
+        let lines_ref: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        ask::confirm(
+            self.hwnd,
+            self.scale,
+            &ask::Params { title: &title, why, lines: &lines_ref, ok_label: "Убрать в карантин", danger: t.high },
+        )
+    }
+
+    /// Диалог: убрать всё найденное в карантин.
+    unsafe fn ask_quarantine_all(&mut self, all: &[security::Threat]) -> bool {
+        let high = all.iter().filter(|t| t.high).count();
+        let title = format!("В карантин — всё найденное ({} шт.)?", all.len());
+        let why = "Почему программа просит разрешение";
+        let lines: Vec<String> = vec![
+            format!("Среди находок высокой уверенности: {}.", high),
+            "Каждый файл будет перемещён в карантин: запуститься он не сможет.".to_string(),
+            "Правила автозагрузки и задания будут отключены/удалены.".to_string(),
+            "Всё обратимо: кнопка «Вернуть всё из карантина» всегда здесь.".to_string(),
+        ];
+        let lines_ref: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        ask::confirm(
+            self.hwnd,
+            self.scale,
+            &ask::Params { title: &title, why, lines: &lines_ref, ok_label: "Убрать всё", danger: high > 0 },
+        )
+    }
+
+    /// Перечитать список установленных программ (реестр), отсортировать по размеру.
+    fn reload_apps(&mut self) {
+        let mut apps = security::installed_apps();
+        apps.sort_by(|a, b| b.size_kb.cmp(&a.size_kb));
+        self.sec_apps = apps;
+        self.sec_apps_loaded = true;
+        self.sec_apps_scroll = 0;
+        self.sec_apps_sel = usize::MAX;
     }
 
     // ---------- безопасность: вернуть всё ----------
@@ -2144,14 +2640,42 @@ impl App {
             if became_roblox && self.settings.gpu_high {
                 self.apply_gpu();
             }
+            if became_game && self.settings.boost_mem {
+                let pid = self.game.pid;
+                let n = boost::trim_background(Some(pid));
+                self.boost_msg = format!("✓ Выгрузил из памяти {n} фоновых программ — игре просторнее.");
+            }
             if roblox_closed {
                 self.reapply_roblox_files();
             }
             self.refresh_rbx_live();
             self.invalidate();
         }
+        // оружие по колесу: «игра в фокусе» — значит можно переключать оружие
+        let active = self.game.pid != 0 && filter::allowed() && self.game_pid_foreground();
+        weapons::GAME_ACTIVE.store(active, Relaxed);
         self.game_hwnd = if self.game.pid != 0 { boost::main_window(self.game.pid) } else { null_mut() };
         self.run_boost();
+    }
+
+    /// Окно игры сейчас активно (а не наш автокликер и не рабочий стол).
+    fn game_pid_foreground(&self) -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            return false;
+        }
+        if fg == self.hwnd {
+            return false;
+        }
+        if self.game_hwnd != null_mut() {
+            return fg == self.game_hwnd;
+        }
+        if self.game.pid == 0 {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+        pid == self.game.pid
     }
 
     unsafe fn on_picked(&mut self) {
@@ -2222,7 +2746,8 @@ impl App {
         let (cw, ch) = (cr.right.max(1), cr.bottom.max(1));
 
         if self.texture.is_empty() || self.tex_size != (cw, ch) {
-            self.texture = paper_texture(cw, ch, self.s(HEADER), self.scale);
+            let panel = (self.s(8), self.s(10), self.s(self.sb() + 8), ch - self.s(10));
+            self.texture = background_texture(cw, ch, panel);
             self.tex_size = (cw, ch);
         }
 
@@ -2332,6 +2857,25 @@ impl App {
         if self.tab == TAB_GFX {
             self.draw_tex_images(px);
         }
+        if self.tab == TAB_WEAPONS {
+            // большой живой предпросмотр круга (такой же, как в игре слева внизу)
+            let slots = weapons::SLOTS.load(Relaxed).clamp(weapons::SLOT_MIN, weapons::SLOT_MAX);
+            let sel = weapons::SELECTED.load(Relaxed).min(slots - 1);
+            let mut icons = [0u8; 9];
+            for i in 0..9 {
+                icons[i] = weapons::ICONS[i].load(Relaxed).min((weapons::WEAPON_COUNT - 1) as u8);
+            }
+            let img = weapons::render(1.0, slots, sel, &icons);
+            px.image(&img, self.cr() - img.w, self.s(94), false);
+            // иконки в ячейках
+            for i in 0..slots as usize {
+                let r = self.wg_cell_rect(i);
+                let side = (r.bottom - r.top) - self.s(26);
+                let icon = weapons::render_icon(side, icons[i], i as u8 != sel);
+                let x = (r.left + r.right - icon.w) / 2;
+                px.image(&icon, x, r.top + self.s(6), false);
+            }
+        }
         if self.tab == TAB_XHAIR && self.settings.xh.style != 0 {
             let pr = self.xprev_rect();
             let img = xhair::render(&self.settings.xh, self.scale, self.xh_img.as_ref());
@@ -2365,51 +2909,246 @@ impl App {
         text(hdc, txt, &r, self.fonts.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
-    /// Боковая панель: вкладки-карточки, карточка игры, пунктир-разделитель.
+    /// Боковая панель: стеклянные кнопки-иконки (названия — плашкой при наведении),
+    /// карточка игры и круглая кнопка сворачивания на границе панели.
     unsafe fn draw_tabs(&self, hdc: HDC) {
         let f = &self.fonts;
+        let compact = self.side_compact;
+        let sb_px = self.s(self.sb());
         for (i, (name, cap)) in TAB_NAMES.iter().enumerate() {
             let r = self.tab_rect(i);
             let id = TAB0 + i as u32;
             let sel = self.tab as usize == i;
-            let (bg, border, fg, fg2) = if sel {
-                (SEL(), SEL(), SEL_TEXT(), SEL_SUB())
-            } else if self.hover == id {
-                (CARD_HOVER(), INK3(), INK(), INK2())
+            let hov = self.hover == id;
+            let fg = if sel { SEL_TEXT() } else { INK() };
+            if compact {
+                if sel {
+                    card(hdc, &r, SEL(), SEL(), 0);
+                    self.glow(&r, 9, GLOW(), 0.5);
+                } else if hov {
+                    card(hdc, &r, CARD_HOVER(), INK3(), 0);
+                } else {
+                    card(hdc, &r, CARD(), LINE(), 0);
+                }
+                let cx = (r.left + r.right) / 2;
+                let cy = (r.top + r.bottom) / 2;
+                self.tab_icon(hdc, i, cx, cy, self.s(15), fg);
             } else {
-                (CARD(), LINE(), INK(), INK2())
-            };
-            card(hdc, &r, bg, border, if sel { self.s(3) } else { self.s(2) });
-            if sel {
-                self.glow(&r, 14, GLOW(), if dark() { 0.38 } else { 0.22 });
-                // красная «закладка» слева
-                fill(hdc, &rect(r.left, r.top, r.left + self.s(5), r.bottom), RED);
-                let ar = rect(r.right - self.s(26), r.top, r.right - self.s(6), r.bottom);
-                text(hdc, "›", &ar, f.title, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                if sel {
+                    card(hdc, &r, SEL(), SEL(), 0);
+                    self.glow(&r, 12, GLOW(), 0.42);
+                } else if hov {
+                    card(hdc, &r, CARD_HOVER(), INK3(), 0);
+                } else {
+                    card(hdc, &r, CARD(), LINE(), 0);
+                }
+                let icx = r.left + self.s(17);
+                let icy = (r.top + r.bottom) / 2;
+                self.tab_icon(hdc, i, icx, icy, self.s(16), fg);
+                let t = rect(r.left + self.s(33), r.top, r.right - self.s(8), r.bottom);
+                text(hdc, name, &t, f.body_b, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
-            let pad = self.s(17);
-            let t1 = rect(r.left + pad, r.top + self.s(4), r.right - self.s(26), r.top + self.s(24));
-            text(hdc, name, &t1, f.body_b, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            let t2 = rect(r.left + pad, r.top + self.s(22), r.right - self.s(26), r.bottom - self.s(3));
-            text(hdc, cap, &t2, f.small, fg2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
 
         // карточка «какая игра запущена»
         let gr = self.side_game_rect();
         if self.rbx_card() {
-            self.draw_rbx_card(hdc, &gr);
+            if compact {
+                self.draw_rbx_avatar(hdc, &gr);
+            } else {
+                self.draw_rbx_card(hdc, &gr);
+            }
+        } else if compact {
+            let found = !self.game.name.is_empty();
+            let cy = (gr.top + gr.bottom) / 2;
+            disc(hdc, sb_px / 2, cy, self.s(6), if found { GREEN } else { LINE() }, if found { rgb(25, 80, 40) } else { INK3() });
         } else {
             self.draw_game_line(hdc, &gr);
         }
 
-        // пунктир между панелью и содержимым
-        let x = self.s(SB);
-        let step = self.s(4).max(3);
-        let mut y = self.s(HEADER + 22);
-        let y2 = self.s(self.lh - 48);
-        while y < y2 {
-            fill(hdc, &rect(x, y, x + 1, y + 1), INK3());
-            y += step;
+        // круглая кнопка сворачивания на правой границе панели, внизу (как в референсе)
+        let cr = self.side_collapse_rect();
+        let hov = self.hover == SIDETAB;
+        if hov {
+            card(hdc, &cr, SEL(), SEL(), 0);
+            self.glow(&cr, 10, GLOW(), 0.45);
+        } else {
+            card(hdc, &cr, CARD(), LINE(), 0);
+        }
+        let ccx = (cr.left + cr.right) / 2;
+        let ccy = (cr.top + cr.bottom) / 2;
+        let d = self.s(4);
+        let dir: i32 = if self.side_compact { -1 } else { 1 };
+        let pen = CreatePen(PS_SOLID, self.s(2).max(2), if hov { SEL_TEXT() } else { INK() });
+        let op = SelectObject(hdc, pen);
+        SetBkMode(hdc, TRANSPARENT as _);
+        let pts = [
+            POINT { x: ccx + dir * d, y: ccy - d },
+            POINT { x: ccx - dir * d, y: ccy },
+            POINT { x: ccx + dir * d, y: ccy + d },
+        ];
+        Polyline(hdc, pts.as_ptr(), 3);
+        SelectObject(hdc, op);
+        DeleteObject(pen);
+    }
+
+    /// Иконка вкладки (GDI), рисуется в квадрате size×size с центром (cx, cy).
+    unsafe fn tab_icon(&self, hdc: HDC, idx: usize, cx: i32, cy: i32, size: i32, color: u32) {
+        let u = |v: f32| (v * size as f32 / 20.0).round() as i32; // 20 — условная единица
+        let pen = CreatePen(PS_SOLID, self.s(2).max(2), color);
+        let op = SelectObject(hdc, pen);
+        let brush_null = GetStockObject(NULL_BRUSH);
+        let ob = SelectObject(hdc, brush_null);
+        SetBkMode(hdc, TRANSPARENT as _);
+        let seg = |x1: i32, y1: i32, x2: i32, y2: i32| {
+            MoveToEx(hdc, cx + x1, cy + y1, null_mut());
+            LineTo(hdc, cx + x2, cy + y2);
+        };
+        let ring = |r: i32| {
+            Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+        };
+        match idx {
+            0 => {
+                // мышь: скруглённый корпус + разделитель колёс
+                RoundRect(hdc, cx - u(6), cy - u(9), cx + u(6) + 1, cy + u(9) + 1, u(9), u(9));
+                seg(0, -u(9), 0, -u(2));
+                seg(-u(6), -u(2), u(6), -u(2));
+            }
+            1 => {
+                // лупа
+                Ellipse(hdc, cx - u(8), cy - u(8), cx + u(2), cy + u(2));
+                seg(u(1), u(1), u(9), u(9));
+            }
+            2 => {
+                // мишень / «где»
+                ring(u(8));
+                ring(u(4));
+                let b = CreateSolidBrush(color);
+                let ob2 = SelectObject(hdc, b);
+                Ellipse(hdc, cx - u(1), cy - u(1), cx + u(2), cy + u(2));
+                SelectObject(hdc, ob2);
+                DeleteObject(b);
+            }
+            3 => {
+                // картинка: рамка, гора, солнце
+                Rectangle(hdc, cx - u(9), cy - u(7), cx + u(9) + 1, cy + u(7) + 1);
+                let pts = [
+                    POINT { x: cx - u(9), y: cy + u(3) },
+                    POINT { x: cx - u(2), y: cy - u(3) },
+                    POINT { x: cx + u(2), y: cy + u(1) },
+                    POINT { x: cx + u(5), y: cy - u(2) },
+                    POINT { x: cx + u(9), y: cy + u(3) },
+                ];
+                Polyline(hdc, pts.as_ptr(), 5);
+                let b = CreateSolidBrush(color);
+                let ob2 = SelectObject(hdc, b);
+                Ellipse(hdc, cx + u(3), cy - u(5), cx + u(6), cy - u(2));
+                SelectObject(hdc, ob2);
+                DeleteObject(b);
+            }
+            4 => {
+                // спидометр «FPS»
+                let r = u(8);
+                Arc(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1, cx + r, cy, cx - r, cy);
+                seg(0, 0, u(4), -u(5));
+                let b = CreateSolidBrush(color);
+                let ob2 = SelectObject(hdc, b);
+                Ellipse(hdc, cx - u(1), cy - u(1), cx + u(2), cy + u(2));
+                SelectObject(hdc, ob2);
+                DeleteObject(b);
+            }
+            5 => {
+                // прицел: круг и риски
+                ring(u(7));
+                seg(0, -u(10), 0, -u(4));
+                seg(0, u(4), 0, u(10));
+                seg(-u(10), 0, -u(4), 0);
+                seg(u(4), 0, u(10), 0);
+            }
+            6 => {
+                // «умная» искра (4-конечная звезда)
+                let pts = [
+                    POINT { x: cx, y: cy - u(10) },
+                    POINT { x: cx + u(2), y: cy - u(2) },
+                    POINT { x: cx + u(10), y: cy },
+                    POINT { x: cx + u(2), y: cy + u(2) },
+                    POINT { x: cx, y: cy + u(10) },
+                    POINT { x: cx - u(2), y: cy + u(2) },
+                    POINT { x: cx - u(10), y: cy },
+                    POINT { x: cx - u(2), y: cy - u(2) },
+                ];
+                let b = CreateSolidBrush(color);
+                let ob2 = SelectObject(hdc, b);
+                Polygon(hdc, pts.as_ptr(), 8);
+                SelectObject(hdc, ob2);
+                DeleteObject(b);
+            }
+            7 => {
+                // робот «ИИ»
+                RoundRect(hdc, cx - u(7), cy - u(6), cx + u(7) + 1, cy + u(7) + 1, u(4), u(4));
+                seg(0, -u(10), 0, -u(6));
+                let b = CreateSolidBrush(color);
+                let ob2 = SelectObject(hdc, b);
+                Ellipse(hdc, cx - u(1), cy - u(12), cx + u(2), cy - u(9));
+                Ellipse(hdc, cx - u(4), cy - u(1) , cx - u(1), cy + u(2));
+                Ellipse(hdc, cx + u(2), cy - u(1), cx + u(5), cy + u(2));
+                SelectObject(hdc, ob2);
+                DeleteObject(b);
+            }
+            8 => {
+                // пистолет (силуэт)
+                let pts = [
+                    POINT { x: cx - u(9), y: cy - u(4) },
+                    POINT { x: cx + u(9), y: cy - u(4) },
+                    POINT { x: cx + u(9), y: cy - u(1) },
+                    POINT { x: cx + u(1), y: cy - u(1) },
+                    POINT { x: cx,        y: cy + u(9) },
+                    POINT { x: cx - u(4), y: cy + u(9) },
+                    POINT { x: cx - u(3), y: cy - u(1) },
+                    POINT { x: cx - u(9), y: cy - u(1) },
+                ];
+                let b = CreateSolidBrush(color);
+                let ob2 = SelectObject(hdc, b);
+                Polygon(hdc, pts.as_ptr(), 8);
+                SelectObject(hdc, ob2);
+                DeleteObject(b);
+            }
+            9 => {
+                // щит «безопасность»
+                let pts = [
+                    POINT { x: cx, y: cy - u(9) },
+                    POINT { x: cx + u(8), y: cy - u(6) },
+                    POINT { x: cx + u(8), y: cy + u(1) },
+                    POINT { x: cx, y: cy + u(10) },
+                    POINT { x: cx - u(8), y: cy + u(1) },
+                    POINT { x: cx - u(8), y: cy - u(6) },
+                ];
+                Polygon(hdc, pts.as_ptr(), 6);
+                let pts2 = [
+                    POINT { x: cx - u(4), y: cy },
+                    POINT { x: cx - u(1), y: cy + u(4) },
+                    POINT { x: cx + u(5), y: cy - u(4) },
+                ];
+                Polyline(hdc, pts2.as_ptr(), 3);
+            }
+            _ => {}
+        }
+        SelectObject(hdc, op);
+        SelectObject(hdc, ob);
+        DeleteObject(pen);
+    }
+
+    /// Аватарка Roblox кружком (компактный режим боковой панели).
+    unsafe fn draw_rbx_avatar(&self, hdc: HDC, gr: &RECT) {
+        let i = &self.rbx;
+        let cx = (gr.left + gr.right) / 2;
+        let cy = (gr.top + gr.bottom) / 2;
+        let rad = (gr.right - gr.left) / 2 - self.s(1);
+        disc(hdc, cx, cy, rad + self.s(1), CARD_HOVER(), if i.in_game { GREEN } else { LINE() });
+        if self.avatar_px.is_none() {
+            let ch: String = i.display.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "R".into());
+            let r = rect(cx - rad, cy - rad, cx + rad, cy + rad);
+            text(hdc, &ch, &r, self.fonts.body_b, INK2(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
     }
 
@@ -2687,20 +3426,16 @@ impl App {
             48,
         );
 
-        // кружок-индикатор
-        let ir = self.ind_rect();
-        self.checkbox(hdc, IND, &ir, "Кружок в правом нижнем углу экрана", self.settings.indicator);
-        let tw = text_width(hdc, "Кружок в правом нижнем углу экрана", f.body);
-        let cy = (ir.top + ir.bottom) / 2;
-        let x0 = ir.left + self.s(28) + tw + self.s(12);
-        if x0 + self.s(30) < ir.right {
-            disc(hdc, x0 + self.s(5), cy, self.s(5), RED, rgb(120, 30, 20));
-            disc(hdc, x0 + self.s(20), cy, self.s(5), GREEN, rgb(25, 80, 40));
-        }
+        self.note(
+            hdc,
+            "Кружок индикатора — в правом нижнем углу экрана. Включается и выключается кнопкой в шапке окна (рядом с темой). ",
+            352,
+            24,
+        );
         self.note(
             hdc,
             "Кружок жёлтый — включено, но сейчас пауза (не та программа или виден курсор). В окне автокликера клики и зум не работают никогда.",
-            386,
+            380,
             50,
         );
     }
@@ -2984,7 +3719,7 @@ impl App {
             "Как «Esc → Настройки → Частота кадров» в самом Roblox: до {} FPS вместо 60. Ставится, пока Roblox закрыт.",
             self.fps_cap_value()
         );
-        let rows: [(u32, &str, bool, &str); 9] = [
+        let rows: [(u32, &str, bool, &str); 10] = [
             (BPRIO, "Высокий приоритет игре", s.boost_prio, "Процессор — игре в первую очередь, пока её окно активно."),
             (
                 BBG,
@@ -3028,6 +3763,12 @@ impl App {
                 "Сворачивать автокликер, когда запускается игра",
                 s.boost_min,
                 "Свёрнутое окно не рисуется — ноль нагрузки. Клавиша, клики и зум работают.",
+            ),
+            (
+                BMEM,
+                "Держать память чистой (выгружать фоновые программы)",
+                s.boost_mem,
+                "Перед включением спросит разрешение с объяснением. Ничего не закрывает — Windows подгружает обратно сама.",
             ),
         ];
         for (i, (id, t, on, n)) in rows.iter().enumerate() {
@@ -3594,6 +4335,214 @@ impl App {
         );
     }
 
+    /// Вкладка «Оружие»: колесо мыши переключает оружие (в игре нажимается цифра 1..N).
+    unsafe fn draw_weapons(&self, hdc: HDC) {
+        let f = &self.fonts;
+        self.label(hdc, "ОРУЖИЕ НА КОЛЁСИКЕ МЫШИ", 96);
+        self.checkbox(hdc, WG_EN, &self.wg_en_rect(), "Переключать оружие колесиком (в игру уходит «1»…«9»)", self.settings.wheel);
+        self.checkbox(hdc, WG_GAME, &self.wg_game_rect(), "Только когда играешь — вне игры колесо работает как обычно", self.settings.wheel_game_only);
+
+        self.label(hdc, "СКОЛЬКО ЯЧЕЕК В КРУГЕ (2–9)", 190);
+        self.option(hdc, WG_MINUS, &self.wg_minus_rect(), "−", false, f.title);
+        let slots = self.settings.wheel_slots.clamp(weapons::SLOT_MIN, weapons::SLOT_MAX);
+        let cr_ = self.wg_count_rect();
+        text(hdc, &slots.to_string(), &cr_, f.key, INK(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        self.option(hdc, WG_PLUS, &self.wg_plus_rect(), "+", false, f.title);
+        let hint = rect(self.cl() + self.s(180), self.s(200), self.cr() - self.s(215), self.s(262));
+        text(
+            hdc,
+            "Колесо вверх — выбор левее по кругу, вниз — правее. Круг висит слева внизу экрана и не мешает: сквозь него видно игру и можно кликать насквозь.",
+            &hint,
+            f.small,
+            INK2(),
+            DT_LEFT | DT_WORDBREAK | DT_VCENTER,
+        );
+
+        self.label(hdc, "ЧТО В ЯЧЕЙКАХ · НАЖМИ НА ЯЧЕЙКУ, ЧТОБЫ СМЕНИТЬ ОРУЖИЕ", 272);
+        let slot_n = slots as usize;
+        let sel = weapons::SELECTED.load(Relaxed).min(slots - 1) as usize;
+        for i in 0..slot_n {
+            let r = self.wg_cell_rect(i);
+            let hov = self.hover == WG_SLOT0 + i as u32;
+            let cur = self.settings.wheel_icons[i].min((weapons::WEAPON_COUNT - 1) as u8) as usize;
+            let (bg, border, sh) = if i == sel {
+                (SEL(), SEL(), self.s(2))
+            } else if hov {
+                (CARD_HOVER(), INK3(), self.s(2))
+            } else {
+                (CARD(), LINE(), self.s(2))
+            };
+            card(hdc, &r, bg, border, sh);
+            let fg = if i == sel { SEL_TEXT() } else { INK() };
+            if i == sel {
+                self.glow(&r, 10, GLOW(), 0.35);
+            }
+            // клавиша-цифра в углу
+            let kb = self.s(20);
+            let kr = rect(r.left + self.s(7), r.top + self.s(7), r.left + self.s(7) + kb, r.top + self.s(7) + kb);
+            card(hdc, &kr, if i == sel { rgb(0xB0, 0x2E, 0x66) } else { CARD_HOVER() }, border, 0);
+            text(hdc, &(i + 1).to_string(), &kr, f.small, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            // название оружия снизу
+            let nr = rect(r.left + self.s(4), r.bottom - self.s(19), r.right - self.s(4), r.bottom - self.s(3));
+            text(hdc, weapons::WEAPONS[cur], &nr, f.small, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        // пустые ячейки — пунктиром (только в тех рядах, где есть живые)
+        for i in slot_n..9 {
+            let row = i / 5;
+            if slot_n <= row * 5 {
+                continue;
+            }
+            let r = self.wg_cell_rect(i);
+            dashed(hdc, &r, LINE());
+            text(hdc, "—", &r, f.title, INK3(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        let note = self.row(512, 40);
+        dashed(hdc, &note, LINE());
+        text(
+            hdc,
+            "В игру ничего не внедряется: колесико просто нажимает цифру — как палец. Работает в любой игре, где оружие и предметы переключаются клавишами 1..9 (почти все шутеры Roblox). Античит это не злит — это те же нажатия клавиш, что и твои собственные.",
+            &rect(note.left + self.s(12), note.top, note.right - self.s(12), note.bottom),
+            f.small,
+            INK2(),
+            DT_LEFT | DT_WORDBREAK | DT_VCENTER,
+        );
+    }
+
+    /// Вкладка «Безопасность»: проверка на вирусы и майнеры, карантин, удаление программ.
+    unsafe fn draw_security(&self, hdc: HDC) {
+        let f = &self.fonts;
+        self.label(hdc, "ЗАЩИТА ОТ ВИРУСОВ И МАЙНЕРОВ", 96);
+        for (i, t) in ["Проверка", "Какие программы"].iter().enumerate() {
+            self.option(hdc, SEC_VIEW0 + i as u32, &self.sec_view_rect(i), t, self.sec_view as usize == i, f.body_b);
+        }
+        if self.sec_view == 0 {
+            let scanning = self.sec_scanning;
+            let sr = self.sec_scan_rect();
+            self.action_btn(hdc, SEC_SCAN, &sr, if scanning { "Проверяю…" } else { "▶ Начать проверку" }, !scanning);
+            if !self.sec_threats.is_empty() {
+                let dal = self.sec_delall_rect();
+                self.action_btn(hdc, SEC_DELALL, &dal, &format!("В карантин всё ({})", self.sec_threats.len()), true);
+            }
+            let qn = self.sec_quarantine_n as u64;
+            let qt = rect(self.cl(), self.s(206), self.cr(), self.s(226));
+            let qtxt = if qn == 0 {
+                "Карантин пуст.".to_string()
+            } else {
+                format!("В карантине: {qn} {}", plural(qn, "файл", "файла", "файлов"))
+            };
+            text(hdc, &qtxt, &qt, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            self.option(hdc, SEC_RESTORE, &self.sec_restore_rect(), "Вернуть всё из карантина", false, f.small);
+            self.option(hdc, SEC_PURGE, &self.sec_purge_rect(), "Очистить карантин навсегда", false, f.small);
+
+            if self.sec_threats.is_empty() {
+                if self.sec_msg.is_empty() {
+                    let r = rect(self.cl(), self.s(292), self.cr(), self.s(420));
+                    text(
+                        hdc,
+                        "Программа смотрит на: процессы и их нагрузку на CPU (майнеры грузят его почти полностью), автозагрузку (реестр и папка «Автозагрузка»), задания планировщика, службы Windows, сетевые соединения майнеров (stratum-протоколы, типичные порты).\n\nНичего подозрительного — ничего не трогает и никуда не лезет. Перед любым удалением спросит разрешение — сначала объяснит, зачем и что произойдёт.",
+                        &r,
+                        f.body,
+                        INK2(),
+                        DT_LEFT | DT_WORDBREAK | DT_TOP,
+                    );
+                } else {
+                    let r = rect(self.cl(), self.s(300), self.cr(), self.s(340));
+                    let c = if self.sec_msg.starts_with('✓') { GREEN } else { INK2() };
+                    text(hdc, &self.sec_msg, &r, f.body, c, DT_LEFT | DT_WORDBREAK | DT_TOP);
+                }
+            } else {
+                self.label(hdc, "НАШЛОСЬ · «КАРАНТИН» УБИРАЕТ В КАРАНТИН", 272);
+                let show = self.sec_threats.len().min(6);
+                for i in 0..show {
+                    let t = &self.sec_threats[i];
+                    let r = self.sec_threat_rect(i);
+                    card(hdc, &r, if t.high { rgb(64, 30, 44) } else { CARD() }, if t.high { RED } else { LINE() }, self.s(2));
+                    let bar = rect(r.left, r.top + self.s(4), r.left + self.s(4), r.bottom - self.s(4));
+                    fill(hdc, &bar, if t.high { RED } else { AMBER });
+                    let tx = r.left + self.s(12);
+                    let txr = self.sec_row_del_rect(i);
+                    let title_r = rect(tx, r.top + self.s(2), txr.left - self.s(8), r.top + self.s(18));
+                    let path_r = rect(tx, r.top + self.s(18), txr.left - self.s(8), r.top + self.s(31));
+                    let why_r = rect(tx, r.top + self.s(30), txr.left - self.s(8), r.bottom - self.s(2));
+                    let title_col = if t.high { rgb(255, 170, 180) } else { INK() };
+                    text(hdc, &t.title, &title_r, f.body_b, title_col, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    text(hdc, &t.where_, &path_r, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+                    text(hdc, &t.why, &why_r, f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    let btn = match &t.act {
+                        security::Act::Info(_) => "Совет",
+                        _ => "Карантин",
+                    };
+                    self.option(hdc, SEC_DEL0 + i as u32, &txr, btn, false, f.small);
+                }
+                if self.sec_threats.len() > show {
+                    let r = rect(self.cl(), self.s(296 + 6 * 47), self.cr(), self.s(296 + 6 * 47 + 18));
+                    text(hdc, &format!("… и ещё {} — после «В карантин всё» всё исчезнет из списка.", self.sec_threats.len() - show), &r, f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                }
+                if !self.sec_msg.is_empty() {
+                    let r = rect(self.cl(), self.s(600), self.cr(), self.s(626));
+                    let c = if self.sec_msg.starts_with('✓') { GREEN } else { INK2() };
+                    text(hdc, &self.sec_msg, &r, f.small, c, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                }
+            }
+        } else {
+            // ---- список установленных программ ----
+            let n = self.sec_apps.len() as u64;
+            let head = rect(self.cl(), self.s(148), self.cr() - self.s(70), self.s(176));
+            let htxt = if n == 0 {
+                "Список пуст или ещё загружается…".to_string()
+            } else {
+                format!("Установлено: {n} {} · сверху самые большие", plural(n, "программа", "программы", "программ"))
+            };
+            text(hdc, &htxt, &head, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            self.option(hdc, SEC_UP, &self.sec_up_rect(), "▲", false, f.small);
+            self.option(hdc, SEC_DOWN, &self.sec_down_rect(), "▼", false, f.small);
+            if self.sec_apps.is_empty() && !self.sec_apps_loaded {
+                let r = rect(self.cl(), self.s(250), self.cr(), self.s(300));
+                text(hdc, "Читаю реестр…", &r, f.body, INK2(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            let start = self.sec_apps_scroll;
+            let show = self.sec_apps.len().saturating_sub(start).min(9);
+            for vi in 0..show {
+                let ai = start + vi;
+                let app_ = &self.sec_apps[ai];
+                let r = self.sec_app_rect(vi);
+                let selected = self.sec_apps_sel == ai;
+                let hov = self.hover == SEC_APP0 + vi as u32;
+                let (bg, border) = if selected { (SEL(), SEL()) } else if hov { (CARD_HOVER(), INK3()) } else { (CARD(), LINE()) };
+                card(hdc, &r, bg, border, self.s(2));
+                let fg = if selected { SEL_TEXT() } else { INK() };
+                let fg2 = if selected { SEL_SUB() } else { INK2() };
+                let tr = rect(r.left + self.s(12), r.top + self.s(3), r.right - self.s(90), r.top + self.s(20));
+                let sr = rect(r.left + self.s(12), r.top + self.s(20), r.right - self.s(90), r.bottom - self.s(2));
+                let zr = rect(r.right - self.s(86), r.top, r.right - self.s(12), r.bottom);
+                text(hdc, &app_.name, &tr, f.body_b, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                let pub_ = if app_.publisher.is_empty() { app_.version.clone() } else { app_.publisher.clone() };
+                text(hdc, &pub_, &sr, f.small, fg2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                let sz = if app_.size_kb > 0 { security::human_size(app_.size_kb) } else { "—".to_string() };
+                text(hdc, &sz, &zr, f.body_b, fg, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            }
+            let note = rect(self.cl(), self.s(566), self.cr(), self.s(592));
+            text(
+                hdc,
+                "Удаляется штатным деинсталлятором программы — как через «Параметры → Приложения». Сначала спросит разрешение.",
+                &note,
+                f.small,
+                INK2(),
+                DT_LEFT | DT_WORDBREAK | DT_VCENTER,
+            );
+            let has_sel = self.sec_apps_sel != usize::MAX && self.sec_apps_sel < self.sec_apps.len();
+            let un = &if has_sel { format!("Удалить «{}»", self.sec_apps[self.sec_apps_sel].name) } else { "Выбери программу выше".to_string() };
+            let ur = self.sec_uninstall_rect();
+            self.action_btn(hdc, SEC_UNINSTALL, &ur, un, has_sel);
+            self.option(hdc, SEC_REFRESH, &self.sec_refresh_rect(), "Обновить список", false, f.small);
+            if !self.sec_msg.is_empty() {
+                let r = rect(self.cl(), self.s(546), self.cr(), self.s(566));
+                let c = if self.sec_msg.starts_with('✓') { GREEN } else if self.sec_msg.starts_with("Не ") { RED } else { INK2() };
+                text(hdc, &self.sec_msg, &r, f.small, c, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+        }
+    }
+
     unsafe fn draw_xhair(&self, hdc: HDC) {
         let f = &self.fonts;
         let x = &self.settings.xh;
@@ -3680,13 +4629,13 @@ impl App {
         let trig = SHARED.trigger.load(Relaxed);
         let lmb = trig == TRIGGER_LMB;
 
-        // ----- шапка (картон) -----
-        text(hdc, "Автокликер", &self.r(M, 12, 300, 36), f.title, KRAFT_INK(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        // ----- шапка -----
+        text(hdc, "Автокликер", &self.r(M, 10, 320, 36), f.title, KRAFT_INK(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         if self.game.name.is_empty() {
             text(
                 hdc,
-                "кликает за тебя · бумажная версия",
-                &self.r(M + 1, 45, 400, 18),
+                "кликает за тебя · для Roblox и других игр",
+                &self.r(M + 1, 44, 420, 16),
                 f.sub,
                 KRAFT_SUB(),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -3702,13 +4651,13 @@ impl App {
             text(
                 hdc,
                 &gname,
-                &self.r(M + 16, 45, 400, 18),
+                &self.r(M + 16, 44, 460, 16),
                 f.sub,
                 KRAFT_INK(),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
             );
         }
-        let st = self.r(self.lw - M - 78, 20, 78, 30);
+        let st = self.r(self.lw - M - 30 - 8 - 112 - 10 - 78, 20, 78, 30);
         let sc = if on { RED } else { GREEN };
         frame(hdc, &st, sc, self.s(2).max(2));
         let inner = rect(st.left + self.s(4), st.top + self.s(4), st.right - self.s(4), st.bottom - self.s(4));
@@ -3747,6 +4696,21 @@ impl App {
         let tt = rect(tr.left + self.s(32), tr.top, tr.right - self.s(6), tr.bottom);
         text(hdc, if dk { "Светлая" } else { "Тёмная" }, &tt, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
+        // кружок-индикатор: вкл/выкл «лампочку» в правом нижнем углу экрана
+        let ir = self.ind_top_rect();
+        let ih = self.hover == INDTOP;
+        card(hdc, &ir, if ih { CARD_HOVER() } else { CARD() }, if ih { INK2() } else { LINE() }, self.s(2));
+        if self.settings.indicator {
+            self.glow(&ir, 9, GLOW(), 0.3);
+        }
+        let icx = (ir.left + ir.right) / 2;
+        let icy = (ir.top + ir.bottom) / 2;
+        let ind_on = self.settings.indicator;
+        disc(hdc, icx, icy, self.s(7), if ind_on { RED } else { INK3() }, if ind_on { rgb(120, 30, 20) } else { LINE() });
+        if ind_on {
+            disc(hdc, icx - self.s(2), icy - self.s(2), self.s(2), rgb(255, 150, 140), rgb(255, 150, 140));
+        }
+
         self.draw_tabs(hdc);
         match self.tab {
             TAB_CLICKER => self.draw_clicker(hdc, &hk),
@@ -3758,6 +4722,8 @@ impl App {
             TAB_SMART => self.draw_smart(hdc),
             TAB_AI => self.draw_ai(hdc),
             TAB_RBX => self.draw_rbx_page(hdc),
+            TAB_WEAPONS => self.draw_weapons(hdc),
+            TAB_SEC => self.draw_security(hdc),
             _ => self.draw_where(hdc),
         }
 
@@ -3770,19 +4736,41 @@ impl App {
             (false, false) => SEL(),
             (false, true) => SEL_HOVER(),
         };
-        self.glow(&sr, 18, if on { RED } else { GLOW() }, if on { 0.42 } else if dark() { 0.3 } else { 0.14 });
-        fill(hdc, &rect(sr.left + self.s(3), sr.top + self.s(3), sr.right + self.s(3), sr.bottom + self.s(3)), SHADOW());
-        fill(hdc, &sr, col);
-        let inner = rect(sr.left + self.s(5), sr.top + self.s(5), sr.right - self.s(5), sr.bottom - self.s(5));
-        dashed(hdc, &inner, if on { rgb(236, 160, 148) } else if dark() { rgb(150, 112, 56) } else { rgb(150, 140, 122) });
-        let big = match (lmb, on) {
-            (true, false) => "ВКЛЮЧИТЬ",
-            (true, true) => "ВЫКЛЮЧИТЬ",
-            (false, false) => "СТАРТ",
-            (false, true) => "СТОП",
-        };
-        let bfg = if on { rgb(250, 244, 232) } else { SEL_TEXT() };
-        text_caps(hdc, big, &sr, f.big, bfg, self.s(3));
+        if self.side_compact {
+            // круглая кнопка питания
+            let ccx = (sr.left + sr.right) / 2;
+            let ccy = (sr.top + sr.bottom) / 2;
+            let rad = (sr.right - sr.left) / 2;
+            self.glow(&sr, 16, if on { RED } else { GLOW() }, if on { 0.45 } else { 0.3 });
+            disc(hdc, ccx, ccy, rad, col, col);
+            let ir2 = rad * 2 / 5;
+            let pen = CreatePen(PS_SOLID, self.s(3).max(2), rgb(255, 255, 255));
+            let op = SelectObject(hdc, pen);
+            let brush_null = GetStockObject(NULL_BRUSH);
+            let ob = SelectObject(hdc, brush_null);
+            SetBkMode(hdc, TRANSPARENT as _);
+            // дуга питания: почти полный круг с разрывом сверху
+            Arc(hdc, ccx - ir2, ccy - ir2, ccx + ir2 + 1, ccy + ir2 + 1, ccx + ir2, ccy, ccx - ir2, ccy);
+            MoveToEx(hdc, ccx, ccy - rad / 3, null_mut());
+            LineTo(hdc, ccx, ccy + ir2 / 2);
+            SelectObject(hdc, op);
+            SelectObject(hdc, ob);
+            DeleteObject(pen);
+        } else {
+            self.glow(&sr, 18, if on { RED } else { GLOW() }, if on { 0.42 } else if dark() { 0.3 } else { 0.14 });
+            fill(hdc, &rect(sr.left + self.s(3), sr.top + self.s(3), sr.right + self.s(3), sr.bottom + self.s(3)), SHADOW());
+            fill(hdc, &sr, col);
+            let inner = rect(sr.left + self.s(5), sr.top + self.s(5), sr.right - self.s(5), sr.bottom - self.s(5));
+            dashed(hdc, &inner, if on { rgb(236, 160, 148) } else if dark() { rgb(220, 200, 255) } else { rgb(240, 224, 255) });
+            let big = match (lmb, on) {
+                (true, false) => "ВКЛЮЧИТЬ",
+                (true, true) => "ВЫКЛЮЧИТЬ",
+                (false, false) => "СТАРТ",
+                (false, true) => "СТОП",
+            };
+            let bfg = rgb(255, 255, 255);
+            text_caps(hdc, big, &sr, f.big, bfg, self.s(3));
+        }
         let hint2 = if lmb {
             if self.settings.zoom_on {
                 format!("{hk} — вкл/выкл · держи ЛКМ — клики, ПКМ — зум")
@@ -3794,14 +4782,20 @@ impl App {
         } else {
             format!("или {hk} — в любой программе, даже свёрнутой")
         };
-        let hr = rect(sr.left, sr.bottom + self.s(6), sr.right, sr.bottom + self.s(44));
-        text(hdc, &hint2, &hr, f.small, INK2(), DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+        if !self.side_compact {
+            let hr = rect(sr.left, sr.bottom + self.s(5), sr.right, sr.bottom + self.s(24));
+            text(hdc, &hint2, &hr, f.small, KRAFT_SUB(), DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+        }
 
         // ----- подвал -----
-        let ly = self.s(self.lh - 42);
-        hline_dotted(hdc, self.s(M), cw - self.s(M), ly, INK3(), self.s(4).max(3));
-        let fy = self.s(self.lh - 36);
-        let fh = self.s(26);
+        let ly = self.s(self.lh - 40);
+        hline_dotted(hdc, self.s(M), cw - self.s(M), ly, LINE(), self.s(4).max(3));
+        let fy = self.s(self.lh - 33);
+        let fh = self.s(24);
+        if self.side_compact {
+            disc(hdc, self.s(self.sb()) / 2, fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2());
+            return;
+        }
         disc(hdc, self.s(M) + self.s(6), fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2());
         let only = filter::ONLY_TARGET.load(Relaxed) && !filter::target().is_empty();
         let status = if on && !clicking() {
@@ -3835,6 +4829,22 @@ impl App {
         text(hdc, &status, &sr2, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         let vr = rect(cw - self.s(M) - self.s(80), fy, cw - self.s(M), fy + fh);
         text(hdc, &format!("v{VERSION}"), &vr, f.small, INK3(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+        // всплывающая подсказка вкладки — поверх всего (см. draw_tabs)
+        if (TAB0..TAB0 + TAB_NAMES.len() as u32).contains(&self.hover) {
+            let i = (self.hover - TAB0) as usize;
+            let (name, cap) = &TAB_NAMES[i];
+            let label = if self.side_compact { format!("{name} — {cap}") } else { cap.to_string() };
+            let tw = text_width(hdc, &label, f.small) + self.s(16);
+            let hh = self.s(24);
+            let tr = self.tab_rect(i);
+            let x = self.s(self.sb()) + self.s(8);
+            let y = ((tr.top + tr.bottom) / 2 - hh / 2).max(self.s(6));
+            let r2 = rect(x, y, x + tw, y + hh);
+            fill(hdc, &rect(r2.left + 2, r2.top + 2, r2.right + 2, r2.bottom + 2), SHADOW());
+            card(hdc, &r2, SEL(), SEL(), 0);
+            text(hdc, &label, &rect(r2.left + self.s(8), r2.top, r2.right - self.s(8), r2.bottom), f.small, SEL_TEXT(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
     }
 }
 
@@ -3872,10 +4882,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_APP_TEX => {
-            if wp == 1 {
-                a.on_tex_scan();
-            } else {
-                a.on_tex_done();
+            match wp {
+                1 => a.on_tex_scan(),
+                2 => a.on_tex_enqueue(),
+                _ => a.on_tex_done(),
             }
             a.invalidate();
             0
@@ -3888,20 +4898,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             a.invalidate();
             0
         }
+        WM_APP_SCAN => {
+            let _ = wp; // сколько «высоких» — не критично, список возьмём из SCAN_RES
+            if let Ok(mut g) = SCAN_RES.lock() {
+                a.sec_threats = std::mem::take(&mut *g);
+            }
+            a.sec_scanning = false;
+            let high = a.sec_threats.iter().filter(|t| t.high).count();
+            a.sec_msg = if a.sec_threats.is_empty() {
+                "✓ Ничего подозрительного не нашёл. Так и должно быть — но проверяй раз в пару месяцев.".to_string()
+            } else {
+                format!("Нашёл: {} · высокой уверенности: {}. Убирай в карантин — всё обратимо.", a.sec_threats.len(), high)
+            };
+            a.sec_quarantine_n = security::quarantine_count();
+            a.invalidate();
+            0
+        }
+        WM_APP_WEAPONS => {
+            a.hud.update(a.scale);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            // колесо до нас доходит всегда (хук его не «съедает»); вне игры колесо работает как обычно
+            if a.tab == TAB_AI {
+                let d = (hi(wp) as u16 as i16) as i32;
+                a.ai_scroll = (a.ai_scroll + d * a.s(48) / 120).clamp(0, a.ai_max.get());
+                a.invalidate();
+            }
+            0
+        }
         rbxinfo::WM_APP_RBXINFO => {
             a.on_rbxinfo();
             0
         }
         ai::WM_APP_AI => {
             a.on_ai();
-            0
-        }
-        WM_MOUSEWHEEL => {
-            if a.tab == TAB_AI {
-                let d = (hi(wp) as u16 as i16) as i32;
-                a.ai_scroll = (a.ai_scroll + d * a.s(48) / 120).clamp(0, a.ai_max.get());
-                a.invalidate();
-            }
             0
         }
         WM_ENDSESSION => {
@@ -4037,8 +5068,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         a.smart_tick();
                     }
                     a.update_xhair();
+                    a.hud.update(a.scale);
                     if a.ticks % 10 == 5 {
                         a.xhair.keep_on_top();
+                        a.hud.keep_on_top();
                     }
                     // ПКМ зажата, а зум ещё не показан (например, окно игры активировалось этим же нажатием)
                     if SHARED.phys_rmb.load(Relaxed) && !a.zoom.active {
@@ -4113,16 +5146,16 @@ fn open_url(url: &str) {
     }
 }
 
-/// Windows 11: заголовок окна в цвет картона (светлого или тёмного).
+/// Windows 11: заголовок окна в сиренево-фиолетовых тонах (под общий стиль).
 unsafe fn set_caption_colors(hwnd: HWND) {
-    let k = kraft();
-    let cap = rgb(k.0, k.1, k.2);
-    let txt = KRAFT_INK();
-    let dark_mode: i32 = dark() as i32;
+    let cap = if dark() { rgb(38, 26, 58) } else { rgb(84, 55, 128) };
+    let txt = rgb(255, 255, 255);
+    let dark_mode: i32 = 1;
+    let border = if dark() { rgb(120, 84, 190) } else { rgb(226, 56, 122) };
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark_mode as *const i32 as _, 4);
     DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR as u32, &cap as *const u32 as _, 4);
     DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR as u32, &txt as *const u32 as _, 4);
-    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR as u32, &cap as *const u32 as _, 4);
+    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR as u32, &border as *const u32 as _, 4);
 }
 
 fn fail(msg: &str) -> ! {
@@ -4197,6 +5230,13 @@ fn main() {
         clicker::enable_fast_timer();
         let settings = settings::load();
         DARK.store(settings.dark, Relaxed);
+        weapons::ENABLED.store(settings.wheel, Relaxed);
+        weapons::ONLY_GAME.store(settings.wheel_game_only, Relaxed);
+        weapons::SLOTS.store(settings.wheel_slots, Relaxed);
+        weapons::GAME_ACTIVE.store(false, Relaxed);
+        for (i, ic) in settings.wheel_icons.iter().enumerate() {
+            weapons::ICONS[i].store(ic.min((weapons::WEAPON_COUNT - 1) as u8), Relaxed);
+        }
 
         let icon_big = LoadImageW(hinst, 1 as _, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE) as HICON;
         let icon_small = LoadImageW(hinst, 1 as _, IMAGE_ICON, 16, 16, 0) as HICON;
@@ -4306,6 +5346,7 @@ fn main() {
         let kcue = wide("нажми сюда и Ctrl+V — вставь ключ");
         SendMessageW(ai_key_edit, 0x1501 /* EM_SETCUEBANNER */, 1, kcue.as_ptr() as isize);
 
+        let side_compact0 = settings.side_compact;
         let boxed = Box::new(App {
             hwnd,
             edit,
@@ -4368,6 +5409,17 @@ fn main() {
             gfx_view: 0,
             tex_scan: None,
             tiles: RefCell::new(Vec::new()),
+            side_compact: side_compact0,
+            hud: weapons::Hud::new(hinst),
+            sec_view: 0,
+            sec_threats: Vec::new(),
+            sec_scanning: false,
+            sec_msg: String::new(),
+            sec_apps: Vec::new(),
+            sec_apps_loaded: false,
+            sec_apps_scroll: 0,
+            sec_apps_sel: usize::MAX,
+            sec_quarantine_n: security::quarantine_count(),
         });
         APP.store(Box::into_raw(boxed), Relaxed);
         let a = app().unwrap();
