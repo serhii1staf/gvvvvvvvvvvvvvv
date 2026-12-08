@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, PostMessageW, SetWindowsHookExW, HC_ACTION, MSG, MSLLHOOKSTRUCT,
-    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 /// Пауза «кнопка отпущена» в игровом режиме: от 1 кадра (60 FPS = 16,7 мс) с запасом.
@@ -40,6 +40,8 @@ pub const WM_APP_STATE: u32 = 0x8000 + 1;
 pub const WM_APP_RMB: u32 = 0x8000 + 2;
 /// Сообщение окну: пользователь кликнул по окну, которое выбирает «программой для работы».
 pub const WM_APP_PICKED: u32 = 0x8000 + 3;
+/// Сообщение окну: колесо переключило оружие — обнови круг слева внизу.
+pub const WM_APP_WEAPONS: u32 = 0x8000 + 25;
 
 pub const TRIGGER_LMB: u8 = 0; // включено + зажата ЛКМ -> кликает
 pub const TRIGGER_TOGGLE: u8 = 1; // клавиша: нажал — кликает, ещё раз — стоп
@@ -124,6 +126,11 @@ fn should_swallow_lmb() -> bool {
         && crate::filter::allowed()
 }
 
+/// Колесо переключило оружие — сказать окну, что надо обновить круг.
+pub fn post_weapons() {
+    post(WM_APP_WEAPONS, 0);
+}
+
 fn post(msg: u32, wp: usize) {
     let h = SHARED.hwnd.load(Relaxed);
     if h != 0 {
@@ -189,6 +196,13 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
                 WM_RBUTTONUP => {
                     SHARED.phys_rmb.store(false, Relaxed);
                     post(WM_APP_RMB, 0);
+                }
+                WM_MOUSEWHEEL => {
+                    // «Оружие»: колесо переключает ячейку (в игру уходит цифра 1..9)
+                    let delta = ((ms.mouseData >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    if crate::weapons::on_wheel(delta) {
+                        return 1;
+                    }
                 }
                 _ => {}
             }

@@ -800,7 +800,7 @@ jobs:
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             Start-Sleep -Milliseconds 300
             AppShot "docs/screenshot-dark.png"
-            ClickApp 122 455                               # карточка Roblox → страница профиля и игры
+            ClickApp 122 525                               # карточка Roblox → страница профиля и игры (12 вкладок)
             Start-Sleep -Seconds 2
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             Start-Sleep -Milliseconds 300
@@ -810,7 +810,7 @@ jobs:
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-dark-smart.png"
             ClickApp 696 19                                # обратно светлая
-            ClickApp 122 455
+            ClickApp 122 525
             Start-Sleep -Milliseconds 800
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-roblox.png"
@@ -1182,6 +1182,16 @@ jobs:
             ClickApp 680 298                               # снять «Оптимизация доставки»
             Start-Sleep -Milliseconds 300
             ClickApp 610 366                               # «Освободить место»
+            Start-Sleep -Milliseconds 1200
+            $askW = [W]::FindWindow("AutoClickerAsk", [NullString]::Value)
+            if ($askW -ne [IntPtr]::Zero) {
+              # наше окно «зачем нужны права» (раннер без прав администратора): скриншот и «Без прав» (Esc)
+              Shot $r.L $r.T $ww $wh "docs/screenshot-ask.png"
+              [W]::SetForegroundWindow($askW) | Out-Null; Start-Sleep -Milliseconds 200
+              [W]::keybd_event(0x1B, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60
+              [W]::keybd_event(0x1B, 0, 2, [UIntPtr]::Zero)
+              Add-Content (Join-Path $env:TEMP 'ci-new.txt') "Очистка: перед правами администратора программа спросила разрешение своим окном"
+            }
             for ($k = 0; $k -lt 180 -and -not ((Test-Path $tr) -and (Select-String -Path $tr -Pattern 'disk: очистка:' -Quiet)); $k++) { Start-Sleep -Seconds 1 }
             Start-Sleep -Seconds 1
             $clTrace = (Get-Content $tr | Where-Object { $_ -like 'disk: очистка*' } | Select-Object -Last 1)
@@ -1193,6 +1203,49 @@ jobs:
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-disk-clean.png"
             Add-Content (Join-Path $env:TEMP 'ci-new.txt') "Место на диске: $clTrace"
+            # ---- 2.23: «Оружие» (колесо мыши), «Безопасность», свёрнутое меню ----
+            Tab 10
+            Start-Sleep -Milliseconds 600
+            ClickApp 300 130                               # «Колесо мыши переключает оружие»
+            Start-Sleep -Milliseconds 500
+            if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -notmatch 'x_wheel=1') { Write-Host "::error::Колесо для оружия не включилось"; exit 1 }
+            Alive "вкладка «Оружие»"
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-weapons.png"
+            ClickApp 300 130                               # выключить обратно
+            Start-Sleep -Milliseconds 300
+            Clear-Content $tr -ErrorAction SilentlyContinue
+            Tab 11
+            Start-Sleep -Milliseconds 500
+            ClickApp 370 176                               # «▶ Начать проверку»
+            for ($k = 0; $k -lt 90 -and -not ((Test-Path $tr) -and (Select-String -Path $tr -Pattern 'безопасность: найдено' -Quiet)); $k++) { Start-Sleep -Seconds 1 }
+            $secTrace = (Get-Content $tr -ErrorAction SilentlyContinue | Where-Object { $_ -like 'безопасность*' } | Select-Object -Last 1)
+            if (-not $secTrace) { Write-Host "::error::Проверка «Безопасность» не закончилась за 90 с"; exit 1 }
+            Alive "проверка «Безопасность»"
+            Start-Sleep -Milliseconds 500
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-security.png"
+            ClickApp 780 128                               # «Программы на компьютере»
+            Start-Sleep -Seconds 3
+            Alive "список программ"
+            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
+            AppShot "docs/screenshot-apps.png"
+            Add-Content (Join-Path $env:TEMP 'ci-new.txt') "Безопасность: $secTrace"
+            ClickApp 230 631                               # «‹» — свернуть меню до значков
+            Start-Sleep -Milliseconds 600
+            if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -match 'x_side_compact=1') {
+              Tab 0
+              Start-Sleep -Milliseconds 400
+              [W]::SetCursorPos($r.L + 32, $r.T + 66) | Out-Null   # подсказка у значка «Кликер»
+              Start-Sleep -Milliseconds 400
+              AppShot "docs/screenshot-compact.png"
+              ClickApp 58 631                              # «›» — развернуть обратно
+              Start-Sleep -Milliseconds 600
+              if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -match 'x_side_compact=1') { Write-Host "::error::Меню не развернулось обратно"; exit 1 }
+            } else {
+              Write-Host "::notice::Кнопка «‹» не попала (меню не свернулось) — проверь координаты"
+            }
+            Alive "свёрнутое меню"
             # ---- «Настройки» в шапке: убрать раздел из меню и вернуть ----
             ClickApp 578 20                                # «Настройки»
             Start-Sleep -Milliseconds 500
@@ -1201,10 +1254,10 @@ jobs:
             if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -notmatch 'x_hide_tabs=4') { Write-Host "::error::Раздел FPS не убрался из меню"; exit 1 }
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-settings.png"
-            ClickApp 376 349                               # «Показать все разделы»
+            ClickApp 376 383                               # «Показать все разделы»
             Start-Sleep -Milliseconds 400
             if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -match 'x_hide_tabs=\d') { Write-Host "::error::Разделы не вернулись"; exit 1 }
-            ClickApp 844 349                               # «Готово»
+            ClickApp 844 383                               # «Готово»
             Start-Sleep -Milliseconds 400
             Alive "настройки разделов"
             Add-Content (Join-Path $env:TEMP 'ci-new.txt') "Настройки: раздел FPS убирается из меню и возвращается; Повтор, Поделиться — работают"

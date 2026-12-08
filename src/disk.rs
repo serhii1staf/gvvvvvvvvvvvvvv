@@ -496,7 +496,7 @@ fn ps_q(p: &Path) -> String {
 
 /// Запустить PowerShell с правами администратора (Windows покажет окно «Разрешить?») и дождаться.
 /// Err — пользователь не разрешил.
-fn run_elevated(script: &str, owner: isize) -> Result<u32, String> {
+pub fn run_elevated(script: &str, owner: isize) -> Result<u32, String> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
@@ -725,7 +725,18 @@ pub fn take_clean() -> Option<String> {
 }
 
 /// Почистить отмеченные пункты. Для пунктов с правами администратора Windows спросит разрешение один раз.
-pub fn start_clean(sel: [bool; 10], owner: isize) {
+/// Понадобятся ли для очистки права администратора (Windows спросит «Разрешить?»).
+pub fn clean_needs_admin(sel: &[bool; 10]) -> bool {
+    if is_admin() {
+        return false;
+    }
+    let admin_sz = SCAN.lock().map(|s| s.admin).unwrap_or([0; 10]);
+    let need = (0..10).any(|c| sel[c] && CAT_ADMIN[c]);
+    need || [0usize, 5].iter().any(|&c| sel[c] && admin_sz[c] > 100 * MB)
+}
+
+/// `elevate` — можно ли просить права администратора (пользователь согласился в нашем окне).
+pub fn start_clean(sel: [bool; 10], owner: isize, elevate: bool) {
     if CLEAN_BUSY.swap(true, Relaxed) {
         return;
     }
@@ -782,7 +793,10 @@ pub fn start_clean(sel: [bool; 10], owner: isize) {
             any = true;
         }
         let mut denied = false;
-        if any {
+        if any && !elevate {
+            crate::trace("disk: права администратора не разрешены — только своё");
+            denied = true;
+        } else if any {
             crate::trace("disk: очистка с правами администратора");
             if let Err(e) = run_elevated(&ps, owner) {
                 crate::trace(&format!("disk: {e}"));
