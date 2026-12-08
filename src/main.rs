@@ -601,7 +601,7 @@ impl App {
     }
     // вкладка «FPS»
     fn restart_rect(&self) -> RECT {
-        self.r(self.cx(), 116, 250, 46)
+        self.r(self.cx(), 116, 216, 46)
     }
     fn bchk_rect(&self, i: usize) -> RECT {
         self.row(194 + i as i32 * 35, 18)
@@ -2917,7 +2917,7 @@ impl App {
 
     unsafe fn note(&self, hdc: HDC, txt: &str, y: i32, h: i32) {
         let r = self.row(y, h);
-        self.text_photo(hdc, txt, &r, self.fonts.small, KRAFT_SUB(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        self.text_photo(hdc, txt, &r, self.fonts.small, KRAFT_INK(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
     /// Боковая панель: стеклянные кнопки-иконки (названия — плашкой при наведении),
@@ -3712,8 +3712,7 @@ impl App {
         let msg = if !self.restart_msg.is_empty() {
             self.restart_msg.clone()
         } else if self.game.is_roblox() {
-            "Закроет Roblox и сразу откроет снова — новые настройки графики применятся. \
-             Если зашёл в игру с сайта — вернёт в ту же игру."
+            "Закроет и откроет Roblox снова. Если зашёл с сайта — вернёт в ту же игру."
                 .to_string()
         } else {
             "Откроет Roblox с новыми настройками графики.".to_string()
@@ -4653,8 +4652,8 @@ impl App {
         if self.game.name.is_empty() {
             text(
                 hdc,
-                "кликает за тебя · для Roblox и других игр",
-                &self.r(M + 1, 44, 420, 16),
+                "кликает за тебя · для Roblox",
+                &self.r(M + 1, 44, self.sb() - M - 8, 16),
                 f.sub,
                 INK2(),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -4670,7 +4669,7 @@ impl App {
             text(
                 hdc,
                 &gname,
-                &self.r(M + 16, 44, 460, 16),
+                &self.r(M + 16, 44, self.sb() - M - 24, 16),
                 f.sub,
                 INK(),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
