@@ -59,8 +59,6 @@ pub struct Settings {
     pub rbx_cursor: bool,
     /// свои текстуры материалов Roblox: (папка материала, узор или путь к картинке)
     pub tex: Vec<(String, String)>,
-    /// боковая панель свёрнута в иконки
-    pub side_compact: bool,
     /// оружие по колёсику мыши (только в играх / везде)
     pub wheel: bool,
     pub wheel_game_only: bool,
@@ -101,7 +99,6 @@ pub fn load() -> Settings {
         ai_auto: true,
         rbx_cursor: false,
         tex: Vec::new(),
-        side_compact: false,
         wheel: false,
         wheel_game_only: true,
         wheel_slots: 4,
@@ -198,7 +195,6 @@ pub fn load() -> Settings {
             ("ai_long", Some(n)) => s.ai_long = n != 0,
             ("ai_provider", Some(n)) if n < 5 => s.ai_provider = n as usize,
             ("rbx_cursor", Some(n)) => s.rbx_cursor = n != 0,
-            ("side_compact", Some(n)) => s.side_compact = n != 0,
             ("wheel", Some(n)) => s.wheel = n != 0,
             ("wheel_game", Some(n)) => s.wheel_game_only = n != 0,
             ("wheel_slots", Some(n)) if (SLOT_MIN..=SLOT_MAX).contains(&(n as u8)) => s.wheel_slots = n as u8,
@@ -291,8 +287,7 @@ pub fn save(s: &Settings) {
         s.ai_long as u8,
     );
     let mut text = format!(
-        "{text}side_compact={}\r\nwheel={}\r\nwheel_game={}\r\nwheel_slots={}\r\nwheel_icons={}\r\n",
-        s.side_compact as u8,
+        "{text}wheel={}\r\nwheel_game={}\r\nwheel_slots={}\r\nwheel_icons={}\r\n",
         s.wheel as u8,
         s.wheel_game_only as u8,
         s.wheel_slots,

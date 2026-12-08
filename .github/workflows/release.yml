@@ -220,7 +220,7 @@ jobs:
             ClickAt $pt.X $pt.Y
           }
           # вкладки — карточки в левой колонке (как tab_rect в main.rs)
-          function Tab($i) { ClickApp 110 (99 + $i * 32) }
+          function Tab($i) { ClickApp 122 (117 + $i * 41) }
           function Alive($what) {
             if ($p.HasExited) {
               $ev = (Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1002,1026} -MaxEvents 3 -ErrorAction SilentlyContinue |
@@ -569,16 +569,8 @@ jobs:
               Write-Host "::notice::Отчёт Roblox: $(($rr -replace '\s+', ' ').Substring(0, [Math]::Min(900, ($rr -replace '\s+', ' ').Length)))"
               if ($rr -notmatch 'Joining game: [1-9]') { Write-Host "::error::Отчёт не нашёл вход в игру в тестовом логе"; exit 1 }
             } else { Write-Host "::error::Отчёт Roblox не записан"; exit 1 }
-            # ---- 6в. вкладка «Оружие» — колесо мыши и круг ----
+            # ---- 6в. вкладка «Безопасность»: проверка и список программ ----
             Tab 8
-            ClickApp 290 124                     # «Переключать оружие колесиком» — включить
-            ClickApp 400 230                     # «+» — шестая ячейка
-            Start-Sleep -Milliseconds 500
-            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
-            AppShot "docs/screenshot-weapons.png"
-            Alive "вкладка «Оружие»"
-            # ---- 6г. вкладка «Безопасность»: проверка и список программ ----
-            Tab 9
             ClickApp 373 174                     # «▶ Начать проверку» (фоновый поток, ~2 с)
             Start-Sleep -Seconds 9
             Alive "проверка безопасности"

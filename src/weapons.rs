@@ -51,13 +51,17 @@ pub static ICONS: [AtomicU8; 9] = [
     AtomicU8::new(0),
 ];
 
+/// Раздел «Оружие» скрыт в 2.9.4 (колесо не работает как надо); код сохранён для будущей версии.
+/// Пока флаг false — вкладка скрыта, колесо и HUD не действуют, даже если были включены ранее.
+pub const WEAPONS_ENABLED: bool = false;
+
 const CLASS: &str = "AutoClickerWeaponHud";
 
 // ---------------- то, что нужно хуку мыши ----------------
 
 /// Перехватывать ли колесо прямо сейчас (звать из хука).
 pub fn wheel_active() -> bool {
-    if !ENABLED.load(Relaxed) {
+    if !WEAPONS_ENABLED || !ENABLED.load(Relaxed) {
         return false;
     }
     if ONLY_GAME.load(Relaxed) && !GAME_ACTIVE.load(Relaxed) {
@@ -71,6 +75,9 @@ pub fn wheel_active() -> bool {
 
 /// Колесо мыши: переключить ячейку. Зовётся из глобального хука (другой поток!).
 pub fn on_wheel(delta: i32) {
+    if !WEAPONS_ENABLED {
+        return;
+    }
     if !wheel_active() {
         return;
     }
@@ -512,7 +519,7 @@ impl Hud {
 
     /// Показывать сейчас?
     pub fn wanted() -> bool {
-        ENABLED.load(Relaxed) && (GAME_ACTIVE.load(Relaxed) || !ONLY_GAME.load(Relaxed))
+        WEAPONS_ENABLED && ENABLED.load(Relaxed) && (GAME_ACTIVE.load(Relaxed) || !ONLY_GAME.load(Relaxed))
     }
 
     /// Перерисовать при изменении состояния. Дёшево: без изменений — почти ничего не делает.

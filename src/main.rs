@@ -54,12 +54,11 @@ const M: i32 = 22;
 const HEADER: i32 = 74;
 /// ширина боковой панели с вкладками (развёрнутая / свёрнутая)
 const SB: i32 = 244;
-const SB_C: i32 = 72;
 /// максимальная ширина содержимого (на широком экране не растягиваем бесконечно)
 const CMAX: i32 = 760;
-const TAB_Y: i32 = 84;
-const TAB_H: i32 = 30;
-const TAB_GAP: i32 = 2;
+const TAB_Y: i32 = 98;
+const TAB_H: i32 = 37;
+const TAB_GAP: i32 = 4;
 const WIN_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
 const ID_EDIT: usize = 100;
@@ -80,7 +79,6 @@ const TRIG0: u32 = 40; // 40..=42
 const BTN0: u32 = 50; // 50..=52
 const ACT0: u32 = 60; // 60..=61
 const INDTOP: u32 = 245; // кружок-индикатор в шапке (рядом с темой)
-const SIDETAB: u32 = 246; // свернуть / развернуть боковую панель
 const START: u32 = 70;
 const ZON: u32 = 80;
 const ZMODE0: u32 = 81; // 81..=82
@@ -177,11 +175,12 @@ const TAB_BOOST: u8 = 4;
 const TAB_XHAIR: u8 = 5;
 const TAB_SMART: u8 = 6;
 const TAB_AI: u8 = 7;
-const TAB_WEAPONS: u8 = 8;
-const TAB_SEC: u8 = 9;
+/// вкладка «Оружие» скрыта в 2.9.4 (колесо не работает как надо); код сохранён
+const TAB_WEAPONS: u8 = 99;
+const TAB_SEC: u8 = 8;
 /// страница профиля, игры и сервера Roblox (открывается из карточки слева)
-const TAB_RBX: u8 = 10;
-const TAB_NAMES: [(&str, &str); 10] = [
+const TAB_RBX: u8 = 9;
+const TAB_NAMES: [(&str, &str); 9] = [
     ("Кликер", "интервал, кнопка, режим"),
     ("Зум", "приближение на ПКМ"),
     ("Где", "только в игре"),
@@ -190,7 +189,6 @@ const TAB_NAMES: [(&str, &str); 10] = [
     ("Прицел", "свой прицел, картинка"),
     ("Умный подбор", "анализ ПК, авто-FPS"),
     ("ИИ-помощник", "настоящий ИИ, советы"),
-    ("Оружие", "колесо мыши, клавиши 1–9"),
     ("Безопасность", "вирусы, майнеры, программы"),
 ];
 const AI_QUESTIONS: [(&str, &str); 3] = [
@@ -337,7 +335,6 @@ struct App {
     /// готовые картинки-плитки для предпросмотра: (ключ, размер в px, картинка)
     tiles: RefCell<Vec<(String, i32, Img)>>,
     /// боковая панель свёрнута в иконки
-    side_compact: bool,
     /// круговой HUD оружия (оверлей слева внизу)
     hud: weapons::Hud,
     /// вкладка «Безопасность»: 0 — проверка, 1 — программы
@@ -442,7 +439,7 @@ impl App {
     }
     /// ширина боковой панели
     fn sb(&self) -> i32 {
-        if self.side_compact { SB_C } else { SB }
+        SB
     }
     /// левый край содержимого вкладки
     fn cx(&self) -> i32 {
@@ -472,29 +469,16 @@ impl App {
     // боковая панель
     fn tab_rect(&self, i: usize) -> RECT {
         let y = TAB_Y + i as i32 * (TAB_H + TAB_GAP);
-        if self.side_compact {
-            let side = 26;
-            let cx = self.sb() / 2;
-            let cy = y + TAB_H / 2;
-            self.r(cx - side / 2, cy - side / 2, side, side)
-        } else {
-            let w = self.sb() - M - 14;
-            self.r(M, y, w, TAB_H)
-        }
+        let w = self.sb() - M - 14;
+        self.r(M, y, w, TAB_H)
     }
     /// Карточка Roblox с аватаркой показывается, когда Roblox запущен и мы знаем профиль / игру.
     fn rbx_card(&self) -> bool {
         self.game.is_roblox() && (self.rbx.user_id != 0 || (self.rbx.in_game && !self.rbx.game_name.is_empty()))
     }
     fn side_game_rect(&self) -> RECT {
-        if self.side_compact {
-            let side = 42;
-            let x = (self.sb() - side) / 2;
-            self.r(x, TAB_Y + TAB_NAMES.len() as i32 * (TAB_H + TAB_GAP) + 8, side, side)
-        } else {
-            let h = if self.rbx_card() { 80 } else { 40 };
-            self.r(M, TAB_Y + TAB_NAMES.len() as i32 * (TAB_H + TAB_GAP) + 4, self.sb() - M - 14, h)
-        }
+        let h = if self.rbx_card() { 80 } else { 40 };
+        self.r(M, TAB_Y + TAB_NAMES.len() as i32 * (TAB_H + TAB_GAP) + 4, self.sb() - M - 14, h)
     }
     fn rbx_prof_rect(&self) -> RECT {
         let g = self.side_game_rect();
@@ -508,12 +492,7 @@ impl App {
         self.r(self.lw - M - 30 - 8 - 112, 20, 112, 30)
     }
     fn start_rect(&self) -> RECT {
-        if self.side_compact {
-            let x = (self.sb() - 46) / 2;
-            self.r(x, self.lh - 122, 46, 46)
-        } else {
-            self.r(M, self.lh - 122, self.sb() - M - 14, 46)
-        }
+        self.r(M, self.lh - 122, self.sb() - M - 14, 46)
     }
     // вкладка «Кликер»
     fn field_rect(&self) -> RECT {
@@ -753,10 +732,6 @@ impl App {
     }
     fn ind_top_rect(&self) -> RECT {
         self.r(self.lw - M - 30, 17, 30, 30)
-    }
-    fn side_collapse_rect(&self) -> RECT {
-        let side = 34;
-        self.r(self.sb() - side / 2, self.lh - 160, side, side) // круг на границе панели, как в референсе
     }
     // вкладка «Оружие»
     fn wg_en_rect(&self) -> RECT {
@@ -1010,15 +985,10 @@ impl App {
         v.push((START, self.start_rect()));
         v.push((THEME, self.theme_rect()));
         v.push((INDTOP, self.ind_top_rect()));
-        v.push((SIDETAB, self.side_collapse_rect()));
         if self.rbx_card() {
-            if self.side_compact {
-                v.push((RBXPROF, self.side_game_rect()));
-            } else {
-                v.push((RBXPROF, self.rbx_prof_rect()));
-                if self.rbx.in_game && self.rbx.place_id != 0 {
-                    v.push((RBXGAME, self.rbx_game_rect()));
-                }
+            v.push((RBXPROF, self.rbx_prof_rect()));
+            if self.rbx.in_game && self.rbx.place_id != 0 {
+                v.push((RBXGAME, self.rbx_game_rect()));
             }
         }
         v
@@ -1150,7 +1120,7 @@ impl App {
     unsafe fn on_click(&mut self, id: u32) {
         trace(&format!("click {id}"));
         match id {
-            TAB0..=10 => {
+            TAB0..=TAB0 + TAB_NAMES.len() as u32 - 1 => {
                 self.tab = (id - TAB0) as u8;
                 if self.capturing {
                     self.stop_capture();
@@ -1453,14 +1423,6 @@ impl App {
             THEME => {
                 self.settings.dark = !self.settings.dark;
                 self.apply_theme();
-            }
-            SIDETAB => {
-                self.side_compact = !self.side_compact;
-                self.settings.side_compact = self.side_compact;
-                self.save();
-                self.invalidate_texture();
-                self.update_size();
-                return;
             }
             RBXPROF | RBXGAME => {
                 // профиль и игра открываются прямо в окне (кнопка «в браузере» — там же)
@@ -2754,8 +2716,7 @@ impl App {
         let (cw, ch) = (cr.right.max(1), cr.bottom.max(1));
 
         if self.texture.is_empty() || self.tex_size != (cw, ch) {
-            let panel = (self.s(8), self.s(10), self.s(self.sb() + 8), ch - self.s(10));
-            self.texture = background_texture(cw, ch, panel);
+            self.texture = background_texture(cw, ch, self.s(HEADER), self.scale);
             self.tex_size = (cw, ch);
         }
 
@@ -2798,10 +2759,7 @@ impl App {
 
     unsafe fn label(&self, hdc: HDC, txt: &str, y: i32) {
         let r = self.row(y, 16);
-        let o = self.s(1).max(1);
-        let sh = rect(r.left + o, r.top + o, r.right + o, r.bottom + o);
-        text_ex(hdc, txt, &sh, self.fonts.label, rgb(24, 16, 36), DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
-        text_ex(hdc, txt, &r, self.fonts.label, KRAFT_INK(), DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
+        text_ex(hdc, txt, &r, self.fonts.label, INK2(), DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
         // точечная линия до правого края
         let tw = text_width(hdc, txt, self.fonts.label) + txt.chars().count() as i32 * self.s(2).max(1);
         hline_dotted(hdc, r.left + tw + self.s(8), r.right, (r.top + r.bottom) / 2 + self.s(1), LINE(), self.s(3));
@@ -2920,246 +2878,52 @@ impl App {
         self.text_photo(hdc, txt, &r, self.fonts.small, KRAFT_INK(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
-    /// Боковая панель: стеклянные кнопки-иконки (названия — плашкой при наведении),
-    /// карточка игры и круглая кнопка сворачивания на границе панели.
+    /// Боковая панель: бумажные карточки-вкладки (название + подпись),
+    /// карточка игры и пунктирная линия межа панелью и содержимым.
     unsafe fn draw_tabs(&self, hdc: HDC) {
         let f = &self.fonts;
-        let compact = self.side_compact;
-        let sb_px = self.s(self.sb());
-        for (i, (name, _cap)) in TAB_NAMES.iter().enumerate() {
+        for (i, (name, cap)) in TAB_NAMES.iter().enumerate() {
             let r = self.tab_rect(i);
             let id = TAB0 + i as u32;
             let sel = self.tab as usize == i;
-            let hov = self.hover == id;
-            let fg = if sel { SEL_TEXT() } else { INK() };
-            if compact {
-                if sel {
-                    card(hdc, &r, SEL(), SEL(), 0);
-                    self.glow(&r, 9, GLOW(), 0.5);
-                } else if hov {
-                    card(hdc, &r, CARD_HOVER(), INK3(), 0);
-                } else {
-                    card(hdc, &r, CARD(), LINE(), 0);
-                }
-                let cx = (r.left + r.right) / 2;
-                let cy = (r.top + r.bottom) / 2;
-                self.tab_icon(hdc, i, cx, cy, self.s(15), fg);
+            let (bg, border, fg, fg2) = if sel {
+                (SEL(), SEL(), SEL_TEXT(), SEL_SUB())
+            } else if self.hover == id {
+                (CARD_HOVER(), INK3(), INK(), INK2())
             } else {
-                if sel {
-                    card(hdc, &r, SEL(), SEL(), 0);
-                    self.glow(&r, 12, GLOW(), 0.42);
-                } else if hov {
-                    card(hdc, &r, CARD_HOVER(), INK3(), 0);
-                } else {
-                    card(hdc, &r, CARD(), LINE(), 0);
-                }
-                let icx = r.left + self.s(17);
-                let icy = (r.top + r.bottom) / 2;
-                self.tab_icon(hdc, i, icx, icy, self.s(16), fg);
-                let t = rect(r.left + self.s(33), r.top, r.right - self.s(8), r.bottom);
-                text(hdc, name, &t, f.body_b, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                (CARD(), LINE(), INK(), INK2())
+            };
+            card(hdc, &r, bg, border, if sel { self.s(3) } else { self.s(2) });
+            if sel {
+                self.glow(&r, 14, GLOW(), if dark() { 0.38 } else { 0.22 });
+                // красная «закладка» слева
+                fill(hdc, &rect(r.left, r.top, r.left + self.s(5), r.bottom), RED);
+                let ar = rect(r.right - self.s(26), r.top, r.right - self.s(6), r.bottom);
+                text(hdc, "›", &ar, f.title, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
+            let pad = self.s(17);
+            let t1 = rect(r.left + pad, r.top + self.s(4), r.right - self.s(26), r.top + self.s(24));
+            text(hdc, name, &t1, f.body_b, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            let t2 = rect(r.left + pad, r.top + self.s(22), r.right - self.s(26), r.bottom - self.s(3));
+            text(hdc, cap, &t2, f.small, fg2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
 
         // карточка «какая игра запущена»
         let gr = self.side_game_rect();
         if self.rbx_card() {
-            if compact {
-                self.draw_rbx_avatar(hdc, &gr);
-            } else {
-                self.draw_rbx_card(hdc, &gr);
-            }
-        } else if compact {
-            let found = !self.game.name.is_empty();
-            let cy = (gr.top + gr.bottom) / 2;
-            disc(hdc, sb_px / 2, cy, self.s(6), if found { GREEN } else { LINE() }, if found { rgb(25, 80, 40) } else { INK3() });
+            self.draw_rbx_card(hdc, &gr);
         } else {
             self.draw_game_line(hdc, &gr);
         }
 
-        // круглая кнопка сворачивания на правой границе панели, внизу (как в референсе)
-        let cr = self.side_collapse_rect();
-        let hov = self.hover == SIDETAB;
-        if hov {
-            card(hdc, &cr, SEL(), SEL(), 0);
-            self.glow(&cr, 10, GLOW(), 0.45);
-        } else {
-            card(hdc, &cr, CARD(), LINE(), 0);
-        }
-        let ccx = (cr.left + cr.right) / 2;
-        let ccy = (cr.top + cr.bottom) / 2;
-        let d = self.s(4);
-        let dir: i32 = if self.side_compact { -1 } else { 1 };
-        let pen = CreatePen(PS_SOLID, self.s(2).max(2), if hov { SEL_TEXT() } else { INK() });
-        let op = SelectObject(hdc, pen);
-        SetBkMode(hdc, TRANSPARENT as _);
-        let pts = [
-            POINT { x: ccx + dir * d, y: ccy - d },
-            POINT { x: ccx - dir * d, y: ccy },
-            POINT { x: ccx + dir * d, y: ccy + d },
-        ];
-        Polyline(hdc, pts.as_ptr(), 3);
-        SelectObject(hdc, op);
-        DeleteObject(pen);
-    }
-
-    /// Иконка вкладки (GDI), рисуется в квадрате size×size с центром (cx, cy).
-    unsafe fn tab_icon(&self, hdc: HDC, idx: usize, cx: i32, cy: i32, size: i32, color: u32) {
-        let u = |v: i32| (v as f32 * size as f32 / 20.0).round() as i32; // 20 — условная единица
-        let pen = CreatePen(PS_SOLID, self.s(2).max(2), color);
-        let op = SelectObject(hdc, pen);
-        let brush_null = GetStockObject(NULL_BRUSH);
-        let ob = SelectObject(hdc, brush_null);
-        SetBkMode(hdc, TRANSPARENT as _);
-        let seg = |x1: i32, y1: i32, x2: i32, y2: i32| {
-            MoveToEx(hdc, cx + x1, cy + y1, null_mut());
-            LineTo(hdc, cx + x2, cy + y2);
-        };
-        let ring = |r: i32| {
-            Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
-        };
-        match idx {
-            0 => {
-                // мышь: скруглённый корпус + разделитель колёс
-                RoundRect(hdc, cx - u(6), cy - u(9), cx + u(6) + 1, cy + u(9) + 1, u(9), u(9));
-                seg(0, -u(9), 0, -u(2));
-                seg(-u(6), -u(2), u(6), -u(2));
-            }
-            1 => {
-                // лупа
-                Ellipse(hdc, cx - u(8), cy - u(8), cx + u(2), cy + u(2));
-                seg(u(1), u(1), u(9), u(9));
-            }
-            2 => {
-                // мишень / «где»
-                ring(u(8));
-                ring(u(4));
-                let b = CreateSolidBrush(color);
-                let ob2 = SelectObject(hdc, b);
-                Ellipse(hdc, cx - u(1), cy - u(1), cx + u(2), cy + u(2));
-                SelectObject(hdc, ob2);
-                DeleteObject(b);
-            }
-            3 => {
-                // картинка: рамка, гора, солнце
-                Rectangle(hdc, cx - u(9), cy - u(7), cx + u(9) + 1, cy + u(7) + 1);
-                let pts = [
-                    POINT { x: cx - u(9), y: cy + u(3) },
-                    POINT { x: cx - u(2), y: cy - u(3) },
-                    POINT { x: cx + u(2), y: cy + u(1) },
-                    POINT { x: cx + u(5), y: cy - u(2) },
-                    POINT { x: cx + u(9), y: cy + u(3) },
-                ];
-                Polyline(hdc, pts.as_ptr(), 5);
-                let b = CreateSolidBrush(color);
-                let ob2 = SelectObject(hdc, b);
-                Ellipse(hdc, cx + u(3), cy - u(5), cx + u(6), cy - u(2));
-                SelectObject(hdc, ob2);
-                DeleteObject(b);
-            }
-            4 => {
-                // спидометр «FPS»
-                let r = u(8);
-                Arc(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1, cx + r, cy, cx - r, cy);
-                seg(0, 0, u(4), -u(5));
-                let b = CreateSolidBrush(color);
-                let ob2 = SelectObject(hdc, b);
-                Ellipse(hdc, cx - u(1), cy - u(1), cx + u(2), cy + u(2));
-                SelectObject(hdc, ob2);
-                DeleteObject(b);
-            }
-            5 => {
-                // прицел: круг и риски
-                ring(u(7));
-                seg(0, -u(10), 0, -u(4));
-                seg(0, u(4), 0, u(10));
-                seg(-u(10), 0, -u(4), 0);
-                seg(u(4), 0, u(10), 0);
-            }
-            6 => {
-                // «умная» искра (4-конечная звезда)
-                let pts = [
-                    POINT { x: cx, y: cy - u(10) },
-                    POINT { x: cx + u(2), y: cy - u(2) },
-                    POINT { x: cx + u(10), y: cy },
-                    POINT { x: cx + u(2), y: cy + u(2) },
-                    POINT { x: cx, y: cy + u(10) },
-                    POINT { x: cx - u(2), y: cy + u(2) },
-                    POINT { x: cx - u(10), y: cy },
-                    POINT { x: cx - u(2), y: cy - u(2) },
-                ];
-                let b = CreateSolidBrush(color);
-                let ob2 = SelectObject(hdc, b);
-                Polygon(hdc, pts.as_ptr(), 8);
-                SelectObject(hdc, ob2);
-                DeleteObject(b);
-            }
-            7 => {
-                // робот «ИИ»
-                RoundRect(hdc, cx - u(7), cy - u(6), cx + u(7) + 1, cy + u(7) + 1, u(4), u(4));
-                seg(0, -u(10), 0, -u(6));
-                let b = CreateSolidBrush(color);
-                let ob2 = SelectObject(hdc, b);
-                Ellipse(hdc, cx - u(1), cy - u(12), cx + u(2), cy - u(9));
-                Ellipse(hdc, cx - u(4), cy - u(1) , cx - u(1), cy + u(2));
-                Ellipse(hdc, cx + u(2), cy - u(1), cx + u(5), cy + u(2));
-                SelectObject(hdc, ob2);
-                DeleteObject(b);
-            }
-            8 => {
-                // пистолет (силуэт)
-                let pts = [
-                    POINT { x: cx - u(9), y: cy - u(4) },
-                    POINT { x: cx + u(9), y: cy - u(4) },
-                    POINT { x: cx + u(9), y: cy - u(1) },
-                    POINT { x: cx + u(1), y: cy - u(1) },
-                    POINT { x: cx,        y: cy + u(9) },
-                    POINT { x: cx - u(4), y: cy + u(9) },
-                    POINT { x: cx - u(3), y: cy - u(1) },
-                    POINT { x: cx - u(9), y: cy - u(1) },
-                ];
-                let b = CreateSolidBrush(color);
-                let ob2 = SelectObject(hdc, b);
-                Polygon(hdc, pts.as_ptr(), 8);
-                SelectObject(hdc, ob2);
-                DeleteObject(b);
-            }
-            9 => {
-                // щит «безопасность»
-                let pts = [
-                    POINT { x: cx, y: cy - u(9) },
-                    POINT { x: cx + u(8), y: cy - u(6) },
-                    POINT { x: cx + u(8), y: cy + u(1) },
-                    POINT { x: cx, y: cy + u(10) },
-                    POINT { x: cx - u(8), y: cy + u(1) },
-                    POINT { x: cx - u(8), y: cy - u(6) },
-                ];
-                Polygon(hdc, pts.as_ptr(), 6);
-                let pts2 = [
-                    POINT { x: cx - u(4), y: cy },
-                    POINT { x: cx - u(1), y: cy + u(4) },
-                    POINT { x: cx + u(5), y: cy - u(4) },
-                ];
-                Polyline(hdc, pts2.as_ptr(), 3);
-            }
-            _ => {}
-        }
-        SelectObject(hdc, op);
-        SelectObject(hdc, ob);
-        DeleteObject(pen);
-    }
-
-    /// Аватарка Roblox кружком (компактный режим боковой панели).
-    unsafe fn draw_rbx_avatar(&self, hdc: HDC, gr: &RECT) {
-        let i = &self.rbx;
-        let cx = (gr.left + gr.right) / 2;
-        let cy = (gr.top + gr.bottom) / 2;
-        let rad = (gr.right - gr.left) / 2 - self.s(1);
-        disc(hdc, cx, cy, rad + self.s(1), CARD_HOVER(), if i.in_game { GREEN } else { LINE() });
-        if self.avatar_px.is_none() {
-            let ch: String = i.display.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "R".into());
-            let r = rect(cx - rad, cy - rad, cx + rad, cy + rad);
-            text(hdc, &ch, &r, self.fonts.body_b, INK2(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        // пунктир между панелью и содержимым
+        let x = self.s(SB);
+        let step = self.s(4).max(3);
+        let mut y = self.s(HEADER + 22);
+        let y2 = self.s(self.lh - 48);
+        while y < y2 {
+            fill(hdc, &rect(x, y, x + 1, y + 1), INK3());
+            y += step;
         }
     }
 
@@ -4754,41 +4518,19 @@ impl App {
             (false, false) => SEL(),
             (false, true) => SEL_HOVER(),
         };
-        if self.side_compact {
-            // круглая кнопка питания
-            let ccx = (sr.left + sr.right) / 2;
-            let ccy = (sr.top + sr.bottom) / 2;
-            let rad = (sr.right - sr.left) / 2;
-            self.glow(&sr, 16, if on { RED } else { GLOW() }, if on { 0.45 } else { 0.3 });
-            disc(hdc, ccx, ccy, rad, col, col);
-            let ir2 = rad * 2 / 5;
-            let pen = CreatePen(PS_SOLID, self.s(3).max(2), rgb(255, 255, 255));
-            let op = SelectObject(hdc, pen);
-            let brush_null = GetStockObject(NULL_BRUSH);
-            let ob = SelectObject(hdc, brush_null);
-            SetBkMode(hdc, TRANSPARENT as _);
-            // дуга питания: почти полный круг с разрывом сверху
-            Arc(hdc, ccx - ir2, ccy - ir2, ccx + ir2 + 1, ccy + ir2 + 1, ccx + ir2, ccy, ccx - ir2, ccy);
-            MoveToEx(hdc, ccx, ccy - rad / 3, null_mut());
-            LineTo(hdc, ccx, ccy + ir2 / 2);
-            SelectObject(hdc, op);
-            SelectObject(hdc, ob);
-            DeleteObject(pen);
-        } else {
-            self.glow(&sr, 18, if on { RED } else { GLOW() }, if on { 0.42 } else if dark() { 0.3 } else { 0.14 });
+        self.glow(&sr, 18, if on { RED } else { GLOW() }, if on { 0.42 } else if dark() { 0.3 } else { 0.14 });
             fill(hdc, &rect(sr.left + self.s(3), sr.top + self.s(3), sr.right + self.s(3), sr.bottom + self.s(3)), SHADOW());
             fill(hdc, &sr, col);
             let inner = rect(sr.left + self.s(5), sr.top + self.s(5), sr.right - self.s(5), sr.bottom - self.s(5));
-            dashed(hdc, &inner, if on { rgb(236, 160, 148) } else if dark() { rgb(220, 200, 255) } else { rgb(240, 224, 255) });
+            dashed(hdc, &inner, if on { rgb(236, 160, 148) } else if dark() { rgb(150, 112, 56) } else { rgb(150, 140, 122) });
             let big = match (lmb, on) {
                 (true, false) => "ВКЛЮЧИТЬ",
                 (true, true) => "ВЫКЛЮЧИТЬ",
                 (false, false) => "СТАРТ",
                 (false, true) => "СТОП",
             };
-            let bfg = rgb(255, 255, 255);
+            let bfg = if on { rgb(250, 244, 232) } else { SEL_TEXT() };
             text_caps(hdc, big, &sr, f.big, bfg, self.s(3));
-        }
         let hint2 = if lmb {
             if self.settings.zoom_on {
                 format!("{hk} — вкл · ЛКМ клики · ПКМ зум")
@@ -4800,20 +4542,14 @@ impl App {
         } else {
             format!("{hk} — везде, даже когда свёрнуто")
         };
-        if !self.side_compact {
-            let hr = rect(sr.left, sr.bottom + self.s(5), sr.right, sr.bottom + self.s(23));
-            text(hdc, &hint2, &hr, f.small, INK2(), DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        }
+        let hr = rect(sr.left, sr.bottom + self.s(5), sr.right, sr.bottom + self.s(23));
+        text(hdc, &hint2, &hr, f.small, INK2(), DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // ----- подвал -----
         let ly = self.s(self.lh - 40);
         hline_dotted(hdc, self.s(M), cw - self.s(M), ly, LINE(), self.s(4).max(3));
         let fy = self.s(self.lh - 33);
         let fh = self.s(24);
-        if self.side_compact {
-            disc(hdc, self.s(self.sb()) / 2, fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2());
-            return;
-        }
         disc(hdc, self.s(M) + self.s(6), fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2());
         let only = filter::ONLY_TARGET.load(Relaxed) && !filter::target().is_empty();
         let status = if on && !clicking() {
@@ -4848,21 +4584,6 @@ impl App {
         let vr = rect(cw - self.s(M) - self.s(80), fy, cw - self.s(M), fy + fh);
         self.text_photo(hdc, &format!("v{VERSION}"), &vr, f.small, KRAFT_SUB(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
-        // всплывающая подсказка вкладки — поверх всего (см. draw_tabs)
-        if (TAB0..TAB0 + TAB_NAMES.len() as u32).contains(&self.hover) {
-            let i = (self.hover - TAB0) as usize;
-            let (name, cap) = &TAB_NAMES[i];
-            let label = if self.side_compact { format!("{name} — {cap}") } else { cap.to_string() };
-            let tw = text_width(hdc, &label, f.small) + self.s(16);
-            let hh = self.s(24);
-            let tr = self.tab_rect(i);
-            let x = self.s(self.sb()) + self.s(8);
-            let y = ((tr.top + tr.bottom) / 2 - hh / 2).max(self.s(6));
-            let r2 = rect(x, y, x + tw, y + hh);
-            fill(hdc, &rect(r2.left + 2, r2.top + 2, r2.right + 2, r2.bottom + 2), SHADOW());
-            card(hdc, &r2, SEL(), SEL(), 0);
-            text(hdc, &label, &rect(r2.left + self.s(8), r2.top, r2.right - self.s(8), r2.bottom), f.small, SEL_TEXT(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        }
     }
 }
 
@@ -5164,12 +4885,12 @@ fn open_url(url: &str) {
     }
 }
 
-/// Windows 11: заголовок окна в сиренево-фиолетовых тонах (под общий стиль).
+/// Windows 11: заголовок окна в бумажно-картонных тонах (под общий стиль).
 unsafe fn set_caption_colors(hwnd: HWND) {
-    let cap = if dark() { rgb(38, 26, 58) } else { rgb(84, 55, 128) };
-    let txt = rgb(255, 255, 255);
-    let dark_mode: i32 = 1;
-    let border = if dark() { rgb(120, 84, 190) } else { rgb(226, 56, 122) };
+    let cap = if dark() { rgb(46, 42, 38) } else { rgb(198, 165, 118) };
+    let txt = if dark() { rgb(238, 228, 210) } else { rgb(74, 52, 26) };
+    let dark_mode: i32 = if dark() { 1 } else { 0 };
+    let border = if dark() { rgb(84, 76, 66) } else { rgb(150, 139, 120) };
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark_mode as *const i32 as _, 4);
     DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR as u32, &cap as *const u32 as _, 4);
     DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR as u32, &txt as *const u32 as _, 4);
@@ -5364,7 +5085,6 @@ fn main() {
         let kcue = wide("нажми сюда и Ctrl+V — вставь ключ");
         SendMessageW(ai_key_edit, 0x1501 /* EM_SETCUEBANNER */, 1, kcue.as_ptr() as isize);
 
-        let side_compact0 = settings.side_compact;
         let boxed = Box::new(App {
             hwnd,
             edit,
@@ -5427,7 +5147,6 @@ fn main() {
             gfx_view: 0,
             tex_scan: None,
             tiles: RefCell::new(Vec::new()),
-            side_compact: side_compact0,
             hud: weapons::Hud::new(hinst),
             sec_view: 0,
             sec_threats: Vec::new(),
