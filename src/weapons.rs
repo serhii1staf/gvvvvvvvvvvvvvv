@@ -105,7 +105,7 @@ type Pt = (f32, f32);
 /// Полигоны оружия в единичной коробке [-1..1]² (y вниз, «вправо»).
 fn weapon_shapes(kind: u8) -> Vec<Vec<Pt>> {
     let mut polys: Vec<Vec<Pt>> = Vec::new();
-    let poly = |v: &[Pt]| polys.push(v.to_vec());
+    let mut poly = |v: &[Pt]| polys.push(v.to_vec());
     match kind {
         0 => {
             // Пистолет: затвор, рамка, рукоятка
