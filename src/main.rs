@@ -604,7 +604,7 @@ impl App {
         self.r(self.cx(), 116, 250, 46)
     }
     fn bchk_rect(&self, i: usize) -> RECT {
-        self.row(192 + i as i32 * 34, 20)
+        self.row(194 + i as i32 * 35, 18)
     }
     fn undo_rect(&self) -> RECT {
         self.r(self.cx() + self.cw() - 220, 116, 220, 46)
@@ -2738,6 +2738,14 @@ impl App {
         self.invalidate();
     }
 
+    /// Текст поверх фото-фона: тёмная тень 1px + светлые буквы — читается на любом участке картинки.
+    unsafe fn text_photo(&self, hdc: HDC, s: &str, r: &RECT, font: HFONT, color: u32, flags: u32) {
+        let o = self.s(1).max(1);
+        let sh = rect(r.left + o, r.top + o, r.right + o, r.bottom + o);
+        text(hdc, s, &sh, font, rgb(24, 16, 36), flags);
+        text(hdc, s, r, font, color, flags);
+    }
+
     // ---------- рисование ----------
     unsafe fn paint(&mut self, hdc: HDC) {
         trace(&format!("paint tab={} view={}", self.tab, self.ai_view));
@@ -2790,7 +2798,10 @@ impl App {
 
     unsafe fn label(&self, hdc: HDC, txt: &str, y: i32) {
         let r = self.row(y, 16);
-        text_ex(hdc, txt, &r, self.fonts.label, INK2(), DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
+        let o = self.s(1).max(1);
+        let sh = rect(r.left + o, r.top + o, r.right + o, r.bottom + o);
+        text_ex(hdc, txt, &sh, self.fonts.label, rgb(24, 16, 36), DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
+        text_ex(hdc, txt, &r, self.fonts.label, KRAFT_INK(), DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
         // точечная линия до правого края
         let tw = text_width(hdc, txt, self.fonts.label) + txt.chars().count() as i32 * self.s(2).max(1);
         hline_dotted(hdc, r.left + tw + self.s(8), r.right, (r.top + r.bottom) / 2 + self.s(1), LINE(), self.s(3));
@@ -2901,12 +2912,12 @@ impl App {
             check_mark(hdc, &bx, INK(), self.s(2).max(2));
         }
         let tr = rect(r.left + bs + self.s(10), r.top, r.right, r.bottom);
-        text(hdc, txt, &tr, self.fonts.body, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        self.text_photo(hdc, txt, &tr, self.fonts.body, KRAFT_INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     unsafe fn note(&self, hdc: HDC, txt: &str, y: i32, h: i32) {
         let r = self.row(y, h);
-        text(hdc, txt, &r, self.fonts.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        self.text_photo(hdc, txt, &r, self.fonts.small, KRAFT_SUB(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
     /// Боковая панель: стеклянные кнопки-иконки (названия — плашкой при наведении),
@@ -3707,10 +3718,10 @@ impl App {
         } else {
             "Откроет Roblox с новыми настройками графики.".to_string()
         };
-        let mc = if self.restart_msg.starts_with('✓') { GREEN } else { INK2() };
+        let mc = if self.restart_msg.starts_with('✓') { rgb(140, 245, 175) } else { KRAFT_INK() };
         let ur = self.undo_rect();
         let mr = rect(rr.right + self.s(14), rr.top - self.s(2), ur.left - self.s(14), rr.bottom + self.s(4));
-        text(hdc, &msg, &mr, f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        self.text_photo(hdc, &msg, &mr, f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         self.action_btn(hdc, UNDO, &ur, "↺ Вернуть всё как было", false);
 
         self.label(hdc, "УСКОРЕНИЕ, ПОКА ИГРАЕШЬ · ВСЁ ВОЗВРАЩАЕТСЯ САМО", 176);
@@ -3774,8 +3785,8 @@ impl App {
         for (i, (id, t, on, n)) in rows.iter().enumerate() {
             let r = self.bchk_rect(i);
             self.checkbox(hdc, *id, &r, t, *on);
-            let nr = rect(r.left + self.s(28), r.bottom - self.s(1), r.right, r.bottom + self.s(14));
-            text(hdc, n, &nr, f.small, INK2(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            let nr = rect(r.left + self.s(28), r.bottom - self.s(2), r.right, r.bottom + self.s(11));
+            self.text_photo(hdc, n, &nr, f.small, KRAFT_SUB(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
 
         // что включено прямо сейчас
@@ -3813,12 +3824,14 @@ impl App {
         };
         let tr = rect(sr.left + self.s(12), sr.top + self.s(5), sr.right - self.s(10), sr.bottom - self.s(3));
         text(hdc, &st, &tr, f.body_b, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-        self.note(
+        let srn = self.row(600, 24);
+        self.text_photo(
             hdc,
-            "Безопасно: в игры и их память ничего не пишем, разгона и драйверов нет — железу ничего не грозит. Всё, что \
-             меняется, программа запоминает и возвращает сама (даже после сбоя), а кнопка выше возвращает всё сразу.",
-            592,
-            34,
+            "Безопасно: память игры не читаем, разгона и драйверов нет — всё вернётся само.",
+            &srn,
+            f.small,
+            KRAFT_SUB(),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
     }
 
@@ -4349,12 +4362,12 @@ impl App {
         text(hdc, &slots.to_string(), &cr_, f.key, INK(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         self.option(hdc, WG_PLUS, &self.wg_plus_rect(), "+", false, f.title);
         let hint = rect(self.cl() + self.s(180), self.s(216), self.cr() - self.s(215), self.s(262));
-        text(
+        self.text_photo(
             hdc,
             "Колесо вверх — выбор левее по кругу, вниз — правее. Круг висит слева внизу экрана и не мешает: сквозь него видно игру и можно кликать насквозь.",
             &hint,
             f.small,
-            INK2(),
+            KRAFT_SUB(),
             DT_LEFT | DT_WORDBREAK | DT_VCENTER,
         );
 
@@ -4398,12 +4411,12 @@ impl App {
         }
         let note = self.row(512, 40);
         dashed(hdc, &note, LINE());
-        text(
+        self.text_photo(
             hdc,
             "Колесико просто нажимает цифру 1–9 — как палец. В игру ничего не внедряется, античит это не злит.",
             &rect(note.left + self.s(12), note.top, note.right - self.s(12), note.bottom),
             f.small,
-            INK2(),
+            KRAFT_SUB(),
             DT_LEFT | DT_WORDBREAK | DT_VCENTER,
         );
     }
@@ -4437,18 +4450,18 @@ impl App {
             if self.sec_threats.is_empty() {
                 if self.sec_msg.is_empty() {
                     let r = rect(self.cl(), self.s(292), self.cr(), self.s(420));
-                    text(
+                    self.text_photo(
                         hdc,
                         "Программа смотрит на: процессы и их нагрузку на CPU (майнеры грузят его почти полностью), автозагрузку (реестр и папка «Автозагрузка»), задания планировщика, службы Windows, сетевые соединения майнеров (stratum-протоколы, типичные порты).\n\nНичего подозрительного — ничего не трогает и никуда не лезет. Перед любым удалением спросит разрешение — сначала объяснит, зачем и что произойдёт.",
                         &r,
                         f.body,
-                        INK2(),
+                        KRAFT_SUB(),
                         DT_LEFT | DT_WORDBREAK | DT_TOP,
                     );
                 } else {
                     let r = rect(self.cl(), self.s(300), self.cr(), self.s(340));
-                    let c = if self.sec_msg.starts_with('✓') { GREEN } else { INK2() };
-                    text(hdc, &self.sec_msg, &r, f.body, c, DT_LEFT | DT_WORDBREAK | DT_TOP);
+                    let c = if self.sec_msg.starts_with('✓') { rgb(140, 245, 175) } else { KRAFT_INK() };
+                    self.text_photo(hdc, &self.sec_msg, &r, f.body, c, DT_LEFT | DT_WORDBREAK | DT_TOP);
                 }
             } else {
                 self.label(hdc, "НАШЛОСЬ · «КАРАНТИН» УБИРАЕТ В КАРАНТИН", 272);
@@ -4480,8 +4493,8 @@ impl App {
                 }
                 if !self.sec_msg.is_empty() {
                     let r = rect(self.cl(), self.s(600), self.cr(), self.s(626));
-                    let c = if self.sec_msg.starts_with('✓') { GREEN } else { INK2() };
-                    text(hdc, &self.sec_msg, &r, f.small, c, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    let c = if self.sec_msg.starts_with('✓') { rgb(140, 245, 175) } else { KRAFT_INK() };
+                    self.text_photo(hdc, &self.sec_msg, &r, f.small, c, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 }
             }
         } else {
@@ -4493,12 +4506,12 @@ impl App {
             } else {
                 format!("Установлено: {n} {} · сверху самые большие", plural(n, "программа", "программы", "программ"))
             };
-            text(hdc, &htxt, &head, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            self.text_photo(hdc, &htxt, &head, f.small, KRAFT_SUB(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             self.option(hdc, SEC_UP, &self.sec_up_rect(), "▲", false, f.small);
             self.option(hdc, SEC_DOWN, &self.sec_down_rect(), "▼", false, f.small);
             if self.sec_apps.is_empty() && !self.sec_apps_loaded {
                 let r = rect(self.cl(), self.s(250), self.cr(), self.s(300));
-                text(hdc, "Читаю реестр…", &r, f.body, INK2(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                self.text_photo(hdc, "Читаю реестр…", &r, f.body, KRAFT_INK(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             let start = self.sec_apps_scroll;
             let show = self.sec_apps.len().saturating_sub(start).min(9);
@@ -4537,8 +4550,14 @@ impl App {
             self.option(hdc, SEC_REFRESH, &self.sec_refresh_rect(), "Обновить список", false, f.small);
             if !self.sec_msg.is_empty() {
                 let r = rect(self.cl(), self.s(546), self.cr(), self.s(566));
-                let c = if self.sec_msg.starts_with('✓') { GREEN } else if self.sec_msg.starts_with("Не ") { RED } else { INK2() };
-                text(hdc, &self.sec_msg, &r, f.small, c, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                let c = if self.sec_msg.starts_with('✓') {
+                    rgb(140, 245, 175)
+                } else if self.sec_msg.starts_with("Не ") {
+                    rgb(255, 140, 150)
+                } else {
+                    KRAFT_INK()
+                };
+                self.text_photo(hdc, &self.sec_msg, &r, f.small, c, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
         }
     }
@@ -4611,8 +4630,8 @@ impl App {
              Roblox — так же делает Bloxstrap: меняется только картинка у тебя на экране, оригинал хранится рядом."
                 .to_string()
         };
-        let mc = if self.xh_msg.starts_with('✓') { GREEN } else { INK2() };
-        text(hdc, &msg, &tr, f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        let mc = if self.xh_msg.starts_with('✓') { rgb(140, 245, 175) } else { KRAFT_INK() };
+        self.text_photo(hdc, &msg, &tr, f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         self.note(
             hdc,
             "Скины и фото на оружие в чужой игре так не сделать: оружие — часть игры на сервере, его можно поменять \
@@ -4630,14 +4649,14 @@ impl App {
         let lmb = trig == TRIGGER_LMB;
 
         // ----- шапка -----
-        text(hdc, "Автокликер", &self.r(M, 10, 320, 36), f.title, KRAFT_INK(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        text(hdc, "Автокликер", &self.r(M, 10, 320, 36), f.title, INK(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         if self.game.name.is_empty() {
             text(
                 hdc,
                 "кликает за тебя · для Roblox и других игр",
                 &self.r(M + 1, 44, 420, 16),
                 f.sub,
-                KRAFT_SUB(),
+                INK2(),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER,
             );
         } else {
@@ -4653,7 +4672,7 @@ impl App {
                 &gname,
                 &self.r(M + 16, 44, 460, 16),
                 f.sub,
-                KRAFT_INK(),
+                INK(),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
             );
         }
@@ -4773,18 +4792,18 @@ impl App {
         }
         let hint2 = if lmb {
             if self.settings.zoom_on {
-                format!("{hk} — вкл/выкл · держи ЛКМ — клики, ПКМ — зум")
+                format!("{hk} — вкл · ЛКМ клики · ПКМ зум")
             } else {
-                format!("или {hk} — в любой программе, даже когда окно свёрнуто")
+                format!("{hk} — везде, даже когда свёрнуто")
             }
         } else if trig == TRIGGER_HOLD {
-            format!("или держи {hk} — в любой программе")
+            format!("Держи {hk} — клики везде")
         } else {
-            format!("или {hk} — в любой программе, даже свёрнутой")
+            format!("{hk} — везде, даже когда свёрнуто")
         };
         if !self.side_compact {
-            let hr = rect(sr.left, sr.bottom + self.s(5), sr.right, sr.bottom + self.s(24));
-            text(hdc, &hint2, &hr, f.small, KRAFT_SUB(), DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+            let hr = rect(sr.left, sr.bottom + self.s(5), sr.right, sr.bottom + self.s(23));
+            text(hdc, &hint2, &hr, f.small, INK2(), DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
 
         // ----- подвал -----
@@ -4828,7 +4847,7 @@ impl App {
         let sr2 = rect(self.s(M) + self.s(20), fy, cw - self.s(M) - self.s(80), fy + fh);
         text(hdc, &status, &sr2, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         let vr = rect(cw - self.s(M) - self.s(80), fy, cw - self.s(M), fy + fh);
-        text(hdc, &format!("v{VERSION}"), &vr, f.small, INK3(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        self.text_photo(hdc, &format!("v{VERSION}"), &vr, f.small, KRAFT_SUB(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
         // всплывающая подсказка вкладки — поверх всего (см. draw_tabs)
         if (TAB0..TAB0 + TAB_NAMES.len() as u32).contains(&self.hover) {
