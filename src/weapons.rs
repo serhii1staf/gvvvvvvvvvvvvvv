@@ -309,22 +309,37 @@ impl Canvas {
             }
         }
     }
-    /// Оружие в прямоугольнике (цвет прямой 0..1).
+    /// Оружие в прямоугольнике (цвет прямой 0..1). Единый масштаб по bbox — силуэт не сплющивается.
     fn weapon(&mut self, x: f32, y: f32, w: f32, h: f32, kind: u8, col: (f32, f32, f32), a: f32) {
         let polys = weapon_shapes(kind);
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for p in &polys {
+            for &(px, py) in p {
+                x0 = x0.min(px);
+                y0 = y0.min(py);
+                x1 = x1.max(px);
+                y1 = y1.max(py);
+            }
+        }
+        let bw = (x1 - x0).max(0.01);
+        let bh = (y1 - y0).max(0.01);
+        let s = (w / bw).min(h / bh);
+        let cx0 = (x0 + x1) * 0.5;
+        let cy0 = (y0 + y1) * 0.5;
+        let dx = x + w * 0.5;
+        let dy = y + h * 0.5;
         let px0 = x.max(0.0) as i32;
         let py0 = y.max(0.0) as i32;
         let px1 = (x + w).min(self.w as f32) as i32;
         let py1 = (y + h).min(self.h as f32) as i32;
-        let k = (w.min(h)) * 0.5; // единица SDF = 1 радиан коробки; переводим в px
         for yy in py0..py1 {
-            let uy = ((yy as f32 + 0.5 - y) / h) * 2.0 - 1.0;
+            let uy = (yy as f32 + 0.5 - dy) / s + cy0;
             for xx in px0..px1 {
-                let ux = ((xx as f32 + 0.5 - x) / w) * 2.0 - 1.0;
+                let ux = (xx as f32 + 0.5 - dx) / s + cx0;
                 let mut m: f32 = 0.0;
                 for p in &polys {
                     let d = poly_sdf(ux, uy, p);
-                    m = m.max((0.5 - d * k).clamp(0.0, 1.0));
+                    m = m.max((0.5 - d * s).clamp(0.0, 1.0));
                 }
                 if m > 0.0 {
                     self.over_px(xx, yy, col.0, col.1, col.2, a * m);

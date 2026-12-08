@@ -4348,7 +4348,7 @@ impl App {
         let cr_ = self.wg_count_rect();
         text(hdc, &slots.to_string(), &cr_, f.key, INK(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         self.option(hdc, WG_PLUS, &self.wg_plus_rect(), "+", false, f.title);
-        let hint = rect(self.cl() + self.s(180), self.s(200), self.cr() - self.s(215), self.s(262));
+        let hint = rect(self.cl() + self.s(180), self.s(216), self.cr() - self.s(215), self.s(262));
         text(
             hdc,
             "Колесо вверх — выбор левее по кругу, вниз — правее. Круг висит слева внизу экрана и не мешает: сквозь него видно игру и можно кликать насквозь.",
@@ -4400,7 +4400,7 @@ impl App {
         dashed(hdc, &note, LINE());
         text(
             hdc,
-            "В игру ничего не внедряется: колесико просто нажимает цифру — как палец. Работает в любой игре, где оружие и предметы переключаются клавишами 1..9 (почти все шутеры Roblox). Античит это не злит — это те же нажатия клавиш, что и твои собственные.",
+            "Колесико просто нажимает цифру 1–9 — как палец. В игру ничего не внедряется, античит это не злит.",
             &rect(note.left + self.s(12), note.top, note.right - self.s(12), note.bottom),
             f.small,
             INK2(),
@@ -4411,7 +4411,7 @@ impl App {
     /// Вкладка «Безопасность»: проверка на вирусы и майнеры, карантин, удаление программ.
     unsafe fn draw_security(&self, hdc: HDC) {
         let f = &self.fonts;
-        self.label(hdc, "ЗАЩИТА ОТ ВИРУСОВ И МАЙНЕРОВ", 96);
+        self.label(hdc, "ЗАЩИТА ОТ ВИРУСОВ И МАЙНЕРОВ", 78);
         for (i, t) in ["Проверка", "Какие программы"].iter().enumerate() {
             self.option(hdc, SEC_VIEW0 + i as u32, &self.sec_view_rect(i), t, self.sec_view as usize == i, f.body_b);
         }
@@ -4521,10 +4521,10 @@ impl App {
                 let sz = if app_.size_kb > 0 { security::human_size(app_.size_kb) } else { "—".to_string() };
                 text(hdc, &sz, &zr, f.body_b, fg, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             }
-            let note = rect(self.cl(), self.s(566), self.cr(), self.s(592));
+            let note = rect(self.cl(), self.s(556), self.cr(), self.s(594));
             text(
                 hdc,
-                "Удаляется штатным деинсталлятором программы — как через «Параметры → Приложения». Сначала спросит разрешение.",
+                "Удаляется штатным деинсталлятором — как через «Параметры → Приложения».",
                 &note,
                 f.small,
                 INK2(),
