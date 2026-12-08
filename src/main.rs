@@ -298,16 +298,16 @@ const TAB_DISK: u8 = 9;
 /// id кнопки этой вкладки (1..=9 — первые девять; 10 занят чипами интервала)
 const TAB_DISK_ID: u32 = 459;
 /// вкладка «Место на диске»
-const DSK_CLEAN: u32 = 520;
-const DSK_CAT0: u32 = 521; // 521..=530 — пункты очистки
-const DSK_OPEN0: u32 = 531; // 531..=538 — «Открыть» у большой папки
-const DSK_MOVE0: u32 = 540; // 540..=547 — «Перенести на D:»
-const DSK_APPS: u32 = 549;
-const DSK_DRV0: u32 = 550; // 550..=553 — карточки дисков
+const DSK_CLEAN: u32 = 700;
+const DSK_CAT0: u32 = 701; // 701..=710 — пункты очистки
+const DSK_OPEN0: u32 = 711; // 711..=718 — «Открыть» у большой папки
+const DSK_MOVE0: u32 = 720; // 720..=727 — «Перенести на D:»
+const DSK_APPS: u32 = 729;
+const DSK_DRV0: u32 = 730; // 730..=733 — карточки дисков
 /// «Настройки записи» (отдельная страница, чтобы на главной было только нужное)
-const REC_SETS: u32 = 560;
-const REC_SET_BACK: u32 = 561;
-const REC_DRV0: u32 = 562; // 562..=564 — куда сохранять: диск
+const REC_SETS: u32 = 740;
+const REC_SET_BACK: u32 = 741;
+const REC_DRV0: u32 = 742; // 742..=744 — куда сохранять: диск
 /// имена разделов для ИИ ([[hide:fps]]) — по порядку вкладок 1..8
 const TAB_KEYS: [&str; 9] = ["zoom", "where", "gfx", "fps", "xhair", "smart", "ai", "rec", "disk"];
 const TAB_NAMES: [(&str, &str); 10] = [
@@ -1938,12 +1938,12 @@ impl App {
                 self.rec_view = 0;
                 self.rec_files = rec::recent(REC_NMAX);
             }
-            REC_DRV0..=564 => {
+            REC_DRV0..=744 => {
                 if let Some(d) = disk::drives().get((id - REC_DRV0) as usize).cloned() {
                     self.rec_pick_drive(d.letter);
                 }
             }
-            DSK_CAT0..=530 => {
+            DSK_CAT0..=710 => {
                 let i = (id - DSK_CAT0) as usize;
                 self.dsk_sel[i] = !self.dsk_sel[i];
                 let v: String = self.dsk_sel.iter().map(|&b| if b { '1' } else { '0' }).collect();
@@ -1961,17 +1961,17 @@ impl App {
                 }
             }
             DSK_APPS => open_url("ms-settings:appsfeatures"),
-            DSK_DRV0..=553 => {
+            DSK_DRV0..=733 => {
                 if let Some(d) = disk::drives().get((id - DSK_DRV0) as usize) {
                     open_url(&format!("{}:\\", d.letter));
                 }
             }
-            DSK_OPEN0..=538 => {
+            DSK_OPEN0..=718 => {
                 if let Some(b) = disk::big().get((id - DSK_OPEN0) as usize) {
                     open_url(&b.path.to_string_lossy());
                 }
             }
-            DSK_MOVE0..=547 => {
+            DSK_MOVE0..=727 => {
                 let big = disk::big();
                 let other = disk::other_drive(disk::system_letter());
                 if let (Some(b), Some(d)) = (big.get((id - DSK_MOVE0) as usize), other) {
