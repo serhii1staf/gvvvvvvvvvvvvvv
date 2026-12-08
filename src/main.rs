@@ -4662,14 +4662,14 @@ impl App {
             // индикатор запущенной игры
             disc(hdc, self.s(M + 6), self.s(54), self.s(5), GREEN, rgb(25, 80, 40));
             let gname = if self.game.is_roblox() && self.rbx.in_game && !self.rbx.game_name.is_empty() {
-                format!("запущена игра: Roblox · {}", self.rbx.game_name)
+                format!("запущена игра: {}", self.rbx.game_name)
             } else {
                 format!("запущена игра: {}", self.game.name)
             };
             text(
                 hdc,
                 &gname,
-                &self.r(M + 16, 44, self.sb() - M - 24, 16),
+                &self.r(M + 16, 44, self.sb() - M - 20, 16),
                 f.sub,
                 INK(),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
