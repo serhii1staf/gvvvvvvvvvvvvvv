@@ -592,7 +592,7 @@ pub fn background_texture(w: i32, h: i32, header: i32, scale: f32) -> Vec<u32> {
         let oy = (bh as f32 - sh) * 0.5;
         // в тёмной теме фото прячем глубже под бумагу, в светлой — чуть сильнее видно
         let dark = dark();
-        let alpha = if dark { 0.34 } else { 0.46 };
+        let alpha = if dark { 0.34 } else { 0.54 };
         let dim = if dark { 0.55 } else { 0.92 };
         let sample = |fx: f32, fy: f32| -> (f32, f32, f32) {
             let fx = fx.clamp(0.0, bw as f32 - 1.001);

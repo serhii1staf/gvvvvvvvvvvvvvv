@@ -2706,8 +2706,12 @@ impl App {
     /// Текст поверх фото-фона: тёмная тень 1px + светлые буквы — читается на любом участке картинки.
     unsafe fn text_photo(&self, hdc: HDC, s: &str, r: &RECT, font: HFONT, color: u32, flags: u32) {
         let o = self.s(1).max(1);
-        let sh = rect(r.left + o, r.top + o, r.right + o, r.bottom + o);
-        text(hdc, s, &sh, font, rgb(24, 16, 36), flags);
+        let halo = if dark() { rgb(24, 18, 12) } else { rgb(243, 237, 224) };
+        // подложка в 4 стороны + по диагонали — буквы отделяются от фото
+        for (dx, dy) in [(-o, 0), (o, 0), (0, -o), (0, o), (-o, -o), (o, -o), (-o, o), (o, o)] {
+            let sh = rect(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
+            text(hdc, s, &sh, font, halo, flags);
+        }
         text(hdc, s, r, font, color, flags);
     }
 
@@ -2762,6 +2766,12 @@ impl App {
 
     unsafe fn label(&self, hdc: HDC, txt: &str, y: i32) {
         let r = self.row(y, 16);
+        let o = self.s(1).max(1);
+        let halo = if dark() { rgb(24, 18, 12) } else { rgb(243, 237, 224) };
+        for (dx, dy) in [(-o, 0), (o, 0), (0, -o), (0, o)] {
+            let sh = rect(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
+            text_ex(hdc, txt, &sh, self.fonts.label, halo, DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
+        }
         text_ex(hdc, txt, &r, self.fonts.label, INK2(), DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
         // точечная линия до правого края
         let tw = text_width(hdc, txt, self.fonts.label) + txt.chars().count() as i32 * self.s(2).max(1);
@@ -3035,7 +3045,7 @@ impl App {
             format!("≈ {rate} кликов в секунду. Меньше число — быстрее.")
         };
         let ir = rect(fr.right + self.s(14), fr.top, self.cr(), fr.bottom);
-        text(hdc, &info, &ir, f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        self.text_photo(hdc, &info, &ir, f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         for (i, v) in CHIPS.iter().enumerate() {
             self.option(hdc, CHIP0 + i as u32, &self.chip_rect(i), &v.to_string(), cur == *v, f.body);
         }
@@ -3972,7 +3982,7 @@ impl App {
         RestoreDC(hdc, -1);
         if scroll < maxs {
             let r = rect(cr.right - self.s(170), cr.top + self.s(4), cr.right - self.s(8), cr.top + self.s(20));
-            text(hdc, "▲ колесо мыши — выше", &r, f.small, INK3(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            self.text_photo(hdc, "▲ колесо мыши — выше", &r, f.small, INK3(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
 
         for (k, (t, _)) in AI_QUESTIONS.iter().enumerate() {
@@ -3996,7 +4006,7 @@ impl App {
         } else {
             format!("⚠ Выбран {}, но ключ не вставлен — нажми «⚙ Ключ и модель».", ai::PROVIDERS[pi].name)
         };
-        text(hdc, &kt, &kr, f.small, if pi != 0 && has_key { GREEN } else { INK2() }, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        self.text_photo(hdc, &kt, &kr, f.small, if pi != 0 && has_key { GREEN } else { INK2() }, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         self.action_btn(hdc, AI_SETTINGS, &sr, "⚙ Ключ и модель", pi == 0 || !has_key);
         self.checkbox(
             hdc,
@@ -4546,7 +4556,7 @@ impl App {
             format!("{hk} — везде, даже когда свёрнуто")
         };
         let hr = rect(sr.left, sr.bottom + self.s(5), sr.right, sr.bottom + self.s(23));
-        text(hdc, &hint2, &hr, f.small, INK2(), DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        self.text_photo(hdc, &hint2, &hr, f.small, INK2(), DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // ----- подвал -----
         let ly = self.s(self.lh - 40);
