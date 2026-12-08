@@ -191,7 +191,7 @@ fn poly_sdf(px: f32, py: f32, poly: &[Pt]) -> f32 {
         let (xj, yj) = poly[j];
         d = d.min(seg_dist(px, py, xj, yj, xi, yi));
         if (yi > py) != (yj > py) {
-            let xint = xj + (yi - yj) * (px - xj) / (yi - yj);
+            let xint = xj + (py - yj) * (xi - xj) / (yi - yj);
             if px < xint {
                 inside = !inside;
             }
