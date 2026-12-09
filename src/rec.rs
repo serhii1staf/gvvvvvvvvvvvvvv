@@ -19,6 +19,7 @@ use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings, MinimumUpdateIntervalSettings,
     SecondaryWindowSettings, Settings,
 };
+use windows_capture::watermark::{Watermark, WatermarkData};
 use windows_capture::window::Window;
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
@@ -605,14 +606,28 @@ fn enc_params(hwnd: isize, opts: &Opts) -> EncParams {
     EncParams { w, h, fps, bitrate }
 }
 
+/// Один дескриптор на процесс: включили/выключили — действует на все текущие и будущие записи.
+static WATERMARK: std::sync::OnceLock<Watermark> = std::sync::OnceLock::new();
+
+fn watermark_handle() -> Watermark {
+    WATERMARK.get_or_init(|| Watermark::new(None)).clone()
+}
+
+/// Показать/убрать встроенный водяной знак на видео (записи и «Повтор»). None — убрать.
+pub fn set_watermark(data: Option<WatermarkData>) {
+    watermark_handle().set(data);
+}
+
 fn new_encoder(p: EncParams, audio: bool, path: &Path) -> Result<VideoEncoder, String> {
-    VideoEncoder::new(
+    let mut enc = VideoEncoder::new(
         VideoSettingsBuilder::new(p.w, p.h).sub_type(VideoSettingsSubType::H264).bitrate(p.bitrate).frame_rate(p.fps),
         if audio { AudioSettingsBuilder::default() } else { AudioSettingsBuilder::default().disabled(true) },
         ContainerSettingsBuilder::default(),
         path,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    enc.set_watermark(watermark_handle());
+    Ok(enc)
 }
 
 fn begin(hwnd: isize, opts: Opts) -> Result<Session, String> {

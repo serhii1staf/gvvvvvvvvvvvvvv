@@ -789,9 +789,16 @@ pub struct VideoEncoder {
     clock: std::time::Instant,
     /// frames skipped because every surface was still being encoded
     dropped: u64,
+    /// AutoClicker patch: встроенный водяной знак (рисуется в кэшированную поверхность)
+    watermark: Option<crate::watermark::WatermarkDrawer>,
 }
 
 impl VideoEncoder {
+    /// Включить встроенный водяной знак (поверх снятого кадра, до кодировщика).
+    pub fn set_watermark(&mut self, handle: crate::watermark::Watermark) {
+        self.watermark = Some(crate::watermark::WatermarkDrawer::new(handle));
+    }
+
     fn create_cached_surface(
         device: &ID3D11Device,
         width: u32,
@@ -1097,6 +1104,7 @@ impl VideoEncoder {
             dropped: 0,
             started,
             queued,
+            watermark: None,
         })
     }
 
@@ -1249,6 +1257,7 @@ impl VideoEncoder {
             dropped: 0,
             started,
             queued,
+            watermark: None,
         })
     }
 
@@ -1293,6 +1302,9 @@ impl VideoEncoder {
         if stale {
             self.ring.clear();
             self.ring_pos = 0;
+            if let Some(d) = self.watermark.as_ref() {
+                d.clear_targets();
+            }
         }
         let now = self.clock.elapsed().as_millis() as u64 + 1;
         let seen = self.processed_seen.load(atomic::Ordering::Relaxed);
@@ -1351,6 +1363,18 @@ impl VideoEncoder {
                     0,
                     Some(&source_box),
                 );
+            }
+        }
+
+        // водяной знак — поверх уже скопированного кадра (в той же immediate context)
+        if let Some(d) = self.watermark.as_ref() {
+            let rgba = match frame_format {
+                ColorFormat::Rgba8 => Some(true),
+                ColorFormat::Bgra8 => Some(false),
+                _ => None, // Rgba16F — пропускаем знак, запись важнее
+            };
+            if let Some(rgba) = rgba {
+                d.draw(&cache.texture.0, rgba, tw, th);
             }
         }
 

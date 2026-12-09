@@ -191,4 +191,6 @@ pub mod monitor;
 pub mod settings;
 /// Contains functionality for working with windows and capturing specific windows:
 /// [`crate::window::Window`].
+pub mod watermark;
+
 pub mod window;

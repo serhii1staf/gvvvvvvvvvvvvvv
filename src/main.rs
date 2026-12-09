@@ -27,6 +27,7 @@ mod web;
 mod overlay;
 mod player;
 mod settings;
+mod icons;
 mod share;
 mod disk;
 mod sysinfo;
@@ -227,6 +228,7 @@ const REC_SEL0: u32 = 440; // 440..=445 — галочки «в склейку»
 const REC_JOIN: u32 = 446;
 const REC_HK0: u32 = 447; // 447..=448 — сменить клавишу записи / скриншота
 const REC_OVL: u32 = 449;
+const REC_WM: u32 = 452; // «Водяной знак игры» в настройках записи
 /// «✨ ИИ-монтаж» в списке записей и в редакторе
 const REC_AIMT: u32 = 450;
 const ED_AIMT: u32 = 428;
@@ -510,6 +512,8 @@ struct App {
     dsk_confirm: Option<PathBuf>,
     dsk_gen: u64,
     rec_msg: String,
+    /// что последним ушло в водяной знак на видео (ключ «игра|иконка»)
+    wm_game: Option<String>,
     rec_files: Vec<std::path::PathBuf>,
     /// идёт замер FPS (без ускорения → с ускорением)
     fps_test: Option<FpsTest>,
@@ -585,6 +589,8 @@ struct App {
     icon_px: Option<Img>,
     /// свечения, собранные во время рисования: (прямоугольник, радиус, цвет, сила)
     glows: RefCell<Vec<(RECT, i32, u32, f32)>>,
+    /// иконки, которые нужно наложить на пиксельную фазу (x, y, имя, «выбрано», размер)
+    icon_reqs: std::cell::RefCell<Vec<(i32, i32, &'static str, bool, i32)>>,
     /// свой прицел поверх игры
     xhair: xhair::Crosshair,
     xh_img: Option<Img>,
@@ -1508,6 +1514,7 @@ impl App {
                 v.push((REC_AUDIO, self.rec_chk_rect(1)));
                 v.push((REC_CROP, self.rec_chk_rect(2)));
                 v.push((REC_OVL, self.rec_chk_rect(3)));
+                v.push((REC_WM, self.rec_chk_rect(4)));
                 for i in 0..2 {
                     v.push((REC_FPS0 + i as u32, self.rec_opt_rect(i)));
                 }
@@ -3187,6 +3194,11 @@ impl App {
                 let on = self.settings.x("rec_ovl") == "0";
                 self.settings.set_x("rec_ovl", if on { "" } else { "0" });
             }
+            REC_WM => {
+                let on = self.settings.x("wm") == "0";
+                self.settings.set_x("wm", if on { "" } else { "0" });
+                self.wm_sync();
+            }
             ED_BACK => {
                 player::send(player::Cmd::Close);
                 self.rec_view = 0;
@@ -3272,6 +3284,7 @@ impl App {
         if let Some(i) = rbxinfo::snapshot() {
             self.rbx = i;
         }
+        self.wm_sync();
         self.scale_rbx_images();
         self.invalidate();
     }
@@ -3669,6 +3682,14 @@ impl App {
                 self.update_xhair();
             }
             "undo" => self.undo_all(),
+            "wm_on" => {
+                self.settings.set_x("wm", "");
+                self.wm_sync();
+            }
+            "wm_off" => {
+                self.settings.set_x("wm", "0");
+                self.wm_sync();
+            }
             _ => {}
         }
     }
@@ -4999,6 +5020,7 @@ impl App {
         buf.copy_from_slice(&self.texture[..n]);
 
         self.glows.borrow_mut().clear();
+        self.icon_reqs.borrow_mut().clear();
         let boot_ms = self.boot.elapsed().as_secs_f32() * 1000.0;
         if boot_ms < SPLASH_MS {
             // экран загрузки; запоминаем его, чтобы потом плавно перейти к содержимому
@@ -5013,6 +5035,11 @@ impl App {
                 let mut px = Px { p: buf, w: cw, h: ch };
                 for (r, rad, c, k) in self.glows.borrow().iter() {
                     px.glow(r, *rad, *c, *k, Some(&self.texture));
+                }
+                for (x, y, name, sel, size) in self.icon_reqs.borrow_mut().drain(..) {
+                    if let Some(im) = icons::get(name, sel, size) {
+                        px.image(&im, x - im.w / 2, y - im.h / 2, false);
+                    }
                 }
                 self.draw_images(&mut px);
             }
@@ -5223,11 +5250,14 @@ impl App {
             } else {
                 card(hdc, &r, CARD(), LINE(), self.s(2));
             }
-            if compact {
-                self.tab_icon(hdc, i, (r.left + r.right) / 2, (r.top + r.bottom) / 2, self.s(17), fg);
-                continue;
+            let (icx, icy, isize_) = if compact {
+                ((r.left + r.right) / 2, (r.top + r.bottom) / 2, self.s(17))
+            } else {
+                (r.left + self.s(18), (r.top + r.bottom) / 2, self.s(17))
+            };
+            if let Some(name) = icons::tab_name(i) {
+                self.icon_reqs.borrow_mut().push((icx, icy, name, sel, isize_));
             }
-            self.tab_icon(hdc, i, r.left + self.s(18), (r.top + r.bottom) / 2, self.s(16), fg);
             let pad = self.s(38);
             let t1 = rect(r.left + pad, r.top + self.s(2), r.right - self.s(8), r.top + self.s(19));
             text(hdc, name, &t1, f.body_b, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -5272,161 +5302,6 @@ impl App {
         ];
         Polyline(hdc, pts.as_ptr(), 3);
         SelectObject(hdc, op);
-        DeleteObject(pen);
-    }
-
-    /// Иконка вкладки (GDI), рисуется в квадрате size×size с центром (cx, cy).
-    unsafe fn tab_icon(&self, hdc: HDC, idx: usize, cx: i32, cy: i32, size: i32, color: u32) {
-        let u = |v: f32| (v * size as f32 / 20.0).round() as i32; // 20 — условная единица
-        let pen = CreatePen(PS_SOLID, self.s(2).max(2), color);
-        let op = SelectObject(hdc, pen);
-        let null_brush = GetStockObject(NULL_BRUSH);
-        let ob = SelectObject(hdc, null_brush);
-        SetBkMode(hdc, TRANSPARENT as _);
-        let seg = |x1: f32, y1: f32, x2: f32, y2: f32| {
-            MoveToEx(hdc, cx + u(x1), cy + u(y1), null_mut());
-            LineTo(hdc, cx + u(x2), cy + u(y2));
-        };
-        // залитый круг (глаза, шестерёнка, точка на диске…)
-        let dot = |x: f32, y: f32, r: f32| {
-            let b = CreateSolidBrush(color);
-            let o = SelectObject(hdc, b);
-            Ellipse(hdc, cx + u(x - r), cy + u(y - r), cx + u(x + r) + 1, cy + u(y + r) + 1);
-            SelectObject(hdc, o);
-            DeleteObject(b);
-        };
-        // залитый многоугольник
-        let fill_poly = |pts: &[(f32, f32)]| {
-            let p: Vec<POINT> = pts.iter().map(|&(x, y)| POINT { x: cx + u(x), y: cy + u(y) }).collect();
-            let b = CreateSolidBrush(color);
-            let o = SelectObject(hdc, b);
-            Polygon(hdc, p.as_ptr(), p.len() as i32);
-            SelectObject(hdc, o);
-            DeleteObject(b);
-        };
-        // полукруг-пружина спидометра: дуга от 180° до 0° через верх
-        let arc_top = |r: f32| {
-            let mut pts: Vec<POINT> = Vec::with_capacity(17);
-            for k in 0..=16 {
-                let t = std::f32::consts::PI * k as f32 / 16.0;
-                pts.push(POINT { x: cx - (t.cos() * u(r) as f32) as i32, y: cy - (t.sin() * u(r) as f32) as i32 });
-            }
-            Polyline(hdc, pts.as_ptr(), pts.len() as i32);
-        };
-        match idx {
-            0 => {
-                // мышь: корпус, колесо, разделитель кнопок
-                RoundRect(hdc, cx - u(6.5), cy - u(9.0), cx + u(6.5) + 1, cy + u(9.0) + 1, u(11.0), u(11.0));
-                seg(0.0, -9.0, 0.0, -2.0);
-                seg(-6.5, -2.0, 6.5, -2.0);
-                seg(0.0, -6.5, 0.0, -4.5); // колесо
-            }
-            1 => {
-                // лупа: круг + ручка от края круга
-                Ellipse(hdc, cx + u(-8.0), cy + u(-8.0), cx + u(4.0) + 1, cy + u(4.0) + 1);
-                seg(2.6, 2.6, 9.5, 9.5);
-            }
-            2 => {
-                // «где»: мишень — два кольца и точка
-                let r1 = u(8.0);
-                let r2 = u(4.0);
-                Ellipse(hdc, cx - r1, cy - r1, cx + r1 + 1, cy + r1 + 1);
-                Ellipse(hdc, cx - r2, cy - r2, cx + r2 + 1, cy + r2 + 1);
-                dot(0.0, 0.0, 1.1);
-            }
-            3 => {
-                // «графика»: рамка, гора, солнце
-                RoundRect(hdc, cx - u(9.0), cy - u(7.0), cx + u(9.0) + 1, cy + u(7.0) + 1, u(2.5), u(2.5));
-                let pts = [
-                    POINT { x: cx - u(9.0), y: cy + u(3.0) },
-                    POINT { x: cx - u(4.0), y: cy - u(2.5) },
-                    POINT { x: cx + u(0.5), y: cy + u(1.5) },
-                    POINT { x: cx + u(4.0), y: cy - u(1.5) },
-                    POINT { x: cx + u(9.0), y: cy + u(4.5) },
-                ];
-                Polyline(hdc, pts.as_ptr(), 5);
-                dot(4.6, -3.6, 1.2); // солнце
-            }
-            4 => {
-                // «FPS»: спидометр — дуга, стрелка, точка
-                arc_top(8.0);
-                seg(0.0, 4.0, 0.0, 2.0); // ножка спидометра
-                seg(0.0, 2.0, 4.0, -3.0); // стрелка
-                dot(0.0, 2.0, 1.1);
-            }
-            5 => {
-                // «прицел»: кольцо и четыре риски наружу
-                let r = u(5.0);
-                Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
-                seg(0.0, -10.0, 0.0, -6.5);
-                seg(0.0, 6.5, 0.0, 10.0);
-                seg(-10.0, 0.0, -6.5, 0.0);
-                seg(6.5, 0.0, 10.0, 0.0);
-                dot(0.0, 0.0, 0.9);
-            }
-            6 => {
-                // «умный подбор»: искра-звезда
-                fill_poly(&[
-                    (0.0, -10.0), (2.1, -2.1), (10.0, 0.0), (2.1, 2.1),
-                    (0.0, 10.0), (-2.1, 2.1), (-10.0, 0.0), (-2.1, -2.1),
-                ]);
-            }
-            7 => {
-                // «ИИ»: робот — голова, усики, глаза, рот
-                RoundRect(hdc, cx - u(7.5), cy - u(4.5), cx + u(7.5) + 1, cy + u(6.5) + 1, u(3.0), u(3.0));
-                seg(0.0, -4.5, 0.0, -7.5); // антенна
-                dot(0.0, -9.0, 1.3); // шарик
-                seg(-7.5, -0.5, -9.8, -0.5); // «уши»
-                seg(7.5, -0.5, 9.8, -0.5);
-                dot(-3.0, 0.5, 1.1); // глаза
-                dot(3.0, 0.5, 1.1);
-                seg(-3.0, 4.0, 3.0, 4.0); // рот
-            }
-            8 => {
-                // «запись»: видеокамера — корпус и объектив
-                RoundRect(hdc, cx - u(9.5), cy - u(6.0), cx + u(3.5) + 1, cy + u(6.0) + 1, u(2.5), u(2.5));
-                fill_poly(&[(3.5, -3.0), (10.0, -6.0), (10.0, 6.0), (3.5, 3.0)]); // объектив
-                dot(-4.5, 0.0, 1.3); // «глаз» на корпусе
-            }
-            9 => {
-                // «место на диске»: жёсткий диск — корпус, блины, точка
-                RoundRect(hdc, cx - u(9.5), cy - u(6.5), cx + u(9.5) + 1, cy + u(6.5) + 1, u(2.5), u(2.5));
-                let r = u(3.5);
-                Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
-                dot(0.0, 0.0, 0.8);
-                seg(5.0, 3.5, 7.5, 3.5); // светодиод
-            }
-            10 => {
-                // пистолет (скрытый раздел) — силуэт
-                fill_poly(&[
-                    (-9.0, -4.0), (9.0, -4.0), (9.0, -1.0), (1.5, -1.0),
-                    (0.8, 9.0), (-3.8, 9.0), (-3.0, -1.0), (-9.0, -1.0),
-                ]);
-            }
-            11 => {
-                // «безопасность»: щит + галочка
-                let pts = [
-                    POINT { x: cx + u(0.0), y: cy - u(9.5) },
-                    POINT { x: cx + u(7.0), y: cy - u(6.5) },
-                    POINT { x: cx + u(7.0), y: cy + u(1.0) },
-                    POINT { x: cx + u(4.0), y: cy + u(5.5) },
-                    POINT { x: cx + u(0.0), y: cy + u(9.5) },
-                    POINT { x: cx - u(4.0), y: cy + u(5.5) },
-                    POINT { x: cx - u(7.0), y: cy + u(1.0) },
-                    POINT { x: cx - u(7.0), y: cy - u(6.5) },
-                ];
-                Polygon(hdc, pts.as_ptr(), 8);
-                let chk = [
-                    POINT { x: cx - u(3.2), y: cy + u(0.3) },
-                    POINT { x: cx - u(0.8), y: cy + u(2.8) },
-                    POINT { x: cx + u(3.6), y: cy - u(3.2) },
-                ];
-                Polyline(hdc, chk.as_ptr(), 3);
-            }
-            _ => {}
-        }
-        SelectObject(hdc, op);
-        SelectObject(hdc, ob);
         DeleteObject(pen);
     }
 
@@ -6598,27 +6473,27 @@ impl App {
     }
     /// 0–1 — кадры в секунду, 2–4 — качество
     fn rec_opt_rect(&self, i: usize) -> RECT {
-        self.cols(5, i, 190, 30)
+        self.cols(5, i, 224, 30)
     }
     /// 0 — клавиша записи, 1 — скриншота, 2 — «Повтора»
     fn rec_hk_rect(&self, i: usize) -> RECT {
-        self.cols(3, i, 254, 30)
+        self.cols(3, i, 288, 30)
     }
     fn rpl_len_rect(&self, i: usize) -> RECT {
-        self.cols(4, i, 318, 30)
+        self.cols(4, i, 352, 30)
     }
     /// куда сохранять: диски (до трёх) и «Открыть папку» (+ «Вернуть как было», если папка своя)
     fn rec_drv_n(&self) -> i32 {
         if rec::out_dir() != rec::default_out_dir() { 5 } else { 4 }
     }
     fn rec_drv_rect(&self, i: usize) -> RECT {
-        self.cols(self.rec_drv_n(), i, 406, 30)
+        self.cols(self.rec_drv_n(), i, 440, 30)
     }
     fn rec_folder_rect(&self) -> RECT {
-        self.cols(self.rec_drv_n(), 3, 406, 30)
+        self.cols(self.rec_drv_n(), 3, 440, 30)
     }
     fn rec_reset_rect(&self) -> RECT {
-        self.cols(5, 4, 406, 30)
+        self.cols(5, 4, 440, 30)
     }
     // главная: «Повтор» одной строкой (кнопка «Сохранить» — только пока он идёт)
     fn rpl_chk_rect(&self) -> RECT {
@@ -6769,6 +6644,37 @@ impl App {
             },
             audio: st.x("rec_audio") != "0",
         }
+    }
+    /// «Водяной знак игры» — включён по умолчанию
+    fn rec_wm(&self) -> bool {
+        self.settings.x("wm") != "0"
+    }
+    /// Обновить водяной знак в записи/«Повторе» по текущей игре (выключить — None).
+    fn wm_sync(&mut self) {
+        let name = self.rbx.game_name.trim().to_string();
+        let want = self.rec_wm() && self.rbx.in_game && !name.is_empty();
+        if !want {
+            if self.wm_game.take().is_some() {
+                rec::set_watermark(None);
+            }
+            return;
+        }
+        let icon = self.rbx.icon.as_ref().map(|i| {
+            let mut v = Vec::with_capacity(i.px.len() * 4);
+            for &p in &i.px {
+                v.push((p & 0xFF) as u8);
+                v.push(((p >> 8) & 0xFF) as u8);
+                v.push(((p >> 16) & 0xFF) as u8);
+                v.push(((p >> 24) & 0xFF) as u8);
+            }
+            (v, i.w.max(0) as u32, i.h.max(0) as u32)
+        });
+        let key = format!("{name}|{}", icon.as_ref().map(|(_, w, h)| w * 100000 + *h).unwrap_or(0));
+        if self.wm_game.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.wm_game = Some(key);
+        rec::set_watermark(Some(windows_capture::watermark::WatermarkData { name, icon }));
     }
     /// красная рамка во время записи и всплывашка скриншота
     fn rec_ovl(&self) -> bool {
@@ -7506,6 +7412,7 @@ impl App {
             (REC_AUDIO, "Звук игры (что слышно в наушниках)", o.audio),
             (REC_CROP, "Срезать верхнюю панель Roblox", o.crop_top),
             (REC_OVL, "Красная рамка и всплывающий скриншот", self.rec_ovl()),
+            (REC_WM, "Водяной знак игры в записи", self.rec_wm()),
         ];
         for (i, (id, t, on)) in chk.iter().enumerate() {
             self.checkbox(hdc, *id, &self.rec_chk_rect(i), t, *on);
@@ -7520,7 +7427,7 @@ impl App {
             let id = if i < 2 { REC_FPS0 + i as u32 } else { REC_Q0 + (i - 2) as u32 };
             self.option(hdc, id, &self.rec_opt_rect(i), t, sel, f.small);
         }
-        self.label(hdc, "КЛАВИШИ — РАБОТАЮТ ПРЯМО В ИГРЕ", 236);
+        self.label(hdc, "КЛАВИШИ — РАБОТАЮТ ПРЯМО В ИГРЕ", 270);
         for i in 0..3usize {
             let wait = self.capturing && self.cap_target == (i + 1) as u8;
             let t = if wait {
@@ -7531,19 +7438,19 @@ impl App {
             let id = if i < 2 { REC_HK0 + i as u32 } else { REC_RPL_HK };
             self.option(hdc, id, &self.rec_hk_rect(i), &t, wait, f.small);
         }
-        self.label(hdc, "ПОВТОР — СКОЛЬКО ПОСЛЕДНИХ СЕКУНД ДЕРЖАТЬ", 300);
+        self.label(hdc, "ПОВТОР — СКОЛЬКО ПОСЛЕДНИХ СЕКУНД ДЕРЖАТЬ", 334);
         let secs = self.replay_secs();
         for (i, t) in ["15 секунд", "30 секунд", "1 минута", "2 минуты"].iter().enumerate() {
             self.option(hdc, REC_RPL_LEN0 + i as u32, &self.rpl_len_rect(i), t, secs == RPL_LENS[i], f.small);
         }
-        self.label(hdc, "КУДА СОХРАНЯТЬ ЗАПИСИ", 364);
+        self.label(hdc, "КУДА СОХРАНЯТЬ ЗАПИСИ", 398);
         let od = rec::out_dir();
         let cur = disk::drive_of(&od);
         let free = disk::free_space(&od).map(|f| format!(" · свободно {}", disk::size_text(f.0))).unwrap_or_default();
         text(
             hdc,
             &format!("Сейчас: {}{free}", od.display()),
-            &self.row(382, 18),
+            &self.row(416, 18),
             f.small,
             INK2(),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS,
@@ -7570,7 +7477,7 @@ impl App {
                 .to_string()
         };
         let hc = if hint.starts_with('✓') { GREEN } else if hint.starts_with("Не ") { RED } else { INK3() };
-        text(hdc, &hint, &self.row(446, 54), f.small, hc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        text(hdc, &hint, &self.row(480, 54), f.small, hc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
     /// Вкладка «Место на диске»: диски, очистка мусора одной кнопкой, что занимает место и перенос на D:.
@@ -8959,22 +8866,7 @@ impl App {
         }
         let icx = tr.left + self.s(17);
         let icy = (tr.top + tr.bottom) / 2;
-        if dk {
-            // солнце: кружок и лучи
-            disc(hdc, icx, icy, self.s(5), AMBER, AMBER);
-            for k in 0..8 {
-                let ang = k as f32 * std::f32::consts::PI / 4.0;
-                let (dx, dy) = (ang.cos(), ang.sin());
-                let x1 = icx + (dx * self.s(8) as f32) as i32;
-                let y1 = icy + (dy * self.s(8) as f32) as i32;
-                fill(hdc, &rect(x1 - 1, y1 - 1, x1 + 1, y1 + 1), AMBER);
-            }
-        } else {
-            // луна: круг, «надкушенный» кругом цвета карточки
-            disc(hdc, icx, icy, self.s(7), INK(), INK());
-            let bg = if th { CARD_HOVER() } else { CARD() };
-            disc(hdc, icx + self.s(4), icy - self.s(3), self.s(6), bg, bg);
-        }
+        self.icon_reqs.borrow_mut().push((icx, icy, if dk { "sun" } else { "moon" }, false, self.s(17)));
         let tt = rect(tr.left + self.s(32), tr.top, tr.right - self.s(6), tr.bottom);
         text(hdc, if dk { "Светлая" } else { "Тёмная" }, &tt, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
@@ -8987,15 +8879,7 @@ impl App {
             card(hdc, &sr, bg, if on { SEL() } else if hv { INK2() } else { LINE() }, self.s(2));
             let ink = if on { SEL_TEXT() } else { INK() };
             let (gx, gy) = (sr.left + self.s(17), (sr.top + sr.bottom) / 2);
-            for k in 0..8 {
-                let ang = k as f32 * std::f32::consts::PI / 4.0;
-                let x1 = gx + (ang.cos() * self.s(7) as f32).round() as i32;
-                let y1 = gy + (ang.sin() * self.s(7) as f32).round() as i32;
-                let q = self.s(2).max(2);
-                fill(hdc, &rect(x1 - q, y1 - q, x1 + q, y1 + q), ink);
-            }
-            disc(hdc, gx, gy, self.s(6), ink, ink);
-            disc(hdc, gx, gy, self.s(2).max(2), bg, bg);
+            self.icon_reqs.borrow_mut().push((gx, gy, "gear", on, self.s(19)));
             let tt = rect(sr.left + self.s(32), sr.top, sr.right - self.s(6), sr.bottom);
             text(hdc, "Настройки", &tt, f.body_b, ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
@@ -9892,6 +9776,8 @@ fn main() {
         if !settings.x("rec_dir").is_empty() {
             rec::set_out_dir(Some(PathBuf::from(settings.x("rec_dir"))));
         }
+        // водяной знак: включён по умолчанию — выставим с первой же игрой
+        // (rbxinfo пришлёт игру → on_rbxinfo вызовет wm_sync)
 
         let icon_big = LoadImageW(hinst, 1 as _, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE) as HICON;
         let icon_small = LoadImageW(hinst, 1 as _, IMAGE_ICON, 16, 16, 0) as HICON;
@@ -10064,6 +9950,7 @@ fn main() {
             dsk_confirm: None,
             dsk_gen: 0,
             rec_msg: String::new(),
+            wm_game: None,
             rec_files: Vec::new(),
             fps_test: None,
             fps_watch: None,
@@ -10114,6 +10001,7 @@ fn main() {
             avatar_px: None,
             icon_px: None,
             glows: RefCell::new(Vec::new()),
+            icon_reqs: std::cell::RefCell::new(Vec::new()),
             xhair: xhair::Crosshair::new(hinst),
             xh_img: None,
             gpu_n: 0,
