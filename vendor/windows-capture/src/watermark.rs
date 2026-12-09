@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use windows::core::{Interface, HSTRING};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED};
+use windows_numerics::Vector2;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::DirectWrite::*;
@@ -290,12 +291,12 @@ impl Inner {
                     init_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                     let wide: Vec<u16> = letter.encode_utf16().collect();
                     let init_layout = self.write.CreateTextLayout(&wide, &init_format, icon_sz, icon_sz)?;
-                    self.rt.DrawTextLayout(D2D_POINT_2F { x: tx, y: iy }, &init_layout, &self.letter_fg, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    self.rt.DrawTextLayout(Vector2 { x: tx, y: iy }, &init_layout, &self.letter_fg, D2D1_DRAW_TEXT_OPTIONS_NONE);
                     tx += icon_sz + gap;
                 }
             }
             // название (лейаут с многоточием, если не влезло)
-            self.rt.DrawTextLayout(D2D_POINT_2F { x: tx, y: y0 }, &layout, &self.text_brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.rt.DrawTextLayout(Vector2 { x: tx, y: y0 }, &layout, &self.text_brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             Ok(())
             }
         })();
