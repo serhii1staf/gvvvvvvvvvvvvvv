@@ -82,6 +82,8 @@ struct LayoutCache {
     max_w_bits: u32,
     layout: IDWriteTextLayout,
     width: f32,
+    /// высота строки (с верхними/нижними выносами) — чтобы отцентровать текст по плашке
+    height: f32,
 }
 
 struct Inner {
@@ -96,6 +98,61 @@ struct Inner {
     letter_fg: ID2D1Brush,
     icon: Option<IconCache>,
     layout: Option<LayoutCache>,
+}
+
+/// Точный бокс-фильтр: каждый выходной пиксель — усредненное по площади содержимое исходного прямоугольника.
+/// Direct2D такого фильтра сам не делает (только билинейный), поэтому при сильном уменьшении
+/// иконка «квадратила» — сначала сжимаем самостоятельно, потом рисуем.
+/// Прямая альфа усредняется корректно: цвета взвешиваются альфой (иначе на полупрозрачных краях «белая каша» и тёмная бахрома).
+fn downsample_box(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let (sw, sh) = (sw as i64, sh as i64);
+    let (sx, sy) = (sw as f64 / dw as f64, sh as f64 / dh as f64);
+    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    for dy in 0..dh as i64 {
+        let y0 = dy as f64 * sy;
+        let y1 = (dy as f64 + 1.0) * sy;
+        let iy0 = y0.floor() as i64;
+        let iy1 = y1.ceil() as i64;
+        for dx in 0..dw as i64 {
+            let x0 = dx as f64 * sx;
+            let x1 = (dx as f64 + 1.0) * sx;
+            let ix0 = x0.floor() as i64;
+            let ix1 = x1.ceil() as i64;
+            let mut pr = [0f64; 3];
+            let mut pa = 0f64;
+            let mut wsum = 0f64;
+            for iy in iy0.max(0)..iy1.max(1).min(sh) {
+                let ey = (y1.min((iy + 1) as f64) - y0.max(iy as f64)).max(0.0);
+                if ey <= 0.0 {
+                    continue;
+                }
+                for ix in ix0.max(0)..ix1.max(1).min(sw) {
+                    let ex = (x1.min((ix + 1) as f64) - x0.max(ix as f64)).max(0.0);
+                    if ex <= 0.0 {
+                        continue;
+                    }
+                    let w = ex * ey;
+                    let i = ((iy * sw + ix) * 4) as usize;
+                    let a = src[i + 3] as f64;
+                    pr[0] += src[i] as f64 * (a / 255.0) * w;
+                    pr[1] += src[i + 1] as f64 * (a / 255.0) * w;
+                    pr[2] += src[i + 2] as f64 * (a / 255.0) * w;
+                    pa += a * w;
+                    wsum += w;
+                }
+            }
+            let o = ((dy * dw as i64 + dx) * 4) as usize;
+            let a = if wsum > 0.0 { pa / wsum } else { 0.0 };
+            out[o + 3] = a.round().clamp(0.0, 255.0) as u8;
+            if pa > 0.0 {
+                // обратно из премультивного среднего в прямую альфу
+                out[o] = (pr[0] / (pa / 255.0)).round().clamp(0.0, 255.0) as u8;
+                out[o + 1] = (pr[1] / (pa / 255.0)).round().clamp(0.0, 255.0) as u8;
+                out[o + 2] = (pr[2] / (pa / 255.0)).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
 }
 
 fn icon_key(name: &str, icon: &(Vec<u8>, u32, u32)) -> u64 {
@@ -149,7 +206,9 @@ impl Inner {
                 &HSTRING::from("ru-RU"),
             )?;
             text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-            text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            // рисуем с выравниванием по верхней кромке и центрируем сами — так буква стоит
+            // ровно по центру плашки, без лишней «лесенки» от ведущей строки
+            text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
             text_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             // слишком длинные названия — с многоточием, а не обрубком
             let sign = write.CreateEllipsisTrimmingSign(&text_format)?;
@@ -203,13 +262,22 @@ impl Inner {
         Ok(img)
     }
 
-    fn icon_for(&mut self, name: &str, icon: &(Vec<u8>, u32, u32)) -> windows::core::Result<Option<(ID2D1Bitmap, f32, f32)>> {
-        let key = icon_key(name, icon);
+    fn icon_for(&mut self, name: &str, icon: &(Vec<u8>, u32, u32), target_px: f32) -> windows::core::Result<Option<(ID2D1Bitmap, f32, f32)>> {
+        // готовим иконку не больше, чем в 2 раза больше её размера на экране —
+        // прямой билинейный DrawBitmap так сильно не фильтрует и «квадратит»
+        let (iw, ih) = (icon.1, icon.2);
+        let want = (target_px * 2.0).ceil().max(8.0);
+        let scale = (want / iw.min(ih) as f32).min(1.0);
+        let (tw, th) = (((iw as f32 * scale).round().max(1.0)) as u32, ((ih as f32 * scale).round().max(1.0)) as u32);
+        let key = icon_key(name, icon) ^ ((tw as u64) << 32) ^ th as u64;
         if let Some(c) = &self.icon {
             if c.key == key {
                 return Ok(Some((c.bitmap.clone(), c.w, c.h)));
             }
         }
+        let small = if scale < 1.0 { downsample_box(&icon.0, iw, ih, tw, th) } else { icon.0.clone() };
+        let icon = (small, tw, th);
+        let icon = &icon;
         // скругляем углы иконок «под squircle» (как в записях Medal) + прямые alpha → premult,
         // иначе на тёмной плашке будет белая каша
         let (iw, ih) = (icon.1 as i32, icon.2 as i32);
@@ -243,11 +311,11 @@ impl Inner {
         Ok(Some((bmp, icon.1 as f32, icon.2 as f32)))
     }
 
-    fn layout_for(&mut self, name: &str, max_w: f32, row_h: f32) -> windows::core::Result<(IDWriteTextLayout, f32)> {
+    fn layout_for(&mut self, name: &str, max_w: f32, row_h: f32) -> windows::core::Result<(IDWriteTextLayout, f32, f32)> {
         let max_w_bits = max_w.to_bits();
         if let Some(c) = &self.layout {
             if c.name == name && c.max_w_bits == max_w_bits {
-                return Ok((c.layout.clone(), c.width));
+                return Ok((c.layout.clone(), c.width, c.height));
             }
         }
         let wide: Vec<u16> = name.encode_utf16().collect();
@@ -255,8 +323,9 @@ impl Inner {
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe { layout.GetMetrics(&mut m)? };
         let width = m.width.min(max_w);
-        self.layout = Some(LayoutCache { name: name.to_string(), max_w_bits, layout: layout.clone(), width });
-        Ok((layout, width))
+        let height = m.height.max(1.0);
+        self.layout = Some(LayoutCache { name: name.to_string(), max_w_bits, layout: layout.clone(), width, height });
+        Ok((layout, width, height))
     }
 
     fn draw(&mut self, texture: &ID3D11Texture2D, rgba: bool, width: u32, height: u32, data: &WatermarkData) -> windows::core::Result<()> {
@@ -274,14 +343,17 @@ impl Inner {
         let radius = chip_h * 0.34;
         let text_w_max = (width as f32) * 0.40;
 
-        let (layout, tw) = self.layout_for(name, text_w_max, chip_h)?;
+        let (layout, tw, th) = self.layout_for(name, text_w_max, chip_h)?;
         let has_icon = data.icon.is_some();
         let icon_part = if has_icon { icon_sz + gap } else { 0.0 };
         let chip_w = pad_x + icon_part + tw + pad_x;
         let (x0, y0) = (margin, hf - chip_h - margin);
+        // текст — ровно по центру плашки: верх = середина плашки минус половина высоты строки,
+        // плюс чуть-чуть вниз (оптически центр буквы лежит ниже геометрического)
+        let text_y = y0 + (chip_h - th) / 2.0 + th * 0.055;
 
         let icon_prepared = match &data.icon {
-            Some(icon) => self.icon_for(name, icon)?,
+            Some(icon) => self.icon_for(name, icon, icon_sz)?,
             None => None,
         };
 
@@ -333,7 +405,7 @@ impl Inner {
                 }
             }
             // название (лейаут с многоточием, если не влезло)
-            self.context.DrawTextLayout(Vector2 { X: tx, Y: y0 }, &layout, &self.text_brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.context.DrawTextLayout(Vector2 { X: tx, Y: text_y }, &layout, &self.text_brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             Ok(())
             }
         })();

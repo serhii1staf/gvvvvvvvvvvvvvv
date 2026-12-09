@@ -922,7 +922,7 @@ fn fetch_game(info: &mut Info, mut universe: u64, place: u64) -> bool {
         decode_image(&get(t.get("imageUrl")?.as_str()?)?)
     });
     info.icon = thumb(&format!(
-        "https://thumbnails.roblox.com/v1/games/icons?universeIds={universe}&size=150x150&format=Png&isCircular=false"
+        "https://thumbnails.roblox.com/v1/games/icons?universeIds={universe}&size=512x512&format=Png&isCircular=false"
     ));
     ok
 }

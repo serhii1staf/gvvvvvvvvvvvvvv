@@ -320,6 +320,8 @@ const DSK_DRV0: u32 = 730; // 730..=733 — карточки дисков
 /// «Настройки записи» (отдельная страница, чтобы на главной было только нужное)
 const REC_SETS: u32 = 740;
 const REC_SET_BACK: u32 = 741;
+/// «💧 Знак: вкл/выкл» — быстрая кнопка водяного знака на главной «Записи»
+const REC_WM_Q: u32 = 746;
 const REC_DRV0: u32 = 742; // 742..=744 — куда сохранять: диск
 const REC_RESET: u32 = 745; // «Вернуть как было» — отменить случайный выбор диска
 /// новые вкладки (2.23) и шапка
@@ -1539,6 +1541,7 @@ impl App {
                 v.push((REC_GO, self.rec_go_rect()));
                 v.push((REC_SHOT, self.rec_shot_rect()));
                 v.push((REC_SETS, self.rec_sets_rect()));
+                v.push((REC_WM_Q, self.rec_wm_quick_rect()));
                 v.push((REC_RPL_ON, self.rpl_chk_rect()));
                 if rec::replay_running() {
                     v.push((REC_RPL_SAVE, self.rpl_save_rect()));
@@ -3185,7 +3188,7 @@ impl App {
                 let on = self.settings.x("rec_ovl") == "0";
                 self.settings.set_x("rec_ovl", if on { "" } else { "0" });
             }
-            REC_WM => {
+            REC_WM | REC_WM_Q => {
                 let on = self.settings.x("wm") == "0";
                 self.settings.set_x("wm", if on { "" } else { "0" });
                 self.wm_sync();
@@ -3681,6 +3684,22 @@ impl App {
                 self.settings.set_x("wm", "0");
                 self.wm_sync();
             }
+            "rec_on" => {
+                if rec::recording() || rec::starting() || rec::finishing() {
+                    ai::push(ai::Role::Note, "Запись уже идёт (или дописывается) — ничего не включаю.".into());
+                } else {
+                    self.rec_toggle(false);
+                }
+            }
+            "rec_off" => {
+                if rec::recording() {
+                    self.rec_toggle(false);
+                } else {
+                    ai::push(ai::Role::Note, "Запись и так не идёт.".into());
+                }
+            }
+            "shot" => self.rec_shot(false),
+            "clip" => self.replay_save_now(),
             _ => {}
         }
     }
@@ -6457,6 +6476,10 @@ impl App {
     fn rec_sets_rect(&self) -> RECT {
         self.r(CX + self.cw() - 190, 90, 190, 28)
     }
+    /// «Знак: вкл/выкл» слева от «Настройки записи…» — чтобы не искать галочку в глубине страницы
+    fn rec_wm_quick_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 190 - 6 - 150, 90, 150, 28)
+    }
     // страница «Настройки записи»
     /// 0 — без курсора, 1 — звук, 2 — срезать панель, 3 — рамка и всплывашка
     fn rec_chk_rect(&self, i: usize) -> RECT {
@@ -6923,12 +6946,21 @@ impl App {
                 rec::Event::Saved(p, secs) => {
                     overlay::rec_stop();
                     self.rec_files = rec::recent(REC_NMAX);
-                    format!(
+                    let base = format!(
                         "✓ Запись сохранена ({}:{:02}): {}. Нажми на неё ниже — посмотреть и обрезать.",
                         secs / 60,
                         secs % 60,
                         p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
-                    )
+                    );
+                    // если видеокарта не успевала — честно скажем и чем помочь
+                    let (skipped, dropped, frames) = rec::rec_last_stats();
+                    if frames > 0 && (skipped * 100 >= frames * 2 || dropped >= 10) {
+                        format!(
+                            "{base} Видеокарта не успевала: пропущено {skipped} кадров — если в игре было подтормаживание, поставь 30 к/с и «Обычное» качество в «Настройки записи»."
+                        )
+                    } else {
+                        base
+                    }
                 }
                 rec::Event::Shot(p, img) => {
                     if self.rec_ovl() {
@@ -7249,6 +7281,8 @@ impl App {
         let (k1, k2) = (keys::name(self.rec_vk(0)), keys::name(self.rec_vk(1)));
         self.label(hdc, "ЗАПИСЬ ИГРЫ И СКРИНШОТЫ", 96);
         self.option(hdc, REC_SETS, &self.rec_sets_rect(), "Настройки записи…", false, f.small);
+        let wm_on = self.rec_wm();
+        self.option(hdc, REC_WM_Q, &self.rec_wm_quick_rect(), if wm_on { "Знак: вкл" } else { "Знак: выкл" }, wm_on, f.small);
         let go = if rec::starting() {
             "Запускаю запись…".to_string()
         } else if rec::recording() {

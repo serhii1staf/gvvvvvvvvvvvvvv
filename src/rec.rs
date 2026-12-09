@@ -355,6 +355,11 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = String;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        // поток захвата не важнее игры: пусть Windows отдает время сначала игре, а кадры — как успеет
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
         let (sh, one_shot) = ctx.flags;
         let period = 10_000_000 / sh.opts.fps.clamp(10, 120) as i64;
         Ok(Self { sh, one_shot, period, next_ts: None })
@@ -696,11 +701,15 @@ pub fn stop() {
         let enc = s.sh.enc.lock().ok().and_then(|mut g| g.take());
         let dropped = enc.as_ref().map_or(0, |e| e.dropped());
         let fin = enc.map(|e| e.finish().map_err(|e| e.to_string())).unwrap_or(Ok(()));
+        let skipped = s.sh.skipped.load(Relaxed);
         let frames = s.sh.frames.load(Relaxed);
+        REC_SKIP_LAST.store(skipped, Relaxed);
+        REC_DROP_LAST.store(dropped, Relaxed);
+        REC_FRAMES_LAST.store(frames, Relaxed);
         crate::trace(&format!(
             "rec: {secs} с, кадров {frames} (~{:.1}/с), пропущено — кодировщик занят: {}, все кадры в работе: {dropped}",
             frames as f64 / s.started.elapsed().as_secs_f64().max(0.1),
-            s.sh.skipped.load(Relaxed)
+            skipped
         ));
         let ev = if frames == 0 {
             let _ = std::fs::remove_file(&s.path);
@@ -952,6 +961,15 @@ static REPLAY_SAVE: AtomicBool = AtomicBool::new(false);
 /// склеиваем сохранённый повтор
 static REPLAY_SAVING: AtomicBool = AtomicBool::new(false);
 /// когда нажали «Сохранить повтор» (unix мс)
+/// чем закончилась последняя запись: пропущено кадров (кодировщик занят), кадры, брошенные, когда не осталось свободных поверхностей, всего отправлено
+static REC_SKIP_LAST: AtomicU64 = AtomicU64::new(0);
+static REC_DROP_LAST: AtomicU64 = AtomicU64::new(0);
+static REC_FRAMES_LAST: AtomicU64 = AtomicU64::new(0);
+/// чем закончилась последняя запись; трогаем из UI после Event::Saved
+pub fn rec_last_stats() -> (u64, u64, u64) {
+    (REC_SKIP_LAST.load(Relaxed), REC_DROP_LAST.load(Relaxed), REC_FRAMES_LAST.load(Relaxed))
+}
+
 static REPLAY_SAVE_T0: AtomicU64 = AtomicU64::new(0);
 /// прогресс склейки в тысячных долях (1.0 = 1000); только когда ffmpeg отдаёт его сам
 static REPLAY_SAVE_PERMILLE: AtomicU64 = AtomicU64::new(0);
