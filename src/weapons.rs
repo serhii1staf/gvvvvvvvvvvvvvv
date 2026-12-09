@@ -4,7 +4,7 @@
 //! клики проходят насквозь, в игру ничего не внедряется.
 
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -51,42 +51,89 @@ pub static ICONS: [AtomicU8; 9] = [
     AtomicU8::new(0),
 ];
 
-/// Раздел «Оружие» скрыт в 2.9.4 (колесо не работает как надо); код сохранён для будущей версии.
-/// Пока флаг false — вкладка скрыта, колесо и HUD не действуют, даже если были включены ранее.
-pub const WEAPONS_ENABLED: bool = false;
-
 const CLASS: &str = "AutoClickerWeaponHud";
 
 // ---------------- то, что нужно хуку мыши ----------------
 
+/// Показывать круг с оружием слева внизу экрана.
+pub static SHOW_HUD: AtomicBool = AtomicBool::new(true);
+/// Колесо не прокручивает игру (камера Roblox не приближается), а только меняет оружие.
+pub static SWALLOW: AtomicBool = AtomicBool::new(true);
+/// pid запущенной игры (0 — игры нет). Обновляет главный поток.
+pub static GAME_PID: AtomicU32 = AtomicU32::new(0);
+/// накопленный поворот колеса (у «плавных» колёс щелчок приходит по частям)
+static ACC: AtomicI32 = AtomicI32::new(0);
+
 /// Перехватывать ли колесо прямо сейчас (звать из хука).
 pub fn wheel_active() -> bool {
-    if !WEAPONS_ENABLED || !ENABLED.load(Relaxed) {
+    if !ENABLED.load(Relaxed) {
         return false;
     }
-    if ONLY_GAME.load(Relaxed) && !GAME_ACTIVE.load(Relaxed) {
-        return false;
-    }
-    // в окне самого автокликера колесо не трогаем (прокрутка чата ИИ)
     let h = unsafe { GetForegroundWindow() };
+    if h.is_null() {
+        return false;
+    }
+    // в окне самого автокликера колесо не трогаем (прокрутка списков)
     let ours = crate::clicker::SHARED.hwnd.load(Relaxed);
-    h.is_null() || h as isize != ours
+    if h as isize == ours {
+        return false;
+    }
+    if ONLY_GAME.load(Relaxed) {
+        let game = GAME_PID.load(Relaxed);
+        if game == 0 {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+        return pid == game;
+    }
+    true
 }
 
 /// Колесо мыши: переключить ячейку. Зовётся из глобального хука (другой поток!).
-pub fn on_wheel(delta: i32) {
-    if !WEAPONS_ENABLED {
-        return;
-    }
+/// true — колесо «съедено» (в игру не уходит).
+pub fn on_wheel(delta: i32) -> bool {
     if !wheel_active() {
-        return;
+        ACC.store(0, Relaxed);
+        return false;
     }
-    let slots = SLOTS.load(Relaxed).clamp(SLOT_MIN, SLOT_MAX) as i32;
-    let cur = SELECTED.load(Relaxed) as i32;
-    let next = (cur + if delta > 0 { -1 } else { 1 }).rem_euclid(slots);
-    SELECTED.store(next as u8, Relaxed);
-    press_key(next as u8 + 1);
-    crate::clicker::post_weapons();
+    let mut acc = ACC.load(Relaxed);
+    if (acc > 0) != (delta > 0) {
+        acc = 0;
+    }
+    acc += delta;
+    if acc.abs() >= 120 || delta.abs() >= 120 {
+        ACC.store(0, Relaxed);
+        let slots = SLOTS.load(Relaxed).clamp(SLOT_MIN, SLOT_MAX) as i32;
+        let cur = SELECTED.load(Relaxed) as i32;
+        let next = (cur + if delta > 0 { -1 } else { 1 }).rem_euclid(slots);
+        SELECTED.store(next as u8, Relaxed);
+        press_key(next as u8 + 1);
+        crate::clicker::post_weapons();
+    } else {
+        ACC.store(acc, Relaxed);
+    }
+    SWALLOW.load(Relaxed)
+}
+
+/// Обновить «игра сейчас на переднем плане» (зовёт главный поток по таймеру).
+pub fn tick() {
+    let game = GAME_PID.load(Relaxed);
+    let active = game != 0 && unsafe {
+        let h = GetForegroundWindow();
+        let mut pid = 0u32;
+        if !h.is_null() {
+            GetWindowThreadProcessId(h, &mut pid);
+        }
+        pid == game
+    };
+    GAME_ACTIVE.store(active, Relaxed);
+}
+
+/// Выбрать ячейку напрямую (клик по ней в окне — без нажатия клавиши).
+pub fn select(i: u8) {
+    let slots = SLOTS.load(Relaxed).clamp(SLOT_MIN, SLOT_MAX);
+    SELECTED.store(i.min(slots - 1), Relaxed);
 }
 
 /// Нажать клавишу 1..=9 — игра сама переключит оружие.
@@ -398,7 +445,13 @@ impl Canvas {
 /// Одна иконка оружия (для ячеек в настройках): прозрачный квадратик с оружием по центру.
 pub fn render_icon(size: i32, kind: u8, bright: bool) -> Img {
     let mut cv = Canvas::new(size, size);
-    let col = if bright { (1.0, 1.0, 1.0) } else { (0.88, 0.83, 1.0) };
+    let col = if bright {
+        (1.0, 1.0, 1.0)
+    } else if crate::gfx::dark() {
+        (0.88, 0.83, 1.0)
+    } else {
+        (0.30, 0.18, 0.48)
+    };
     let m = size as f32 * 0.10;
     cv.weapon(m, size as f32 * 0.26, size as f32 - 2.0 * m, size as f32 * 0.44, kind, col, 1.0);
     cv.into_img()
@@ -519,7 +572,7 @@ impl Hud {
 
     /// Показывать сейчас?
     pub fn wanted() -> bool {
-        WEAPONS_ENABLED && ENABLED.load(Relaxed) && (GAME_ACTIVE.load(Relaxed) || !ONLY_GAME.load(Relaxed))
+        ENABLED.load(Relaxed) && SHOW_HUD.load(Relaxed) && (GAME_ACTIVE.load(Relaxed) || !ONLY_GAME.load(Relaxed))
     }
 
     /// Перерисовать при изменении состояния. Дёшево: без изменений — почти ничего не делает.
@@ -563,7 +616,8 @@ impl Hud {
             let r = (p & 0xFF) * a / 255;
             let g = ((p >> 8) & 0xFF) * a / 255;
             let b = ((p >> 16) & 0xFF) * a / 255;
-            premul.push(a << 24 | b << 16 | g << 8 | r);
+            // Img — 0xAABBGGRR, а DIB — 0xAARRGGBB
+            premul.push(a << 24 | r << 16 | g << 8 | b);
         }
         let screen = GetDC(null_mut());
         let mem = CreateCompatibleDC(screen);
@@ -599,6 +653,11 @@ impl Hud {
             self.shown = true;
         }
         SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    /// Круг сейчас на экране?
+    pub fn hwnd_shown(&self) -> bool {
+        self.shown
     }
 
     pub unsafe fn keep_on_top(&self) {

@@ -26,6 +26,8 @@ pub struct Params<'a> {
     /// Что произойдёт, по пунктам.
     pub lines: &'a [&'a str],
     pub ok_label: &'a str,
+    /// подпись второй кнопки («Отказаться», «Без прав»…)
+    pub cancel_label: &'a str,
     /// true — опасное действие (красная кнопка).
     pub danger: bool,
 }
@@ -47,6 +49,7 @@ struct Ui {
     why: String,
     lines: Vec<String>,
     ok_label: String,
+    cancel_label: String,
     danger: bool,
 }
 
@@ -227,7 +230,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC, ui: &Ui) {
     let ghost = if hov_cancel { rgb(58, 44, 84) } else { rgb(44, 33, 66) };
     round_btn(hdc, &cancel, ghost, rgb(96, 76, 132));
     round_btn(hdc, &ok, ok_bg, ok_bg);
-    text(hdc, "Отказаться", &cancel, ui.font_btn, rgb(228, 222, 244), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    text(hdc, &ui.cancel_label, &cancel, ui.font_btn, rgb(228, 222, 244), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     text(hdc, &ui.ok_label, &ok, ui.font_btn, rgb(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
@@ -268,6 +271,7 @@ pub unsafe fn confirm(owner: HWND, scale: f32, p: &Params) -> bool {
         why: p.why.to_string(),
         lines: p.lines.iter().map(|l| l.to_string()).collect(),
         ok_label: p.ok_label.to_string(),
+        cancel_label: if p.cancel_label.is_empty() { "Отказаться".to_string() } else { p.cancel_label.to_string() },
         danger: p.danger,
     };
     // высота по содержимому: прикидываем шрифтами первого «ненасыщенного» HDC

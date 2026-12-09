@@ -35,6 +35,8 @@ pub enum Act {
     Task(String),
     /// Автоматически не трогаем: показываем совет (например, службу без прав не удалить).
     Info(String),
+    /// Чинится только с правами администратора: PowerShell-скрипт (сначала объясняем, потом Windows спросит).
+    Elevated(String),
 }
 
 #[derive(Clone)]
@@ -783,6 +785,9 @@ pub fn scan_all() -> Vec<Threat> {
         });
     }
 
+    // ---------- 7. то, что майнеры делают, чтобы их не нашли ----------
+    out.extend(stealth_checks());
+
     // ---------- итог: сортировка и дедупликация по пути ----------
     out.sort_by(|a, b| b.high.cmp(&a.high));
     let mut seen = std::collections::HashSet::new();
@@ -933,7 +938,8 @@ pub fn quarantine(t: &Threat) -> Result<String, String> {
             }
         }
         Act::Task(name) => {
-            let r = std::process::Command::new("schtasks").args(["/Delete", "/TN", name, "/F"]).output();
+            use std::os::windows::process::CommandExt;
+            let r = std::process::Command::new("schtasks").args(["/Delete", "/TN", name, "/F"]).creation_flags(0x0800_0000).output();
             match r {
                 Ok(o) if o.status.success() => {
                     log_line("task", name, &t.why);
@@ -944,6 +950,7 @@ pub fn quarantine(t: &Threat) -> Result<String, String> {
             }
         }
         Act::Info(msg) => Err(msg.clone()),
+        Act::Elevated(_) => Err("нужны права администратора".into()),
     }
 }
 
@@ -1145,5 +1152,188 @@ pub fn human_size(kb: u64) -> String {
         format!("{} МБ", kb / 1024)
     } else {
         format!("{kb} КБ")
+    }
+}
+
+// ---------------- приёмы маскировки майнеров ----------------
+
+/// Сайты антивирусов и обновлений: майнеры часто «отрезают» их через файл hosts.
+const AV_SITES: &[&str] = &[
+    "kaspersky", "drweb", "eset", "avast", "avg.com", "malwarebytes", "bitdefender", "norton", "mcafee", "virustotal",
+    "avira", "sophos", "360totalsecurity", "hitmanpro", "emsisoft", "f-secure", "trendmicro", "comodo", "zemana",
+    "adwcleaner", "cureit", "windowsupdate", "update.microsoft", "wdcp.microsoft", "definitionupdates", "esetnod32",
+    "safezone.cc", "anti-malware", "kaspersky-labs", "kvrt",
+];
+
+/// Программы, которые майнер не даёт открыть (подставляет «отладчик» в IFEO): диспетчер задач и т. п.
+const WATCH_TOOLS: &[&str] = &[
+    "taskmgr.exe", "procexp.exe", "procexp64.exe", "processhacker.exe", "systeminformer.exe", "perfmon.exe",
+    "resmon.exe", "mbam.exe", "mbamtray.exe", "msmpeng.exe", "mrt.exe", "cureit.exe", "kvrt.exe", "adwcleaner.exe",
+    "autoruns.exe", "autoruns64.exe", "tcpview.exe", "regedit.exe", "cmd.exe", "powershell.exe", "msconfig.exe",
+];
+
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+pub fn stealth_checks() -> Vec<Threat> {
+    let mut out: Vec<Threat> = Vec::new();
+
+    // hosts: строки, которые отправляют сайты антивирусов «в никуда»
+    if let Some(win) = std::env::var_os("WINDIR") {
+        let hosts = PathBuf::from(win).join(r"System32\drivers\etc\hosts");
+        if let Ok(text) = std::fs::read(&hosts) {
+            let text = String::from_utf8_lossy(&text);
+            let mut bad: Vec<String> = Vec::new();
+            for line in text.lines() {
+                let l = line.trim().to_lowercase();
+                if l.is_empty() || l.starts_with('#') {
+                    continue;
+                }
+                if let Some(site) = AV_SITES.iter().find(|k| l.contains(**k)) {
+                    if !bad.iter().any(|b| b.as_str() == *site) {
+                        bad.push(site.to_string());
+                    }
+                }
+            }
+            if !bad.is_empty() {
+                let pat = bad.iter().map(|b| b.replace('.', "\\.")).collect::<Vec<_>>().join("|");
+                let script = format!(
+                    "$p=Join-Path $env:windir 'System32\\drivers\\etc\\hosts'\n\
+                     Copy-Item -LiteralPath $p -Destination ($p+'.autoclicker.bak') -Force\n\
+                     $keep=Get-Content -LiteralPath $p | Where-Object {{ $_ -match '^\\s*#' -or $_ -notmatch {} }}\n\
+                     Set-Content -LiteralPath $p -Value $keep -Encoding ASCII\nipconfig /flushdns | Out-Null",
+                    ps_quote(&pat)
+                );
+                out.push(Threat {
+                    title: "Файл hosts блокирует антивирусы".into(),
+                    where_: hosts.to_string_lossy().into_owned(),
+                    why: format!("закрыт доступ к сайтам: {} — так делают майнеры, чтобы антивирус не обновился", bad.join(", ")),
+                    high: true,
+                    pid: 0,
+                    act: Act::Elevated(script),
+                });
+            }
+        }
+    }
+
+    // IFEO: «отладчик» вместо диспетчера задач и антивирусных утилит
+    for view in [0u32, KEY_WOW64_64KEY] {
+        let base = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+        let Some(key) = reg_open(HKEY_LOCAL_MACHINE, base, view) else { continue };
+        for sub in reg_subkeys(&key) {
+            let Some(sk) = reg_open(HKEY_LOCAL_MACHINE, &format!(r"{base}\{sub}"), view) else { continue };
+            let Some(dbg) = reg_string(sk.0, "Debugger") else { continue };
+            let low = sub.to_lowercase();
+            let dl = dbg.to_lowercase();
+            // отладчики для разработчиков — не трогаем
+            if dl.contains("vsjitdebugger") || dl.contains("windbg") || dl.contains("devenv") {
+                continue;
+            }
+            let tool = WATCH_TOOLS.contains(&low.as_str());
+            // Process Explorer честно «заменяет» диспетчер задач — это нормально
+            if low == "taskmgr.exe" && (dl.contains("procexp") || dl.contains("systeminformer") || dl.contains("processhacker")) {
+                continue;
+            }
+            out.push(Threat {
+                title: if tool { "Диспетчер задач / антивирус подменён".into() } else { "Подмена запуска программы".into() },
+                where_: format!("{sub} → {dbg}"),
+                why: if tool {
+                    "вместо программы запускается другая — майнеры так прячутся от диспетчера задач".into()
+                } else {
+                    "при запуске этой программы Windows запускает другую (IFEO Debugger)".into()
+                },
+                high: tool,
+                pid: 0,
+                act: Act::Elevated(format!(
+                    "Remove-ItemProperty -LiteralPath {} -Name Debugger -Force",
+                    ps_quote(&format!(r"HKLM:\{base}\{sub}"))
+                )),
+            });
+        }
+    }
+
+    // Защитник Windows выключен политикой
+    let pol = r"SOFTWARE\Policies\Microsoft\Windows Defender";
+    let mut off: Vec<&str> = Vec::new();
+    if let Some(k) = reg_open(HKEY_LOCAL_MACHINE, pol, 0) {
+        if reg_dword(k.0, "DisableAntiSpyware") == Some(1) {
+            off.push("DisableAntiSpyware");
+        }
+    }
+    if let Some(k) = reg_open(HKEY_LOCAL_MACHINE, &format!(r"{pol}\Real-Time Protection"), 0) {
+        if reg_dword(k.0, "DisableRealtimeMonitoring") == Some(1) {
+            off.push("DisableRealtimeMonitoring");
+        }
+    }
+    if !off.is_empty() {
+        out.push(Threat {
+            title: "Защитник Windows выключен политикой".into(),
+            where_: format!("HKLM\\{pol}"),
+            why: "кто-то запретил встроенный антивирус через реестр — частый приём майнеров (если стоит другой антивирус — это может быть он)".into(),
+            high: false,
+            pid: 0,
+            act: Act::Elevated(format!(
+                "Remove-ItemProperty -LiteralPath {} -Name DisableAntiSpyware -Force\nRemove-ItemProperty -LiteralPath {} -Name DisableRealtimeMonitoring -Force",
+                ps_quote(&format!(r"HKLM:\{pol}")),
+                ps_quote(&format!(r"HKLM:\{pol}\Real-Time Protection"))
+            )),
+        });
+    }
+
+    // исключения Защитника (если Windows даёт их прочитать): целый диск, Temp, AppData…
+    for (sub, kind) in [("Paths", "ExclusionPath"), ("Processes", "ExclusionProcess")] {
+        let path = format!(r"SOFTWARE\Microsoft\Windows Defender\Exclusions\{sub}");
+        let Some(k) = reg_open(HKEY_LOCAL_MACHINE, &path, 0) else { continue };
+        enum_values(&k, &mut |name, _| {
+            let l = name.to_lowercase();
+            let whole_drive = l.len() <= 3 && l.chars().nth(1) == Some(':');
+            let sus = whole_drive
+                || suspicious_dir(&format!("{l}\\"))
+                || l.ends_with("\\appdata")
+                || l.ends_with("\\programdata")
+                || l.ends_with("\\windows")
+                || miner_stem_hit(&l).is_some();
+            if sus {
+                out.push(Threat {
+                    title: "Исключение в Защитнике Windows".into(),
+                    where_: name.clone(),
+                    why: if whole_drive {
+                        "Защитнику запрещено проверять целый диск — так майнеры прячутся".into()
+                    } else {
+                        "Защитнику запрещено проверять подозрительную папку/программу".into()
+                    },
+                    high: whole_drive || miner_stem_hit(&l).is_some(),
+                    pid: 0,
+                    act: Act::Elevated(format!("Remove-MpPreference -{kind} {}", ps_quote(&name))),
+                });
+            }
+        });
+    }
+    out
+}
+
+/// Результат проверки Защитником Windows (из фонового потока).
+pub static DEFENDER_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Быстрая проверка встроенным Защитником Windows (несколько минут). Ok(true) — нашёл угрозы.
+pub fn defender_quick_scan() -> Result<bool, String> {
+    use std::os::windows::process::CommandExt;
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let exe = pf.join(r"Windows Defender\MpCmdRun.exe");
+    if !exe.exists() {
+        return Err("Защитник Windows не найден (наверное, стоит другой антивирус — проверь им)".into());
+    }
+    DEFENDER_BUSY.store(true, Relaxed);
+    let r = std::process::Command::new(&exe).args(["-Scan", "-ScanType", "1"]).creation_flags(0x0800_0000).output();
+    DEFENDER_BUSY.store(false, Relaxed);
+    match r {
+        Ok(o) => match o.status.code() {
+            Some(0) => Ok(false),
+            Some(2) => Ok(true),
+            Some(c) => Err(format!("Защитник ответил кодом {c} — возможно, он выключен или работает другой антивирус")),
+            None => Err("проверка прервана".into()),
+        },
+        Err(e) => Err(format!("не запустился: {e}")),
     }
 }

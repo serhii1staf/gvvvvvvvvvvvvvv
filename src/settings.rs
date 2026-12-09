@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use crate::clicker::SHARED;
 use crate::filter;
-use crate::weapons::{WEAPON_COUNT, SLOT_MAX, SLOT_MIN};
 
 pub struct Settings {
     pub indicator: bool,
@@ -23,8 +22,6 @@ pub struct Settings {
     pub boost_bg: bool,
     /// FPS: схема питания «Высокая производительность», пока запущена игра
     pub boost_power: bool,
-    /// Память: выгружать фоновые программы из рабочей памяти (только с согласия пользователя)
-    pub boost_mem: bool,
     /// сворачивать автокликер, когда запускается игра
     pub boost_min: bool,
     /// FPS: Roblox на мощной видеокарте (ноутбуки с двумя видеокартами)
@@ -59,13 +56,26 @@ pub struct Settings {
     pub rbx_cursor: bool,
     /// свои текстуры материалов Roblox: (папка материала, узор или путь к картинке)
     pub tex: Vec<(String, String)>,
-    /// оружие по колёсику мыши (только в играх / везде)
-    pub wheel: bool,
-    pub wheel_game_only: bool,
-    /// сколько ячеек в круге (2..=9)
-    pub wheel_slots: u8,
-    /// оружие в ячейках (индекс weapons::WEAPONS)
-    pub wheel_icons: [u8; 9],
+    /// прочие настройки (в файле — строки x_ключ=значение): оформление Roblox, доп. графика,
+    /// прежние значения Windows для «Вернуть всё как было»
+    pub extra: Vec<(String, String)>,
+}
+
+impl Settings {
+    /// Значение доп. настройки ("" — не задано).
+    pub fn x(&self, k: &str) -> &str {
+        self.extra.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str()).unwrap_or("")
+    }
+    pub fn xon(&self, k: &str) -> bool {
+        self.x(k) == "1"
+    }
+    /// Задать доп. настройку ("" — убрать).
+    pub fn set_x(&mut self, k: &str, v: &str) {
+        self.extra.retain(|(a, _)| a != k);
+        if !v.is_empty() {
+            self.extra.push((k.to_string(), v.to_string()));
+        }
+    }
 }
 
 fn path() -> Option<PathBuf> {
@@ -79,7 +89,6 @@ pub fn load() -> Settings {
         boost_prio: true,
         boost_bg: true,
         boost_power: true,
-        boost_mem: false,
         boost_min: false,
         gpu_high: true,
         dvr_off: false,
@@ -99,10 +108,7 @@ pub fn load() -> Settings {
         ai_auto: true,
         rbx_cursor: false,
         tex: Vec::new(),
-        wheel: false,
-        wheel_game_only: true,
-        wheel_slots: 4,
-        wheel_icons: [0, 1, 2, 3, 4, 6, 6, 0, 0],
+        extra: Vec::new(),
     };
     let Some(p) = path() else { return s };
     let Ok(text) = std::fs::read_to_string(p) else { return s };
@@ -137,6 +143,12 @@ pub fn load() -> Settings {
         if let Some(i) = k.strip_prefix("ai_key").and_then(|n| n.parse::<usize>().ok()) {
             if i < 5 {
                 s.ai_keys[i] = v.to_string();
+            }
+            continue;
+        }
+        if let Some(m) = k.strip_prefix("x_") {
+            if !m.is_empty() && !v.is_empty() {
+                s.extra.push((m.to_string(), v.to_string()));
             }
             continue;
         }
@@ -182,7 +194,6 @@ pub fn load() -> Settings {
             ("boost_prio", Some(n)) => s.boost_prio = n != 0,
             ("boost_bg", Some(n)) => s.boost_bg = n != 0,
             ("boost_power", Some(n)) => s.boost_power = n != 0,
-            ("boost_mem", Some(n)) => s.boost_mem = n != 0,
             ("boost_min", Some(n)) => s.boost_min = n != 0,
             ("gpu_high", Some(n)) => s.gpu_high = n != 0,
             ("dvr_off", Some(n)) => s.dvr_off = n != 0,
@@ -195,15 +206,6 @@ pub fn load() -> Settings {
             ("ai_long", Some(n)) => s.ai_long = n != 0,
             ("ai_provider", Some(n)) if n < 5 => s.ai_provider = n as usize,
             ("rbx_cursor", Some(n)) => s.rbx_cursor = n != 0,
-            ("wheel", Some(n)) => s.wheel = n != 0,
-            ("wheel_game", Some(n)) => s.wheel_game_only = n != 0,
-            ("wheel_slots", Some(n)) if (SLOT_MIN..=SLOT_MAX).contains(&(n as u8)) => s.wheel_slots = n as u8,
-            ("wheel_icons", Some(_)) => {
-                let icons: Vec<u8> = v.split(',').filter_map(|t| t.trim().parse::<u8>().ok()).collect();
-                for (i, ic) in icons.iter().take(9).enumerate() {
-                    s.wheel_icons[i] = (*ic).min((WEAPON_COUNT - 1) as u8);
-                }
-            }
             ("turbo", Some(n)) => SHARED.turbo.store(n != 0, Relaxed),
             ("xh_style", Some(n)) if n <= 4 => s.xh.style = n as u8,
             ("xh_color", Some(n)) if n <= 5 => s.xh.color = n as u8,
@@ -227,7 +229,7 @@ pub fn save(s: &Settings) {
          only_target={}\r\nhidden_cursor={}\r\ngame_clicks={}\r\ncolor={}\r\n\
          rb_quality={}\r\nrb_textures={}\r\nrb_msaa={}\r\nrb_grass={}\r\nrb_sky={}\r\nrb_detail={}\r\n\
          rb_renderer={}\r\nrb_nodpi={}\r\nrb_light={}\r\nrb_fullscreen={}\r\n\
-         boost_prio={}\r\nboost_bg={}\r\nboost_power={}\r\nboost_min={}\r\nboost_mem={}\r\n\
+         boost_prio={}\r\nboost_bg={}\r\nboost_power={}\r\nboost_min={}\r\n\
          gpu_high={}\r\ndvr_off={}\r\ndvr_prev={}\r\nfix_white={}\r\ndark={}\r\nturbo={}\r\n\
          xh_style={}\r\nxh_color={}\r\nxh_size={}\r\nxh_img={}\r\nsmart_live={}\r\n\
          target={}\r\n",
@@ -260,7 +262,6 @@ pub fn save(s: &Settings) {
         s.boost_bg as u8,
         s.boost_power as u8,
         s.boost_min as u8,
-        s.boost_mem as u8,
         s.gpu_high as u8,
         s.dvr_off as u8,
         s.dvr_prev,
@@ -286,13 +287,7 @@ pub fn save(s: &Settings) {
         s.ai_model.trim(),
         s.ai_long as u8,
     );
-    let mut text = format!(
-        "{text}wheel={}\r\nwheel_game={}\r\nwheel_slots={}\r\nwheel_icons={}\r\n",
-        s.wheel as u8,
-        s.wheel_game_only as u8,
-        s.wheel_slots,
-        s.wheel_icons.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","),
-    );
+    let mut text = text;
     for (i, k) in s.ai_keys.iter().enumerate() {
         if !k.trim().is_empty() {
             text += &format!("ai_key{i}={}\r\n", k.trim());
@@ -300,6 +295,9 @@ pub fn save(s: &Settings) {
     }
     for (m, src) in &s.tex {
         text += &format!("tex_{m}={src}\r\n");
+    }
+    for (k, v) in &s.extra {
+        text += &format!("x_{k}={v}\r\n");
     }
     let _ = std::fs::write(p, text);
 }

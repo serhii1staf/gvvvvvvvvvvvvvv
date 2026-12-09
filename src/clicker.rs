@@ -25,11 +25,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Пауза «кнопка отпущена» в игровом режиме: от 1 кадра (60 FPS = 16,7 мс) с запасом.
-const GAME_GAP_MIN_MS: u64 = 20;
-const GAME_GAP_MAX_MS: u64 = 40;
+pub(crate) const GAME_GAP_MIN_MS: u64 = 20;
+pub(crate) const GAME_GAP_MAX_MS: u64 = 40;
 /// «Турбо»: пауза 8 мс — до ~60 кликов в секунду. Игра с FPS 120+ видит каждый клик,
 /// при 60 FPS часть кликов может склеиться (это предел самой игры, не автокликера).
-const TURBO_GAP_MS: u64 = 8;
+pub(crate) const TURBO_GAP_MS: u64 = 8;
 
 /// Метка наших собственных кликов (dwExtraInfo). Окно и хук игнорируют такие события.
 pub const MAGIC: usize = 0x4143_4C4B; // "ACLK"
@@ -40,7 +40,7 @@ pub const WM_APP_STATE: u32 = 0x8000 + 1;
 pub const WM_APP_RMB: u32 = 0x8000 + 2;
 /// Сообщение окну: пользователь кликнул по окну, которое выбирает «программой для работы».
 pub const WM_APP_PICKED: u32 = 0x8000 + 3;
-/// Сообщение окну: колесо переключило оружие — обнови HUD слева внизу.
+/// Сообщение окну: колесо переключило оружие — обнови круг слева внизу.
 pub const WM_APP_WEAPONS: u32 = 0x8000 + 25;
 
 pub const TRIGGER_LMB: u8 = 0; // включено + зажата ЛКМ -> кликает
@@ -126,6 +126,11 @@ fn should_swallow_lmb() -> bool {
         && crate::filter::allowed()
 }
 
+/// Колесо переключило оружие — сказать окну, что надо обновить круг.
+pub fn post_weapons() {
+    post(WM_APP_WEAPONS, 0);
+}
+
 fn post(msg: u32, wp: usize) {
     let h = SHARED.hwnd.load(Relaxed);
     if h != 0 {
@@ -133,11 +138,6 @@ fn post(msg: u32, wp: usize) {
             PostMessageW(h as _, msg, wp, 0);
         }
     }
-}
-
-/// Колесо переключило оружие — сказать окну, что надо обновить HUD.
-pub fn post_weapons() {
-    post(WM_APP_WEAPONS, 0);
 }
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -169,6 +169,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
                         post(WM_APP_PICKED, 0);
                         return 1;
                     }
+                    crate::rec::mark(crate::rec::MARK_SHOT);
                     let swallow = should_swallow_lmb();
                     SHARED.lmb_swallowed.store(swallow, Relaxed);
                     SHARED.phys_lmb.store(true, Relaxed);
@@ -188,6 +189,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
                     }
                 }
                 WM_RBUTTONDOWN => {
+                    crate::rec::mark(crate::rec::MARK_AIM);
                     SHARED.phys_rmb.store(true, Relaxed);
                     post(WM_APP_RMB, 1);
                 }
@@ -196,9 +198,11 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
                     post(WM_APP_RMB, 0);
                 }
                 WM_MOUSEWHEEL => {
-                    // переключить «ячейку» оружия (в Roblox цифрами 1..9) — колесо при этом пролистывает как обычно
+                    // «Оружие»: колесо переключает ячейку (в игру уходит цифра 1..9)
                     let delta = ((ms.mouseData >> 16) & 0xFFFF) as u16 as i16 as i32;
-                    crate::weapons::on_wheel(delta);
+                    if crate::weapons::on_wheel(delta) {
+                        return 1;
+                    }
                 }
                 _ => {}
             }
@@ -255,7 +259,7 @@ fn send(inputs: &[INPUT]) {
 }
 
 /// Обычный клик: нажать + отпустить.
-fn click(button: u8) {
+pub(crate) fn click(button: u8) {
     let (d, u) = flags_for(button);
     send(&[mouse(d), mouse(u)]);
 }
@@ -268,7 +272,7 @@ fn reclick(button: u8) {
 }
 
 /// Сдвиг мыши на dx пикселей (туда и сразу обратно — на глаз не видно, прицел не сбивается).
-fn nudge(dx: i32) {
+pub(crate) fn nudge(dx: i32) {
     let mut i = mouse(MOUSEEVENTF_MOVE);
     unsafe {
         i.Anonymous.mi.dx = dx;
@@ -276,7 +280,7 @@ fn nudge(dx: i32) {
     send(&[i]);
 }
 
-fn press(button: u8, down: bool) {
+pub(crate) fn press(button: u8, down: bool) {
     let (d, u) = flags_for(button);
     send(&[mouse(if down { d } else { u })]);
 }
