@@ -302,7 +302,7 @@ impl Inner {
                 Some((bmp, _, _)) => {
                     let iy = y0 + (chip_h - icon_sz) / 2.0;
                     let dest = D2D_RECT_F { left: tx, top: iy, right: tx + icon_sz, bottom: iy + icon_sz };
-                    self.context.DrawBitmap(&bmp, Some(&dest as *const _), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, D2D1_UNIT_MODE_DIPS);
+                    self.context.DrawBitmap(&bmp, Some(&dest as *const _), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
                     tx += icon_sz + gap;
                 }
                 None => {
