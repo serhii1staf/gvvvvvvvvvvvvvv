@@ -1021,7 +1021,7 @@ pub fn sticky_is_off() -> bool {
 /// «Без анимаций и прозрачности окон Windows»: сворачивание/Alt+Tab сразу + DWM без прозрачности.
 /// Прозрачность — «Параметры → Персонализация → Цвета → Эффекты»; слегка разгружает слабые видеокарты.
 /// Возвращает, как было: "мин,клиент;прозрачность" ("-" — ключа не было; "" — не вышло).
-const TP_KEY: &str = "Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+const TP_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 
 pub fn anim_off() -> String {
     use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
