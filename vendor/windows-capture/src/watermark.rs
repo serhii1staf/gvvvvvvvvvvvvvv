@@ -291,12 +291,12 @@ impl Inner {
                     init_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                     let wide: Vec<u16> = letter.encode_utf16().collect();
                     let init_layout = self.write.CreateTextLayout(&wide, &init_format, icon_sz, icon_sz)?;
-                    self.rt.DrawTextLayout(Vector2 { x: tx, y: iy }, &init_layout, &self.letter_fg, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    self.rt.DrawTextLayout(Vector2 { X: tx, Y: iy }, &init_layout, &self.letter_fg, D2D1_DRAW_TEXT_OPTIONS_NONE);
                     tx += icon_sz + gap;
                 }
             }
             // название (лейаут с многоточием, если не влезло)
-            self.rt.DrawTextLayout(Vector2 { x: tx, y: y0 }, &layout, &self.text_brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.rt.DrawTextLayout(Vector2 { X: tx, Y: y0 }, &layout, &self.text_brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             Ok(())
             }
         })();
