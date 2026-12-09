@@ -330,14 +330,16 @@ const PLAN: &str = "Ты — профессиональный монтажёр �
 Музыка: drive — энергичная электроника (по умолчанию для нарезки убийств), phonk — фонк с ковбеллом (агрессивно, дрифт, \
 «жёстко»), chill — спокойный lo-fi; none — только если просят без музыки; если пользователь просит свою музыку или \
 называет трек из списка «Свои треки» — впиши имя файла. Куски режутся в такт музыке, на убийствах — замедление и наезд. \
-Правила: бери ВСЕ убийства и яркие моменты (если пользователь не просит короче) — обычно 5–20 кусков, а не один \
-длинный кусок; кусок 1,5–8 с и только внутри длительности записи; вокруг убийства — 2–3 с до и 1–1,5 с после; \
+Правила: делай РОВНО то, что просит идея, и НИЧЕГО сверх неё — никаких своих кусков, текстов и эффектов: если идея \
+про моменты/убийства/хайлайты — бери их (обычно 5–20 кусков, а не один длинный кусок), если идея простая (только \
+переходы, стиль, длина, музыка) — просто сделай её на выбранных кусках, не добавляя события; кусок 1,5–8 с и только внутри длительности записи; вокруг убийства — 2–3 с до и 1–1,5 с после; \
 zoom — резкий наезд камеры в момент focus (хорошо для убийств), replay — повтор лучшего момента (не больше 2 на \
 ролик); flash — перед эффектными моментами, fade — смена сцены, cut — обычная склейка; подписи короткие и живые, \
 не на каждом куске, СТРОГО на том языке, на котором написана идея пользователя (любой язык); общая длина — как \
 просит пользователь, иначе 20–60 с (если моментов много — до 90 с); меню, загрузку и экран смерти не бери; \
 моменты, где УБИВАЮТ игрока (death), НЕ бери вообще, если пользователь сам не просит смерти/фейлы — заканчивай кусок \
-до смерти; подписи и outro — только если пользователь просит текст, иначе пусто; в подписях только факты из списка \
+до смерти; куски, наезды (zoom/replay) и эффекты — только если идея про моменты или просит эффекты; если идея \
+простая — переходы и музыка, без зумов на убийства; подписи и outro — только если пользователь просит текст, иначе пусто; в подписях только факты из списка \
 моментов (убийство, серия, победа) — НЕ выдумывай технику, оружие, предметы; никаких «подпишись», «лайк», «канал»; \
 shot — выстрел без убийства (промах): такие куски не бери, если убийств хватает; заставку (title) — только если \
 пользователь просит; порядок — по времени, если идея не просит другого; куски НЕ должны пересекаться (если убийства идут подряд — \
@@ -767,6 +769,10 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
     let want_text = has(&["подпис", "текст", "надпис", "титр", "caption", "text", "subtit"]);
     let want_outro = want_text || has(&["в конце", "концовк", "outro", "финал"]);
     let want_title = want_text || has(&["заставк", "назван", "заголов", "title", "intro", "интро"]);
+    // простая просьба («просто красивые переходы») — не повод вставлять моменты/эффекты от себя
+    let want_action = idea.trim().is_empty()
+        || has(&["момент", "убийств", "килл", "kill", "slay", "frag", "хедшот", "headshot", "импакт", "impact", "сочны", "панч", "punch", "взрыв", "лучш", "ярк", "эпич", "epic", "хайлай", "highlight", "клип", "нарез", "дайджест", "добив", "ролик"]);
+    let want_effects = has(&["наезд", "зум", "zoom", "эффект", "замедл", "слоу", "slow", "повтор", "replay", "слоумо"]);
     if !want_deaths {
         // изменение ленты рядом со смертью — это строчка «тебя убили», а не твоё убийство
         let dt: Vec<(usize, f64)> = moments.iter().filter(|m| m.event == "death").map(|m| (m.file, m.t)).collect();
@@ -862,7 +868,7 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
             auto_plan(&moments, &durs)
         }
     };
-    let added = complete_plan(&mut plan, &moments, &durs);
+    let added = complete_plan(&mut plan, &moments, &durs, want_action, want_effects);
     if added > 0 {
         note(format!("ИИ пропустил {added} ярких момент(а) — добавил их сам."));
     }
@@ -870,7 +876,7 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
         let gone = drop_deaths(&mut plan, &moments);
         if plan.segs.is_empty() {
             plan = auto_plan(&moments, &durs);
-            complete_plan(&mut plan, &moments, &durs);
+            complete_plan(&mut plan, &moments, &durs, want_action, want_effects);
             drop_deaths(&mut plan, &moments);
         }
         if gone > 0 {
@@ -1207,17 +1213,17 @@ fn no_overlap(segs: &mut Vec<Seg>, moments: &[Moment]) {
     *segs = out;
 }
 
-/// Дополнить план: если ИИ пропустил больше половины убийств — добавить их; у каждого куска — главный момент.
-/// Возвращает, сколько кусков добавлено.
-fn complete_plan(plan: &mut Plan, moments: &[Moment], durs: &[f64]) -> usize {
+/// Дополнить план: если ИИ пропустил больше половины убийств — добавить их (ТОЛЬКО когда идея про моменты);
+/// у каждого куска — главный момент. Возвращает, сколько кусков добавлено.
+fn complete_plan(plan: &mut Plan, moments: &[Moment], durs: &[f64], want_action: bool, want_effects: bool) -> usize {
     fn covered(p: &Plan, m: &Moment) -> bool {
         p.segs.iter().any(|s| s.file == m.file && m.t >= s.a - 0.3 && m.t <= s.b + 0.3)
     }
-    let strong: Vec<&Moment> = moments.iter().filter(|m| m.event == "kill" || (m.event == "hud" && m.score >= 6)).collect();
+    let strong: Vec<&Moment> = moments.iter().filter(|m| m.event == "kill" || (m.event == "win") || (m.event == "hud" && m.score >= 6)).collect();
     let missing: Vec<&Moment> = strong.iter().copied().filter(|m| !covered(&*plan, m)).collect();
     let mut added = 0;
     let len: f64 = plan.segs.iter().map(|s| s.b - s.a).sum();
-    if !missing.is_empty() && (missing.len() * 2 > strong.len() || plan.segs.len() <= 2) && len < 90.0 {
+    if want_action && !missing.is_empty() && (missing.len() * 2 > strong.len() || plan.segs.len() <= 2) && len < 90.0 {
         let chrono = plan.segs.windows(2).all(|w| (w[0].file, w[0].a) <= (w[1].file, w[1].a));
         for m in missing.iter().take(20) {
             plan.segs.push(Seg {
@@ -1247,7 +1253,15 @@ fn complete_plan(plan: &mut Plan, moments: &[Moment], durs: &[f64]) -> usize {
         }
     }
     no_overlap(&mut plan.segs, moments);
+    // если идея не про эффекты — никаких зумов/повторов: оставляем только то, что попросили
+    if !want_effects {
+        for s in plan.segs.iter_mut() {
+            s.effect = "none".into();
+            s.hits.clear();
+        }
+    }
     // наезд на КАЖДОЕ убийство в куске (не чаще раза в 1,5 с), а не только на главный момент
+    if want_effects {
     for s in plan.segs.iter_mut() {
         if s.effect == "none" {
             continue;
@@ -1265,11 +1279,12 @@ fn complete_plan(plan: &mut Plan, moments: &[Moment], durs: &[f64]) -> usize {
         }
         s.hits = hits;
     }
+    }
     // длинный кусок с несколькими убийствами режем на короткие (между убийствами, со вспышкой) —
-    // так ролик динамичнее, а не «две минуты подряд»
+    // так ролик динамичнее, а не «две минуты подряд»; при простой идее куски не режем
     let mut out: Vec<Seg> = Vec::new();
     for s in plan.segs.drain(..) {
-        if s.b - s.a <= 9.0 || s.hits.len() < 2 {
+        if !want_effects || s.b - s.a <= 9.0 || s.hits.len() < 2 {
             out.push(s);
             continue;
         }

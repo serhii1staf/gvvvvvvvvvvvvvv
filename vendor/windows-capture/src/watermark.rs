@@ -249,7 +249,7 @@ impl Inner {
 
         unsafe {
             self.context.SetTarget(&target);
-            self.rt.BeginDraw()?;
+            self.rt.BeginDraw();
         }
         let res = (|| -> windows::core::Result<()> {
             // всё рисование ниже — unsafe вызовы Direct2D
@@ -264,7 +264,7 @@ impl Inner {
                 Some((bmp, _, _)) => {
                     let iy = y0 + (chip_h - icon_sz) / 2.0;
                     let dest = D2D_RECT_F { left: tx, top: iy, right: tx + icon_sz, bottom: iy + icon_sz };
-                    self.rt.DrawBitmap(&bmp, Some(&dest as *const _), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None);
+                    self.rt.DrawBitmap(&bmp, Some(&dest as *const _), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                     tx += icon_sz + gap;
                 }
                 None => {
@@ -300,7 +300,7 @@ impl Inner {
             }
         })();
         unsafe {
-            let _ = self.rt.EndDraw();
+            let _ = self.rt.EndDraw(None, None);
         }
         res
     }
