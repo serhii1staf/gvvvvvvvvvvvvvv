@@ -1057,6 +1057,10 @@ fn replay_begin(hwnd: isize, opts: Opts) -> Result<Replay, String> {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
     let no = REPLAY_NO.fetch_add(1, Relaxed);
+    // «Повтор» пишет заметно дольше обычной записи и включён всегда — срезаем верхнюю панель
+    // Roblox (меню, кнопку чата) даже если галочка «Срезать верхнюю панель» выключена:
+    // в готовом повторе она смотрелась бы лишней
+    let opts = Opts { crop_top: true, ..opts };
     if no == 0 {
         // куски от прошлого запуска программы
         let _ = std::fs::remove_dir_all(replay_dir());
