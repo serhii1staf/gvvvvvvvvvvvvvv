@@ -1143,7 +1143,7 @@ jobs:
             $drvD = Get-PSDrive -Name D -ErrorAction SilentlyContinue
             if ($drvD) {
               $dDir = 'D:\AutoClicker записи'
-              ClickApp 521 421                             # «Диск D:»
+              ClickApp 521 455                             # «Диск D:»
               for ($k = 0; $k -lt 60 -and -not ((Test-Path $tr) -and (Select-String -Path $tr -Pattern 'disk: перенос' -Quiet)); $k++) { Start-Sleep -Seconds 1 }
               Start-Sleep -Milliseconds 800
               $nD = @(Get-ChildItem $dDir -Filter '*.mp4' -ErrorAction SilentlyContinue).Count
@@ -1153,7 +1153,7 @@ jobs:
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-rec-settings-d.png"
               Clear-Content $tr -ErrorAction SilentlyContinue
-              ClickApp 346 421                             # «Диск C:» — обратно
+              ClickApp 346 455                             # «Диск C:» — обратно
               for ($k = 0; $k -lt 60 -and -not ((Test-Path $tr) -and (Select-String -Path $tr -Pattern 'disk: перенос' -Quiet)); $k++) { Start-Sleep -Seconds 1 }
               Start-Sleep -Milliseconds 800
               $nC = @(Get-ChildItem $vd -Filter '*.mp4' -ErrorAction SilentlyContinue).Count
