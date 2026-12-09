@@ -1203,19 +1203,9 @@ jobs:
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
             AppShot "docs/screenshot-disk-clean.png"
             Add-Content (Join-Path $env:TEMP 'ci-new.txt') "Место на диске: $clTrace"
-            # ---- 2.23: «Оружие» (колесо мыши), «Безопасность», свёрнутое меню ----
-            Tab 10
-            Start-Sleep -Milliseconds 600
-            ClickApp 300 130                               # «Колесо мыши переключает оружие»
-            Start-Sleep -Milliseconds 500
-            if ((Get-Content (Join-Path $env:APPDATA 'AutoClicker\settings.ini') -Raw) -notmatch 'x_wheel=1') { Write-Host "::error::Колесо для оружия не включилось"; exit 1 }
-            Alive "вкладка «Оружие»"
-            [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
-            AppShot "docs/screenshot-weapons.png"
-            ClickApp 300 130                               # выключить обратно
-            Start-Sleep -Milliseconds 300
+            # ---- 2.25: «Оружие» скрыто насовсем → «Безопасность» сразу после «Место на диске» ----
             Clear-Content $tr -ErrorAction SilentlyContinue
-            Tab 11
+            Tab 10
             Start-Sleep -Milliseconds 500
             ClickApp 370 176                               # «▶ Начать проверку»
             for ($k = 0; $k -lt 90 -and -not ((Test-Path $tr) -and (Select-String -Path $tr -Pattern 'безопасность: найдено' -Quiet)); $k++) { Start-Sleep -Seconds 1 }

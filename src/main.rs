@@ -476,10 +476,6 @@ struct App {
     edit_brush: HBRUSH,
     texture: Vec<u32>,
     tex_size: (i32, i32),
-    /// бумага с запасом под весь экран (растягивание окна её не пересчитывает) и для какого масштаба/темы
-    /// картина-фон под весь экран (с размытой копией для «стекла») и для какого масштаба/темы
-    photo: Option<Photo>,
-    photo_key: (i32, bool),
     /// буфер кадра окна (DIB) — один на всё время, пересоздаётся только при смене размера
     back_bmp: HBITMAP,
     back_bits: *mut core::ffi::c_void,
@@ -814,7 +810,7 @@ impl App {
             self.r(M, y, SB - M - 14, TAB_H)
         }
     }
-    /// круглая кнопка «‹» на правом краю стеклянной панели, внизу (как в референсе)
+    /// круглая кнопка «‹» на правом краю меню, внизу
     fn side_collapse_rect(&self) -> RECT {
         let d = 30;
         self.r(self.sb() - 6 - d / 2, self.lh + SHIFT - 84, d, d)
@@ -873,6 +869,10 @@ impl App {
     }
     /// Раздел убран из меню (в «Настройках» или по просьбе ИИ). «Кликер» — всегда на месте.
     fn tab_hidden(&self, t: usize) -> bool {
+        // «Оружие» скрыто насовсем (колесо переключения работает не так, как нужно) — код вкладки оставлен для будущей переработки
+        if t == TAB_WPN as usize {
+            return true;
+        }
         t != 0 && t < TAB_NAMES.len() && self.settings.x("hide_tabs").split(',').any(|v| v.trim() == t.to_string())
     }
     /// место вкладки в меню (скрытые не занимают места)
@@ -883,7 +883,7 @@ impl App {
         (0..TAB_NAMES.len()).filter(|&j| !self.tab_hidden(j)).count()
     }
     unsafe fn set_tab_hidden(&mut self, t: usize, hide: bool) {
-        if t == 0 || t >= TAB_NAMES.len() {
+        if t == 0 || t >= TAB_NAMES.len() || t == TAB_WPN as usize {
             return;
         }
         let v: Vec<String> =
@@ -1401,8 +1401,14 @@ impl App {
                 }
             }
             TAB_SET => {
+                let mut slot = 0usize;
                 for i in 0..TAB_KEYS.len() {
-                    v.push((SET_TAB0 + i as u32, self.set_tab_rect(i)));
+                    let t = i + 1;
+                    if t == TAB_WPN as usize {
+                        continue;
+                    }
+                    v.push((SET_TAB0 + i as u32, self.set_tab_rect(slot)));
+                    slot += 1;
                 }
                 v.push((SET_ALL, self.set_all_rect()));
                 v.push((SET_BACK, self.set_back_rect()));
@@ -1947,7 +1953,9 @@ impl App {
             "0" => false,
             _ => def,
         };
-        weapons::ENABLED.store(flag("wheel", false), Relaxed);
+        // «Оружие» в 2.25 скрыто насовсем (колесо переключения оружия работает не так, как нужно);
+        // настройку не поднимаем — код вкладки и колеса оставлен для переработки
+        weapons::ENABLED.store(false, Relaxed);
         weapons::ONLY_GAME.store(flag("wheel_game", true), Relaxed);
         weapons::SWALLOW.store(flag("wheel_swallow", true), Relaxed);
         weapons::SHOW_HUD.store(flag("wheel_hud", true), Relaxed);
@@ -3400,9 +3408,9 @@ impl App {
             on(st.xh.style != 0)
         );
         let hidden: Vec<String> =
-            (1..TAB_NAMES.len()).filter(|&t| self.tab_hidden(t)).map(|t| format!("{} ({})", TAB_NAMES[t].0, TAB_KEYS[t - 1])).collect();
+            (1..TAB_NAMES.len()).filter(|&t| t != TAB_WPN as usize && self.tab_hidden(t)).map(|t| format!("{} ({})", TAB_NAMES[t].0, TAB_KEYS[t - 1])).collect();
         c += &format!(
-            "\nРазделы меню: {}. «Повтор» (последние {} с, клавиша {}): {}.",
+            "\nРазделы меню: {}. Раздел «Оружие» скрыт совсем и не включается. «Повтор» (последние {} с, клавиша {}): {}.",
             if hidden.is_empty() { "показаны все".to_string() } else { format!("скрыты — {}", hidden.join(", ")) },
             self.replay_secs(),
             unsafe { keys::name(self.rec_vk(2)) },
@@ -3500,22 +3508,25 @@ impl App {
             let a = acts.remove(i);
             let hide = a.starts_with("hide:");
             let ts = Self::tabs_from_words(&a[5..]);
-            if ts.is_empty() {
-                continue;
-            }
-            for &t in &ts {
+            // «Оружие» скрыто насовсем — про него честно говорим, что не выйдет
+            let (doable, blocked): (Vec<usize>, Vec<usize>) = ts.into_iter().partition(|&t| t != TAB_WPN as usize);
+            for &t in &doable {
                 self.set_tab_hidden(t, hide);
             }
             self.save();
-            let names: Vec<&str> = ts.iter().map(|&t| TAB_NAMES[t].0).collect();
-            ai::push(
-                ai::Role::Note,
-                format!(
-                    "✓ {} меню: {}. Вернуть — кнопка «Настройки» вверху.",
-                    if hide { "Убрал из" } else { "Вернул в" },
-                    names.join(", ")
-                ),
-            );
+            let mut note = String::new();
+            if !doable.is_empty() {
+                let names: Vec<&str> = doable.iter().map(|&t| TAB_NAMES[t].0).collect();
+                note += &format!("✓ {} меню: {}. ", if hide { "Убрал из" } else { "Вернул в" }, names.join(", "));
+            }
+            if !blocked.is_empty() {
+                note += "Раздел «Оружие» скрыт совсем — вернуть его нельзя.";
+            } else if !note.is_empty() {
+                note += "Вернуть — кнопка «Настройки» вверху.";
+            }
+            if !note.is_empty() {
+                ai::push(ai::Role::Note, note);
+            }
         }
         // ИИ просит открыть ссылку (видео, страницу) — только http(s)
         while let Some(i) = acts.iter().position(|a| a.starts_with("open:")) {
@@ -4853,6 +4864,18 @@ impl App {
         self.invalidate();
     }
 
+    /// Текст поверх фото-фона: тёмная тень 1px + светлые буквы — читается на любом участке картинки.
+    unsafe fn text_photo(&self, hdc: HDC, s: &str, r: &RECT, font: HFONT, color: u32, flags: u32) {
+        let o = self.s(1).max(1);
+        let halo = if dark() { rgb(24, 18, 12) } else { rgb(243, 237, 224) };
+        // подложка в 4 стороны + по диагонали — буквы отделяются от фото
+        for (dx, dy) in [(-o, 0), (o, 0), (0, -o), (0, o), (-o, -o), (o, -o), (-o, o), (o, o)] {
+            let sh = rect(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
+            text(hdc, s, &sh, font, halo, flags);
+        }
+        text(hdc, s, r, font, color, flags);
+    }
+
     // ---------- рисование ----------
     unsafe fn paint(&mut self, hdc: HDC) {
         trace(&format!("paint tab={} view={}", self.tab, self.ai_view));
@@ -4861,7 +4884,7 @@ impl App {
         let (cw, ch) = (cr.right.max(1), cr.bottom.max(1));
 
         if self.texture.is_empty() || self.tex_size != (cw, ch) {
-            self.texture = self.paper(cw, ch);
+            self.texture = background_texture(cw, ch, self.s(HEADER), self.scale);
             self.tex_size = (cw, ch);
         }
 
@@ -4934,56 +4957,14 @@ impl App {
         DeleteDC(mem);
     }
 
-    /// Фон под окно cw×ch: картина (готовится один раз под размер экрана) + матовые стеклянные панели:
-    /// боковое меню, содержимое вкладки и подвал. Пока масштаб плавно меняется — от ближайшего шага (0,1).
-    unsafe fn paper(&mut self, cw: i32, ch: i32) -> Vec<u32> {
-        let moving = self.scale_anim.is_some() || (self.sizemove.get() && self.sized.get());
-        let q = if moving { ((self.scale * 10.0).round() * 10.0) as i32 } else { (self.scale * 100.0).round() as i32 };
-        let key = (q, dark());
-        let stale = match &self.photo {
-            Some(p) => self.photo_key != key || p.w < cw || p.h < ch,
-            None => true,
-        };
-        if stale {
-            // с запасом: до размера экрана, на котором окно (развернуть — без пересчёта)
-            let mut mw = cw;
-            let mut mh = ch;
-            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi: MONITORINFO = std::mem::zeroed();
-            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
-                mw = mw.max(mi.rcWork.right - mi.rcWork.left);
-                mh = mh.max(mi.rcWork.bottom - mi.rcWork.top);
-            }
-            if let (Some(p), true) = (&self.photo, self.photo_key == key) {
-                mw = mw.max(p.w);
-                mh = mh.max(p.h);
-            }
-            self.photo = Some(photo(mw, mh, q as f32 / 100.0));
-            self.photo_key = key;
-        }
-        let dk = dark();
-        let (tint, a_top, a_bot, edge) = if dk { (rgb(34, 22, 62), 0.62, 0.52, 0.22) } else { (rgb(255, 250, 255), 0.50, 0.38, 0.55) };
-        let rad = self.s(22);
-        let top = self.s(HEADER + 4);
-        let foot = self.s(self.lh - 48);
-        let sb = self.s(self.sb() - 4);
-        let panes = [
-            // боковое меню
-            Pane { r: (self.s(10), top, sb, foot), rad, tint, a_top, a_bot, edge },
-            // содержимое вкладки
-            Pane { r: (sb + self.s(10), top, cw - self.s(10), foot), rad, tint, a_top: a_top * 0.8, a_bot: a_bot * 0.8, edge },
-            // подвал
-            Pane { r: (self.s(10), foot + self.s(6), cw - self.s(10), ch - self.s(8)), rad: self.s(14), tint, a_top, a_bot: a_top, edge },
-        ];
-        match &self.photo {
-            Some(p) => compose(p, cw, ch, &panes, self.s(HEADER)),
-            None => vec![0; (cw * ch) as usize],
-        }
-    }
-
     unsafe fn label(&self, hdc: HDC, txt: &str, y: i32) {
         let r = self.row(y, 16);
+        let o = self.s(1).max(1);
+        let halo = if dark() { rgb(24, 18, 12) } else { rgb(243, 237, 224) };
+        for (dx, dy) in [(-o, 0), (o, 0), (0, -o), (0, o)] {
+            let sh = rect(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
+            text_ex(hdc, txt, &sh, self.fonts.label, halo, DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
+        }
         text_ex(hdc, txt, &r, self.fonts.label, INK2(), DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
         // точечная линия до правого края
         let tw = text_width(hdc, txt, self.fonts.label) + txt.chars().count() as i32 * self.s(2).max(1);
@@ -5192,7 +5173,7 @@ impl App {
             self.draw_game_line(hdc, &gr);
         }
 
-        // круглая кнопка «‹ / ›» на правом краю стеклянной панели (как в референсе)
+        // круглая кнопка «‹ / ›» на правом краю меню
         let cr = self.side_collapse_rect();
         let hov = self.hover == SIDETAB;
         if hov {
@@ -6139,9 +6120,6 @@ impl App {
                 let hov = self.hover == TEXPAT0 + i as u32;
                 let (bg, border) = if sel { (SEL(), SEL()) } else if hov { (CARD_HOVER(), INK3()) } else { (CARD(), LINE()) };
                 card(hdc, &r, bg, border, self.s(2));
-                if sel {
-                    self.glow(&r, 8, GLOW(), if dark() { 0.22 } else { 0.12 });
-                }
                 let ir = self.tile_img_rect(i);
                 let has = self.tile_key(i).map(|k| k.starts_with("p:") || (k.starts_with("o:") && self.has_orig()) || k.starts_with("f:")).unwrap_or(false);
                 if !has {
@@ -6156,6 +6134,9 @@ impl App {
                 };
                 let cr = rect(r.left + self.s(2), r.bottom - self.s(24), r.right - self.s(2), r.bottom - self.s(4));
                 text(hdc, name, &cr, f.small, if sel { SEL_TEXT() } else { INK() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                if sel {
+                    self.glow(&r, 8, GLOW(), if dark() { 0.22 } else { 0.12 });
+                }
             }
         }
         if !imgs.is_empty() && self.tex_colored() {
@@ -7672,12 +7653,18 @@ impl App {
             INK2(),
             DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
         );
+        let mut slot = 0usize;
         for i in 0..TAB_KEYS.len() {
             let t = i + 1;
+            if t == TAB_WPN as usize {
+                // раздел «Оружие» скрыт насовсем — в списке тоже не показываем (код вкладки оставлен)
+                continue;
+            }
             let (name, cap) = TAB_NAMES[t];
-            self.checkbox(hdc, SET_TAB0 + i as u32, &self.set_tab_rect(i), &format!("{name} — {cap}"), !self.tab_hidden(t));
+            self.checkbox(hdc, SET_TAB0 + i as u32, &self.set_tab_rect(slot), &format!("{name} — {cap}"), !self.tab_hidden(t));
+            slot += 1;
         }
-        let hidden = (1..TAB_NAMES.len()).filter(|&t| self.tab_hidden(t)).count();
+        let hidden = (1..TAB_NAMES.len()).filter(|&t| t != TAB_WPN as usize && self.tab_hidden(t)).count();
         self.option(hdc, SET_ALL, &self.set_all_rect(), "Показать все разделы", hidden == 0, f.small);
         self.action_btn(hdc, SET_BACK, &self.set_back_rect(), "Готово", true);
         self.label(hdc, "ОФОРМЛЕНИЕ", 418);
@@ -8775,7 +8762,7 @@ impl App {
 
         // ----- шапка (картон) = заголовок окна: игра, тема, ВКЛ/ВЫКЛ, кнопки окна -----
         if self.game.name.is_empty() {
-            text(hdc, "игра не запущена", &self.r(M, 0, 420, HEADER - 4), f.sub, KRAFT_SUB(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            self.text_photo(hdc, "игра не запущена", &self.r(M, 0, 420, HEADER - 4), f.sub, KRAFT_SUB(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         } else {
             // индикатор запущенной игры
             disc(hdc, self.s(M + 6), self.s(HEADER / 2 - 2), self.s(5), GREEN, rgb(25, 80, 40));
@@ -8785,7 +8772,7 @@ impl App {
                 format!("запущена игра: {}", self.game.name)
             };
             let right = self.theme_rect().left - self.s(12);
-            text(
+            self.text_photo(
                 hdc,
                 &gname,
                 &rect(self.s(M + 16), 0, right, self.s(HEADER - 4)),
@@ -8799,7 +8786,7 @@ impl App {
             let br = self.wbtn_rect(i);
             let hov = self.hover == WBTN0 + i as u32;
             if hov {
-                fill(hdc, &br, if i == 2 { rgb(196, 43, 28) } else if dark() { rgb(84, 62, 128) } else { rgb(150, 100, 190) });
+                fill(hdc, &br, if i == 2 { rgb(196, 43, 28) } else { rgb(226, 208, 170) });
             }
             let fg = if hov && i == 2 { rgb(255, 255, 255) } else { KRAFT_INK() };
             let (cx, cy) = ((br.left + br.right) / 2, (br.top + br.bottom) / 2);
@@ -8810,7 +8797,7 @@ impl App {
                 1 => {
                     if IsZoomed(self.hwnd) != 0 {
                         frame(hdc, &rect(cx - k + self.s(2), cy - k, cx + k, cy + k - self.s(2)), fg, t);
-                        fill(hdc, &rect(cx - k, cy - k + self.s(2), cx + k - self.s(2), cy + k), if hov { if dark() { rgb(84, 62, 128) } else { rgb(150, 100, 190) } } else { let (kr, kg, kb) = kraft(); rgb(kr, kg, kb) });
+                        fill(hdc, &rect(cx - k, cy - k + self.s(2), cx + k - self.s(2), cy + k), if hov { rgb(226, 208, 170) } else { let (kr, kg, kb) = kraft(); rgb(kr, kg, kb) });
                         frame(hdc, &rect(cx - k, cy - k + self.s(2), cx + k - self.s(2), cy + k), fg, t);
                     } else {
                         frame(hdc, &rect(cx - k, cy - k, cx + k, cy + k), fg, t);
@@ -8935,6 +8922,8 @@ impl App {
         }
 
         // ----- подвал -----
+        let ly = self.s(self.lh - 40);
+        hline_dotted(hdc, self.s(M), cw - self.s(M), ly, LINE(), self.s(4).max(3));
         let fy = self.s(self.lh - 36);
         let fh = self.s(26);
         disc(hdc, self.s(M) + self.s(6), fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2());
@@ -8974,7 +8963,7 @@ impl App {
         let sr2 = rect(self.s(M) + self.s(20), fy, cw - self.s(M) - self.s(80), fy + fh);
         text(hdc, &status, &sr2, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         let vr = rect(cw - self.s(M) - self.s(80), fy, cw - self.s(M), fy + fh);
-        text(hdc, &format!("v{VERSION}"), &vr, f.small, INK3(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        self.text_photo(hdc, &format!("v{VERSION}"), &vr, f.small, KRAFT_SUB(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 }
 
@@ -9920,8 +9909,6 @@ fn main() {
             edit_brush: CreateSolidBrush(CARD()),
             texture: Vec::new(),
             tex_size: (0, 0),
-            photo: None,
-            photo_key: (0, false),
             back_bmp: null_mut(),
             back_bits: null_mut(),
             back_size: (0, 0),
