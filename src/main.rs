@@ -257,7 +257,6 @@ const REC_RPL_SAVE: u32 = 646;
 const RPL_LENS: [u32; 4] = [15, 30, 60, 120];
 /// 650..=655 — «↗ Поделиться» на карточке записи
 const REC_SHARE0: u32 = 650; // 650..=655
-const REC_SHARE_LAST: u32 = 656; // «↗ Поделиться» для самой свежей записи — заметная кнопка над списком
 /// страница «Поделиться»: назад и цели (YouTube, TikTok, Medal, Discord/Telegram, 9:16, папка)
 const SH_BACK: u32 = 660;
 const SH_T0: u32 = 661; // 661..=666
@@ -1548,7 +1547,6 @@ impl App {
                     v.push((REC_JOIN, self.rec_join_rect()));
                 }
                 if !self.rec_files.is_empty() {
-                    v.push((REC_SHARE_LAST, self.rec_share_last_rect()));
                 }
                 v.push((REC_AIMT, self.rec_aimt_rect()));
                 for i in 0..self.rec_files.len().min(self.rec_n()) {
@@ -2409,13 +2407,6 @@ impl App {
                 }
             }
             REC_RPL_SAVE => self.replay_save_now(),
-            REC_SHARE_LAST => {
-                if let Some(p) = self.rec_files.first().cloned() {
-                    self.sh_path = Some(p);
-                    self.sh_msg.clear();
-                    self.rec_view = 2;
-                }
-            }
             REC_SHARE0..=655 => {
                 if let Some(p) = self.rec_files.get((id - REC_SHARE0) as usize).cloned() {
                     self.sh_path = Some(p);
@@ -6503,14 +6494,11 @@ impl App {
     fn rpl_save_rect(&self) -> RECT {
         self.r(CX + self.cw() - 190, 216, 190, 32)
     }
-    fn rec_share_last_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 330, 258, 162, 26)
-    }
     fn rec_join_rect(&self) -> RECT {
         if self.rec_files.is_empty() {
             self.r(CX + self.cw() - 160 - 8 - 210, 258, 210, 26)
         } else {
-            self.r(CX + self.cw() - 540, 258, 202, 26)
+            self.r(CX + self.cw() - 372, 258, 202, 26)
         }
     }
     fn rec_file_rect(&self, i: usize) -> RECT {
@@ -7329,12 +7317,6 @@ impl App {
         } else {
             "✨ ИИ-монтаж".to_string()
         };
-        if !self.rec_files.is_empty() {
-            let hov = self.hover == REC_SHARE_LAST;
-            let r = self.rec_share_last_rect();
-            card(hdc, &r, if hov { SEL() } else { CARD_HOVER() }, if hov { SEL() } else { LINE() }, 0);
-            text(hdc, "↗ Поделиться", &r, f.body_b, if hov { SEL_TEXT() } else { INK() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
         self.option(hdc, REC_AIMT, &self.rec_aimt_rect(), &mt, montage::busy(), f.small);
         if self.rec_files.is_empty() {
             text(
@@ -7392,7 +7374,7 @@ impl App {
             // «↗ Поделиться»: YouTube, TikTok, Medal, Discord
             let shh = self.hover == REC_SHARE0 + i as u32;
             card(hdc, &shr, if shh { SEL() } else { CARD_HOVER() }, if shh { SEL() } else { LINE() }, 0);
-            text(hdc, "↗ Поделиться", &shr, f.small, if shh { SEL_TEXT() } else { INK() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            text(hdc, "↗ Поделиться", &shr, f.body_b, if shh { SEL_TEXT() } else { INK() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             // «папка»: где лежит этот файл
             let dh = self.hover == REC_DIR0 + i as u32;
             card(hdc, &dr, if dh { SEL() } else { CARD_HOVER() }, if dh { SEL() } else { LINE() }, 0);
