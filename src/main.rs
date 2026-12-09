@@ -2636,7 +2636,7 @@ impl App {
                     boost::anim_restore(self.settings.x("anim_prev"));
                     self.settings.set_x("anim", "");
                     self.settings.set_x("anim_prev", "");
-                    self.gfx_note("Анимации окон Windows — как было.".into());
+                    self.gfx_note("Анимации и прозрачность окон Windows — как было.".into());
                 } else {
                     let prev = boost::anim_off();
                     if prev.is_empty() {
@@ -2644,7 +2644,7 @@ impl App {
                     } else {
                         self.settings.set_x("anim", "1");
                         self.settings.set_x("anim_prev", &prev);
-                        self.gfx_note("✓ Окна Windows без анимаций: Alt+Tab в игру и обратно, сворачивание — сразу. Работает уже сейчас.".into());
+                        self.gfx_note("✓ Окна Windows без анимаций и прозрачности: Alt+Tab в игру и обратно, сворачивание — сразу. Работает уже сейчас.".into());
                     }
                 }
             }
@@ -5842,7 +5842,7 @@ impl App {
             (RFSO, "Без FSO-оптимизации", st.xon("fso")),
             (RFULL, "Сразу во весь экран", st.xon("rfull")),
             (RWINOPT, "Оптимизация окон", st.xon("winopt")),
-            (RANIM, "Без анимаций Windows", st.xon("anim")),
+            (RANIM, "Без анимаций и прозрачности окон", st.xon("anim")),
             (RMOUSE, "Мышь без ускорения", st.xon("mouse")),
             (RSTATS, "Счётчик FPS и пинга", st.xon("pstats")),
             (RBADGE, "Без всплывающих наград", st.xon("nobadge")),
@@ -6643,6 +6643,7 @@ impl App {
         let want = self.rec_wm() && self.rbx.in_game && !name.is_empty();
         if !want {
             if self.wm_game.take().is_some() {
+                trace("watermark: знак выключен (нет игры или игры без названия / выключен в настройках)");
                 rec::set_watermark(None);
             }
             return;
@@ -6662,6 +6663,7 @@ impl App {
             return;
         }
         self.wm_game = Some(key);
+        trace(&format!("watermark: знак включён на видео — «{name}»{}", if icon.is_some() { " с иконкой" } else { " без иконки" }));
         rec::set_watermark(Some(windows_capture::watermark::WatermarkData { name, icon }));
     }
     /// красная рамка во время записи и всплывашка скриншота
@@ -9686,6 +9688,19 @@ fn main() {
     }
     if args.len() >= 4 && args[1] == "--montage-test" {
         montage::self_test(&args[2], &args[3]);
+        return;
+    }
+    // проверка в CI: «Водяной знак» самопроверяется на программной видеокарте (WARP)
+    if args.len() >= 3 && args[1] == "--wm-test" {
+        match windows_capture::watermark::self_test(std::path::Path::new(&args[2])) {
+            Ok(msg) => {
+                let _ = std::fs::write(format!("{}.txt", &args[2]), format!("OK {msg}"));
+            }
+            Err(e) => {
+                let _ = std::fs::write(format!("{}.txt", &args[2]), format!("FAIL {e}"));
+                std::process::exit(1);
+            }
+        }
         return;
     }
     if args.len() >= 3 && args[1] == "--ai-test" {

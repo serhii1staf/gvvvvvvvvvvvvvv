@@ -41,6 +41,23 @@ jobs:
             exit 1
           }
 
+      - name: Самопроверка водяного знака (программная видеокарта)
+        shell: pwsh
+        run: |
+          Start-Process target\release\AutoClicker.exe -ArgumentList '--wm-test', 'wm-test.bmp' -Wait
+          $t = if (Test-Path wm-test.bmp.txt) { Get-Content wm-test.bmp.txt -Raw } else { 'нет файла результата' }
+          if (-not (Test-Path wm-test.bmp) -or $t -notlike 'OK*') {
+            Write-Host "::error::Самопроверка водяного знака не прошла: $t"
+            exit 1
+          }
+          Write-Host "::notice::Водяной знак — самопроверка прошла: $t"
+          try {
+            Add-Type -AssemblyName System.Drawing
+            $bm = [System.Drawing.Bitmap]::FromFile((Resolve-Path wm-test.bmp))
+            $bm.Save("docs\wm-test.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $bm.Dispose()
+          } catch { Write-Host "::warning::wm-test.png не сохранился: $_" }
+
       - name: Проверка запуска и скриншоты
         id: shots
         shell: pwsh
@@ -1004,11 +1021,16 @@ jobs:
               ClickApp 290 579                             # пауза
               Start-Sleep -Milliseconds 400
               ClickApp 853 579                             # «Сохранить обрезку»
-              for ($k = 0; $k -lt 25 -and -not (Get-ChildItem $vd -Filter '*монтаж*.mp4' -ErrorAction SilentlyContinue); $k++) { Start-Sleep -Seconds 1 }
-              Start-Sleep -Seconds 2
+              for ($k = 0; $k -lt 90 -and -not (Get-ChildItem $vd -Filter '*монтаж*.mp4' -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }); $k++) { Start-Sleep -Seconds 1 }
               Alive "сохранить монтаж"
               $ed = Get-ChildItem $vd -Filter '*монтаж*.mp4' -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($ed) { Write-Host "::warning::Редактор сохранил: $($ed.Name) $($ed.Length) байт" } else { Write-Host "::warning::Редактор не сохранил файл" }
+              if (-not $ed) {
+                Write-Host "::error::Редактор не сохранил файл"; exit 1
+              } elseif ($ed.Length -le 0) {
+                Write-Host "::warning::Редактор создал пустой файл (пересжатие не успело за 90 с) — не ошибка программы, но повод перепроверить"
+              } else {
+                Write-Host "::warning::Редактор сохранил: $($ed.Name) $($ed.Length) байт"
+              }
               [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
               AppShot "docs/screenshot-editor-saved.png"
               # ИИ-монтаж прямо в программе: отметить исходную запись (вторая в списке — первая теперь обрезка),

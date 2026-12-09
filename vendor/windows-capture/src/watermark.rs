@@ -15,6 +15,34 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM};
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 
+/// Трассировка для CI (включается переменной AC_TRACE=1; у пользователей не пишет ничего).
+/// Знак обязан оставлять след: раньше любое сбой рисование было молчаливым, и знак «просто не было видно».
+fn wm_trace(s: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("AC_TRACE").is_some()) {
+        return;
+    }
+    use std::io::Write;
+    let p = std::env::temp_dir().join("autoclicker-trace.txt");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "watermark: {s}");
+    }
+}
+
+/// Ошибка отрисовки повторяется каждый кадр — пишем не чаще, чем надо.
+fn wm_log_err(n: &std::sync::atomic::AtomicU64, what: &str, e: &dyn std::fmt::Display) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c = n.fetch_add(1, Relaxed) + 1;
+    if c <= 5 || c % 600 == 0 {
+        wm_trace(&format!("{what} (попытка #{c}): {e}"));
+    }
+}
+
+static WM_INNER_ERR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WM_DRAW_ERR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WM_NEW_ERR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WM_NODATA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Что рисовать. Заменяется из другого потока на лету (например, при телепорте в другую игру).
 #[derive(Clone)]
 pub struct WatermarkData {
@@ -58,7 +86,6 @@ struct LayoutCache {
 
 struct Inner {
     context: ID2D1DeviceContext,
-    rt: ID2D1RenderTarget,
     write: IDWriteFactory,
     text_format: IDWriteTextFormat,
     /// битмапы под кольцо текстур кодировщика (ключ — указатель на текстуру)
@@ -92,12 +119,23 @@ fn icon_key(name: &str, icon: &(Vec<u8>, u32, u32)) -> u64 {
 
 impl Inner {
     fn new(device: &ID3D11Device, height: u32) -> windows::core::Result<Self> {
+        match Self::new_impl(device, height) {
+            Ok(i) => Ok(i),
+            Err(e) => {
+                wm_trace(&format!("создание ядра знака не удалось: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    fn new_impl(device: &ID3D11Device, height: u32) -> windows::core::Result<Self> {
         unsafe {
             let dxgi: IDXGIDevice = device.cast()?;
             let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let d2d_device = d2d.CreateDevice(&dxgi)?;
+            // рисуем прямо через ID2D1DeviceContext (он сам — полноценный render target):
+            // раньше был cast к ID2D1RenderTarget, и если бы он не сработал — знак молча пропал бы
             let context = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let rt: ID2D1RenderTarget = context.cast()?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             // размер шрифта — от высоты кадра (1080p → ~30px)
             let font_px = (height as f32 * 0.027).clamp(15.0, 40.0);
@@ -119,9 +157,9 @@ impl Inner {
                 &DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 },
                 &sign,
             )?;
-            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let mk_brush = |c: D2D1_COLOR_F| -> windows::core::Result<ID2D1Brush> {
-                let b = rt.CreateSolidColorBrush(&c, None)?;
+                let b = context.CreateSolidColorBrush(&c, None)?;
                 b.cast::<ID2D1Brush>()
             };
             let chip_brush = mk_brush(D2D1_COLOR_F { r: 0.03, g: 0.03, b: 0.04, a: 0.66 })?;
@@ -130,7 +168,6 @@ impl Inner {
             let letter_fg = mk_brush(D2D1_COLOR_F { r: 0.14, g: 0.10, b: 0.04, a: 1.0 })?;
             Ok(Self {
                 context,
-                rt,
                 write,
                 text_format,
                 targets: HashMap::new(),
@@ -250,7 +287,7 @@ impl Inner {
 
         unsafe {
             self.context.SetTarget(&target);
-            self.rt.BeginDraw();
+            self.context.BeginDraw();
         }
         let res = (|| -> windows::core::Result<()> {
             // всё рисование ниже — unsafe вызовы Direct2D
@@ -258,14 +295,14 @@ impl Inner {
             // плашка
             let chip_rect = D2D_RECT_F { left: x0, top: y0, right: x0 + chip_w, bottom: y0 + chip_h };
             let rr = D2D1_ROUNDED_RECT { rect: chip_rect, radiusX: radius, radiusY: radius };
-            self.rt.FillRoundedRectangle(&rr, &self.chip_brush);
+            self.context.FillRoundedRectangle(&rr, &self.chip_brush);
             let mut tx = x0 + pad_x;
             // иконка или первая буква на золотом кружке
             match icon_prepared {
                 Some((bmp, _, _)) => {
                     let iy = y0 + (chip_h - icon_sz) / 2.0;
                     let dest = D2D_RECT_F { left: tx, top: iy, right: tx + icon_sz, bottom: iy + icon_sz };
-                    self.rt.DrawBitmap(&bmp, Some(&dest as *const _), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                    self.context.DrawBitmap(&bmp, Some(&dest as *const _), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                     tx += icon_sz + gap;
                 }
                 None => {
@@ -276,7 +313,7 @@ impl Inner {
                         radiusX: icon_sz * 0.30,
                         radiusY: icon_sz * 0.30,
                     };
-                    self.rt.FillRoundedRectangle(&rr3, &self.letter_bg);
+                    self.context.FillRoundedRectangle(&rr3, &self.letter_bg);
                     let init_format = self.write.CreateTextFormat(
                         &HSTRING::from("Segoe UI Semibold"),
                         None::<&IDWriteFontCollection>,
@@ -291,17 +328,17 @@ impl Inner {
                     init_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                     let wide: Vec<u16> = letter.encode_utf16().collect();
                     let init_layout = self.write.CreateTextLayout(&wide, &init_format, icon_sz, icon_sz)?;
-                    self.rt.DrawTextLayout(Vector2 { X: tx, Y: iy }, &init_layout, &self.letter_fg, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    self.context.DrawTextLayout(Vector2 { X: tx, Y: iy }, &init_layout, &self.letter_fg, D2D1_DRAW_TEXT_OPTIONS_NONE);
                     tx += icon_sz + gap;
                 }
             }
             // название (лейаут с многоточием, если не влезло)
-            self.rt.DrawTextLayout(Vector2 { X: tx, Y: y0 }, &layout, &self.text_brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.context.DrawTextLayout(Vector2 { X: tx, Y: y0 }, &layout, &self.text_brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             Ok(())
             }
         })();
         unsafe {
-            let _ = self.rt.EndDraw(None, None);
+            let _ = self.context.EndDraw(None, None);
         }
         res
     }
@@ -329,18 +366,30 @@ impl WatermarkDrawer {
 
     pub(crate) fn draw(&self, texture: &ID3D11Texture2D, rgba: bool, width: u32, height: u32) {
         let data = self.handle.0.lock().ok().and_then(|g| g.clone());
-        let Some(data) = data else { return };
-        let Ok(mut g) = self.inner.lock() else { return };
+        let Some(data) = data else {
+            let n = WM_NODATA.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n == 1 || n % 6000 == 0 {
+                wm_trace("нет данных о игре — знак не рисуется (игра не определена или знак выключен)");
+            }
+            return;
+        };
+        let Ok(mut g) = self.inner.lock() else {
+            wm_log_err(&WM_INNER_ERR, "mutex знака испорчен", &"занят");
+            return;
+        };
         if g.is_none() {
             // устройство достаём из текстуры — чтобы знак работал и на вторичных девайсах
-            let Ok(device) = device_of(texture) else { return };
-            match Inner::new(&device, height) {
+            match device_of(texture).and_then(|device| Inner::new(&device, height)) {
                 Ok(i) => *g = Some(i),
-                Err(_) => return, // знак — не главное, запись важнее
+                Err(e) => {
+                    wm_log_err(&WM_NEW_ERR, "ядро знака не создано", &e);
+                    return;
+                }
             }
         }
         if let Some(inner) = g.as_mut() {
-            if inner.draw(texture, rgba, width, height, &data).is_err() {
+            if let Err(e) = inner.draw(texture, rgba, width, height, &data) {
+                wm_log_err(&WM_DRAW_ERR, "рисование знака не удалось", &e);
                 // D2D отвалился — забыть цели, следующий кадр начнёт сначала
                 inner.targets.clear();
                 inner.icon = None;
@@ -354,4 +403,157 @@ fn device_of(texture: &ID3D11Texture2D) -> windows::core::Result<ID3D11Device> {
     use windows::Win32::Graphics::Direct3D11::ID3D11DeviceChild;
     let child: ID3D11DeviceChild = texture.cast()?;
     unsafe { child.GetDevice() }
+}
+
+// ---------------- самопроверка (для CI) ----------------
+
+/// Самопроверка знака на программной видеокарте (WARP) — без железа.
+/// Заливает кадр «маджента», рисует знак с иконкой, считывает пиксели, кладёт кадр в BMP.
+/// Возвращает «OK …» или описание, что не так. Проверяет и плашки, и текст.
+pub fn self_test(path: &std::path::Path) -> Result<String, String> {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0};
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use windows::core::Interface;
+
+    const W: u32 = 1280;
+    const H: u32 = 720;
+
+    unsafe {
+        // WARP — программная видеокарта, есть в любой Windows (и на CI-раннере без GPU)
+        let flags = [D3D_FEATURE_LEVEL_11_0];
+        let mut dev = None;
+        let mut fl = D3D_FEATURE_LEVEL::default();
+        let mut ctx = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&flags),
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            Some(&mut fl),
+            Some(&mut ctx),
+        )
+        .map_err(|e| format!("WARP-устройство не создалось: {e}"))?;
+        let device = dev.ok_or("WARP: устройство пустое")?;
+        let ctx = ctx.ok_or("WARP: контекст пустой")?;
+
+        // текстура ровно как кольцо кодировщика: RT | SHADER_RESOURCE, DEFAULT usage
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: W,
+            Height: H,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        device.CreateTexture2D(&desc, None, Some(&mut tex)).map_err(|e| format!("текстура знака: {e}"))?;
+        let tex = tex.ok_or("текстура знака пустая")?;
+        let mut rtv = None;
+        device.CreateRenderTargetView(&tex, None, Some(&mut rtv)).map_err(|e| format!("RTV: {e}"))?;
+        let rtv = rtv.ok_or("RTV пустой")?;
+        ctx.ClearRenderTargetView(&rtv, &[0.78, 0.0, 0.78, 1.0]);
+        ctx.Flush();
+
+        // знак: название + иконка 64×64 (красный круг на прозрачном)
+        let mut icon = vec![0u8; 64 * 64 * 4];
+        for y in 0..64i32 {
+            for x in 0..64i32 {
+                let (dx, dy) = (x - 32, y - 32);
+                if dx * dx + dy * dy <= 28 * 28 {
+                    let o = ((y * 64 + x) * 4) as usize;
+                    icon[o] = 60;
+                    icon[o + 1] = 40;
+                    icon[o + 2] = 220;
+                    icon[o + 3] = 255;
+                }
+            }
+        }
+        let wm = Watermark::new(Some(WatermarkData { name: "Crossroads".to_string(), icon: Some((icon, 64, 64)) }));
+        let drawer = WatermarkDrawer::new(wm);
+        drawer.draw(&tex, false, W, H);
+        ctx.Flush();
+
+        // читаем кадр обратно
+        let staging = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..desc
+        };
+        let mut stag = None;
+        device.CreateTexture2D(&staging, None, Some(&mut stag)).map_err(|e| format!("staging: {e}"))?;
+        let stag = stag.ok_or("staging пустой")?;
+        let src_r: windows::Win32::Graphics::Direct3D11::ID3D11Resource = tex.cast().map_err(|e| e.to_string())?;
+        let dst_r: windows::Win32::Graphics::Direct3D11::ID3D11Resource = stag.cast().map_err(|e| e.to_string())?;
+        ctx.CopyResource(&dst_r, &src_r);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&stag, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
+        let base = mapped.pData as *const u8;
+        let pitch = mapped.RowPitch as usize;
+        let mut changed_bl = 0u32;
+        let mut white = 0u32;
+        let mut buf = vec![0u8; (W as usize) * 4 * (H as usize)];
+        for y in 0..H as usize {
+            let row = std::slice::from_raw_parts(base.add(y * pitch), W as usize * 4);
+            buf[y * W as usize * 4..(y + 1) * W as usize * 4].copy_from_slice(row);
+            for x in 0..W as usize {
+                let b = row[x * 4] as i32;
+                let g = row[x * 4 + 1] as i32;
+                let r = row[x * 4 + 2] as i32;
+                let is_bg = (r - 199).abs() <= 24 && g <= 36 && (b - 199).abs() <= 24;
+                if !is_bg && x < (W / 2) as usize && y > (H * 3 / 5) as usize {
+                    changed_bl += 1;
+                }
+                if r > 200 && g > 200 && b > 200 {
+                    white += 1;
+                }
+            }
+        }
+        ctx.Unmap(&stag, 0);
+
+        write_bmp(path, W, H, W as usize * 4, &buf)?;
+        if changed_bl < 800 {
+            return Err(format!("плашка знака не нашлась в левом нижнем углу (пикселей {changed_bl}, нужно ≥ 800) — см. wm-test.bmp"));
+        }
+        if white < 25 {
+            return Err(format!("текст знака не нашёлся (белых пикселей {white}, нужно ≥ 25) — см. wm-test.bmp"));
+        }
+        Ok(format!("плашка {changed_bl} px, текст {white} px"))
+    }
+}
+
+/// 32-битный BMP (сверху вниз) — для проверки глазами, ничего не перекодируем.
+fn write_bmp(path: &std::path::Path, w: u32, h: u32, pitch: usize, src: &[u8]) -> Result<(), String> {
+    let row = w as usize * 4;
+    let img = row * h as usize;
+    let mut out = Vec::with_capacity(54 + img);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + img) as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(img as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for y in 0..h as usize {
+        out.extend_from_slice(&src[y * pitch..y * pitch + row]);
+    }
+    std::fs::write(path, out).map_err(|e| format!("BMP не записался {}: {e}", path.display()))
 }

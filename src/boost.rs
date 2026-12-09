@@ -1018,8 +1018,11 @@ pub fn sticky_is_off() -> bool {
     unsafe { SystemParametersInfoW(0x3A, 8, &mut s as *mut AccFlags as _, 0) != 0 && s.flags & HOTKEY_ACTIVE == 0 }
 }
 
-/// Без анимаций окон Windows (сворачивание/разворачивание, Alt+Tab в игру и обратно — сразу).
-/// Возвращает, как было: "мин,клиент" ("" — не вышло).
+/// «Без анимаций и прозрачности окон Windows»: сворачивание/Alt+Tab сразу + DWM без прозрачности.
+/// Прозрачность — «Параметры → Персонализация → Цвета → Эффекты»; слегка разгружает слабые видеокарты.
+/// Возвращает, как было: "мин,клиент;прозрачность" ("-" — ключа не было; "" — не вышло).
+const TP_KEY: &str = "Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+
 pub fn anim_off() -> String {
     use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
     unsafe {
@@ -1029,7 +1032,9 @@ pub fn anim_off() -> String {
         }
         let mut ca: i32 = 1;
         SystemParametersInfoW(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, &mut ca as *mut i32 as _, 0);
-        let prev = format!("{},{}", a[1], ca);
+        let tp = reg_get_dword(TP_KEY, "EnableTransparency").map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+        reg_set_dword(TP_KEY, "EnableTransparency", 0);
+        let prev = format!("{},{};{}", a[1], ca, tp);
         let mut off = [8u32, 0];
         SystemParametersInfoW(0x49 /* SPI_SETANIMATION */, 8, off.as_mut_ptr() as _, 3);
         SystemParametersInfoW(0x1043 /* SPI_SETCLIENTAREAANIMATION */, 0, null_mut(), 3);
@@ -1039,14 +1044,28 @@ pub fn anim_off() -> String {
 
 pub fn anim_restore(prev: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
-    let v: Vec<u32> = prev.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-    if v.len() != 2 {
-        return;
+    // старый формат "мин,клиент" — только анимации; новый "мин,клиент;прозрачность"
+    let (anim, tp) = match prev.split_once(';') {
+        Some((a, b)) => (a, Some(b)),
+        None => (prev, None),
+    };
+    let v: Vec<u32> = anim.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    if v.len() == 2 {
+        unsafe {
+            let mut a = [8u32, v[0]];
+            SystemParametersInfoW(0x49, 8, a.as_mut_ptr() as _, 3);
+            SystemParametersInfoW(0x1043, 0, v[1] as usize as *mut core::ffi::c_void, 3);
+        }
     }
-    unsafe {
-        let mut a = [8u32, v[0]];
-        SystemParametersInfoW(0x49, 8, a.as_mut_ptr() as _, 3);
-        SystemParametersInfoW(0x1043, 0, v[1] as usize as *mut core::ffi::c_void, 3);
+    if let Some(tp) = tp {
+        match tp.trim() {
+            "-" => reg_delete(TP_KEY, "EnableTransparency"),
+            v => {
+                if let Ok(n) = v.parse::<u32>() {
+                    reg_set_dword(TP_KEY, "EnableTransparency", n);
+                }
+            }
+        }
     }
 }
 
