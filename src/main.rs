@@ -7299,7 +7299,14 @@ impl App {
         self.checkbox(hdc, REC_RPL_ON, &self.rpl_chk_rect(), &lbl, rpl_on);
         if running {
             if rec::replay_saving() {
-                self.option(hdc, REC_RPL_SAVE, &self.rpl_save_rect(), "Сохраняю повтор…", true, f.small);
+                let lbl = match rec::replay_save_progress() {
+                    Some(p) => match p.frac {
+                        Some(f) => format!("Сохраняю повтор… {}%", (f * 100.0).round() as u32),
+                        None => format!("Сохраняю повтор… {} с", p.secs),
+                    },
+                    None => "Сохраняю повтор…".into(),
+                };
+                self.option(hdc, REC_RPL_SAVE, &self.rpl_save_rect(), &lbl, true, f.small);
             } else {
                 self.action_btn(hdc, REC_RPL_SAVE, &self.rpl_save_rect(), &format!("Сохранить ({k3})"), true);
             }
@@ -9370,7 +9377,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     // «Повтор»: держим последние секунды окна игры (и сколько накопилось — раз в секунду)
                     a.replay_tick();
-                    if (rec::replay_running() || rec::replay_saving()) && a.ticks % 10 == 0 && a.tab == TAB_REC {
+                    if (rec::replay_running() || rec::replay_saving()) && a.ticks % (if rec::replay_saving() { 2 } else { 10 }) == 0 && a.tab == TAB_REC {
                         a.invalidate();
                     }
                     // «Безопасность»: пока идёт проверка — перерисовываем живой прогресс

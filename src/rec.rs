@@ -951,6 +951,11 @@ static REPLAY_HAVE_MS: AtomicU64 = AtomicU64::new(0);
 static REPLAY_SAVE: AtomicBool = AtomicBool::new(false);
 /// склеиваем сохранённый повтор
 static REPLAY_SAVING: AtomicBool = AtomicBool::new(false);
+/// когда нажали «Сохранить повтор» (unix мс)
+static REPLAY_SAVE_T0: AtomicU64 = AtomicU64::new(0);
+/// прогресс склейки в тысячных долях (1.0 = 1000); только когда ffmpeg отдаёт его сам
+static REPLAY_SAVE_PERMILLE: AtomicU64 = AtomicU64::new(0);
+static REPLAY_SAVE_KNOWN: AtomicBool = AtomicBool::new(false);
 /// сколько раз сменился кусок (для проверки)
 static REPLAY_ROT: AtomicU64 = AtomicU64::new(0);
 /// когда в последний раз не запустился (чтобы не пробовать каждые 100 мс)
@@ -980,6 +985,29 @@ pub fn replay_have() -> f64 {
 
 pub fn replay_saving() -> bool {
     REPLAY_SAVING.load(Relaxed) || REPLAY_SAVE.load(Relaxed)
+}
+
+/// миллисекунды Unix-времени (для подписи «сохраняю … с»)
+fn save_now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Прогресс «Сохранить повтор»: сколько секунд идёт сохранение и — если известно — какая доля сделана.
+pub struct SaveProgress {
+    pub secs: u64,
+    pub frac: Option<f32>,
+}
+
+pub fn replay_save_progress() -> Option<SaveProgress> {
+    if !replay_saving() {
+        return None;
+    }
+    let t0 = REPLAY_SAVE_T0.load(Relaxed);
+    let secs = save_now_ms().saturating_sub(t0) / 1000;
+    let frac = REPLAY_SAVE_KNOWN
+        .load(Relaxed)
+        .then(|| (REPLAY_SAVE_PERMILLE.load(Relaxed) as f32 / 1000.0).clamp(0.0, 1.0));
+    Some(SaveProgress { secs, frac })
 }
 
 /// Поменять длину на лету (кусочки уже идут — просто храним больше или меньше).
@@ -1237,7 +1265,11 @@ fn replay_merge(parts: Vec<(PathBuf, f64)>, want: f64, tmp: PathBuf) {
                             .map(|s| s.to_string()),
                     );
                 }
-                match crate::ffmpeg::run(&ff, &args, want, |_| {}) {
+                REPLAY_SAVE_KNOWN.store(false, Relaxed);
+                match crate::ffmpeg::run(&ff, &args, want, |p| {
+                    REPLAY_SAVE_KNOWN.store(true, Relaxed);
+                    REPLAY_SAVE_PERMILLE.store((p.clamp(0.0, 1.0) as f64 * 1000.0) as u64, Relaxed);
+                }) {
                     Ok(()) if std::fs::metadata(&out).map(|m| m.len() > 1000).unwrap_or(false) => {
                         crate::trace(&format!(
                             "replay: склеено FFmpeg ({} кусков, срезано {cut:.1} с, {})",
@@ -1252,6 +1284,9 @@ fn replay_merge(parts: Vec<(PathBuf, f64)>, want: f64, tmp: PathBuf) {
                 let _ = std::fs::remove_file(&out);
             }
         }
+        // Windows-движок процентов не отдаёт — показываем просто секундомер
+        REPLAY_SAVE_KNOWN.store(false, Relaxed);
+        REPLAY_SAVE_PERMILLE.store(0, Relaxed);
         let paths: Vec<PathBuf> = parts.iter().map(|p| p.0.clone()).collect();
         let r = crate::clipedit::concat_tail(&paths, want, out);
         if r.is_ok() {
@@ -1278,6 +1313,9 @@ pub fn replay_save() -> Result<(), String> {
     if REPLAY_HAVE_MS.load(Relaxed) < 1500 {
         return Err("Повтор только начался — подожди пару секунд".into());
     }
+    REPLAY_SAVE_T0.store(save_now_ms(), Relaxed);
+    REPLAY_SAVE_KNOWN.store(false, Relaxed);
+    REPLAY_SAVE_PERMILLE.store(0, Relaxed);
     REPLAY_SAVE.store(true, Relaxed);
     Ok(())
 }
