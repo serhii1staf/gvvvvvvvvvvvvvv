@@ -1049,3 +1049,39 @@ pub fn anim_restore(prev: &str) {
         SystemParametersInfoW(0x1043, 0, v[1] as usize as *mut core::ffi::c_void, 3);
     }
 }
+
+// ---------------- ClearType: чёткость текста на мониторе ----------------
+
+/// Включён ли ClearType (тип сглаживания шрифтов 2, FE_FONTSMOOTHINGCLEARTYPE).
+pub fn cleartype() -> Option<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    const SPI_GETFONTSMOOTHINGTYPE: u32 = 0x200A;
+    let mut t: u32 = 0;
+    let ok = unsafe { SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE, 0, &mut t as *mut u32 as _, 0) };
+    if ok == 0 {
+        None
+    } else {
+        Some(t == 2)
+    }
+}
+
+/// Переключить ClearType. `on` — субпиксельное сглаживание (как в «Параметрах → Персонализация → Шрифты»).
+/// Возвращает текст ошибки, если Windows не дала поменять.
+pub fn set_cleartype(on: bool) -> Result<(), String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    const SPI_SETFONTSMOOTHING: u32 = 0x006B;
+    const SPI_SETFONTSMOOTHINGTYPE: u32 = 0x200B;
+    const FE_FONTSMOOTHINGSTANDARD: u32 = 1;
+    const FE_FONTSMOOTHINGCLEARTYPE: u32 = 2;
+    unsafe {
+        // сглаживание вообще должно быть включено — иначе тип не применяется
+        if SystemParametersInfoW(SPI_SETFONTSMOOTHING, 1, std::ptr::null_mut(), 3 /* UPDATEINIFILE | SENDWININICHANGE */) == 0 {
+            return Err("Windows не дала включить сглаживание шрифтов".into());
+        }
+        let t = if on { FE_FONTSMOOTHINGCLEARTYPE } else { FE_FONTSMOOTHINGSTANDARD };
+        if SystemParametersInfoW(SPI_SETFONTSMOOTHINGTYPE, 0, t as *mut u32 as _, 3) == 0 {
+            return Err("Windows не дала переключить тип сглаживания шрифтов".into());
+        }
+    }
+    Ok(())
+}

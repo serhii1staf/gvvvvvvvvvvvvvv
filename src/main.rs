@@ -116,6 +116,7 @@ const PICK: u32 = 130;
 const HIDCUR: u32 = 140;
 const GAMECLK: u32 = 145;
 const TURBO: u32 = 146;
+const MONCT: u32 = 149; // «Текст чётче (ClearType)» — переключатель в «Цвета экрана»
 const GCOL0: u32 = 150; // 150..=157
 const RQ0: u32 = 160; // 160..=163
 const RT0: u32 = 170; // 170..=173
@@ -253,7 +254,8 @@ const REC_RPL_HK: u32 = 645;
 const REC_RPL_SAVE: u32 = 646;
 const RPL_LENS: [u32; 4] = [15, 30, 60, 120];
 /// 650..=655 — «↗ Поделиться» на карточке записи
-const REC_SHARE0: u32 = 650;
+const REC_SHARE0: u32 = 650; // 650..=655
+const REC_SHARE_LAST: u32 = 656; // «↗ Поделиться» для самой свежей записи — заметная кнопка над списком
 /// страница «Поделиться»: назад и цели (YouTube, TikTok, Medal, Discord/Telegram, 9:16, папка)
 const SH_BACK: u32 = 660;
 const SH_T0: u32 = 661; // 661..=666
@@ -318,6 +320,7 @@ const DSK_DRV0: u32 = 730; // 730..=733 — карточки дисков
 const REC_SETS: u32 = 740;
 const REC_SET_BACK: u32 = 741;
 const REC_DRV0: u32 = 742; // 742..=744 — куда сохранять: диск
+const REC_RESET: u32 = 745; // «Вернуть как было» — отменить случайный выбор диска
 /// новые вкладки (2.23) и шапка
 const TAB_WPN_ID: u32 = 750;
 const TAB_SEC_ID: u32 = 751;
@@ -347,6 +350,7 @@ const SEC_UP: u32 = 798;
 const SEC_DOWN: u32 = 799;
 const SEC_REFRESH: u32 = 800;
 const SEC_UNINSTALL: u32 = 801;
+const SEC_AI: u32 = 802; // «🤖 Спросить ИИ про находки»
 const SEC_APP0: u32 = 810; // 810..=817 — строки списка программ
 const SEC_APP_END: u32 = 817;
 const SEC_ROWS: usize = 6;
@@ -647,6 +651,8 @@ struct App {
     sec_threats: Vec<security::Threat>,
     sec_scanning: bool,
     sec_scanned: bool,
+    sec_stats: Vec<String>,
+    sec_elapsed: u64,
     sec_defender: bool,
     sec_msg: String,
     sec_apps: Vec<security::InstalledApp>,
@@ -844,6 +850,14 @@ impl App {
     /// 0 — «Начать проверку», 1 — «Защитник Windows», 2 — «В карантин всё опасное»
     fn sec_btn_rect(&self, i: usize) -> RECT {
         self.cols(3, i, 156, 40)
+    }
+    /// Кнопка «🤖 Спросить ИИ» — в чистом списке ниже статистики, в списке находок — под списком
+    fn sec_ai_rect(&self) -> RECT {
+        if self.sec_threats.is_empty() {
+            self.row(448, 26)
+        } else {
+            self.row(550, 24)
+        }
     }
     /// 0 — «Вернуть всё», 1 — «Очистить карантин»
     fn sec_q_rect(&self, i: usize) -> RECT {
@@ -1056,6 +1070,11 @@ impl App {
     // вкладка «Графика»
     fn gcol_rect(&self, i: usize) -> RECT {
         self.cols(8, i, 114, 30)
+    }
+    /// «Текст чётче (ClearType)» — справа от подписи про фильтр
+    fn monct_rect(&self) -> RECT {
+        let y = self.y(146);
+        rect(self.cr() - self.s(232), y, self.cr(), y + self.s(20))
     }
     fn rrow_rect(&self, row: i32, i: usize) -> RECT {
         let x0 = CX + 86;
@@ -1385,6 +1404,7 @@ impl App {
                         v.push((SEC_RESTORE, self.sec_q_rect(0)));
                         v.push((SEC_PURGE, self.sec_q_rect(1)));
                     }
+                    v.push((SEC_AI, self.sec_ai_rect()));
                     for i in 0..self.sec_threats.len().min(SEC_ROWS) {
                         v.push((SEC_DEL0 + i as u32, self.sec_row_btn_rect(i)));
                     }
@@ -1505,6 +1525,9 @@ impl App {
                     v.push((REC_DRV0 + i as u32, self.rec_drv_rect(i)));
                 }
                 v.push((REC_FOLDER, self.rec_folder_rect()));
+                if rec::out_dir() != rec::default_out_dir() {
+                    v.push((REC_RESET, self.rec_reset_rect()));
+                }
             }
             TAB_REC => {
                 v.push((REC_GO, self.rec_go_rect()));
@@ -1516,6 +1539,9 @@ impl App {
                 }
                 if self.rec_sel.len() >= 2 || self.rec_joining {
                     v.push((REC_JOIN, self.rec_join_rect()));
+                }
+                if !self.rec_files.is_empty() {
+                    v.push((REC_SHARE_LAST, self.rec_share_last_rect()));
                 }
                 v.push((REC_AIMT, self.rec_aimt_rect()));
                 for i in 0..self.rec_files.len().min(self.rec_n()) {
@@ -1618,6 +1644,7 @@ impl App {
                 }
             }
             TAB_GFX => {
+                v.push((MONCT, self.monct_rect()));
                 for i in 0..game::COLOR_NAMES.len() {
                     v.push((GCOL0 + i as u32, self.gcol_rect(i)));
                 }
@@ -2255,6 +2282,7 @@ impl App {
                     self.rec_pick_drive(d.letter);
                 }
             }
+            REC_RESET => self.rec_reset_dir(),
             DSK_CAT0..=710 => {
                 let i = (id - DSK_CAT0) as usize;
                 self.dsk_sel[i] = !self.dsk_sel[i];
@@ -2374,6 +2402,13 @@ impl App {
                 }
             }
             REC_RPL_SAVE => self.replay_save_now(),
+            REC_SHARE_LAST => {
+                if let Some(p) = self.rec_files.first().cloned() {
+                    self.sh_path = Some(p);
+                    self.sh_msg.clear();
+                    self.rec_view = 2;
+                }
+            }
             REC_SHARE0..=655 => {
                 if let Some(p) = self.rec_files.get((id - REC_SHARE0) as usize).cloned() {
                     self.sh_path = Some(p);
@@ -2753,6 +2788,17 @@ impl App {
                 self.settings.color = (id - GCOL0) as u8;
                 self.apply_color();
             }
+            MONCT => {
+                let on = !boost::cleartype().unwrap_or(false);
+                match boost::set_cleartype(on) {
+                    Ok(()) => self.gfx_note(if on {
+                        "✓ Текст чётче (ClearType) — включён для всей Windows: буквы на мониторе выглядят резче. Отключить — той же кнопкой.".to_string()
+                    } else {
+                        "Обычное сглаживание шрифтов возвращено. Кнопкой включается обратно.".to_string()
+                    }),
+                    Err(e) => self.gfx_note(format!("ClearType не переключился: {e}.")),
+                }
+            }
             RQ0..=163 => self.set_rbx(|r| r.quality = (id - RQ0) as u8),
             RT0..=173 => self.set_rbx(|r| r.textures = (id - RT0) as u8),
             RM0..=183 => self.set_rbx(|r| r.msaa = (id - RM0) as u8),
@@ -2857,6 +2903,23 @@ impl App {
                         unsafe { PostMessageW(h as HWND, WM_APP_SCAN, 0, 0) };
                     });
                 }
+            }
+            SEC_AI => {
+                let preset = if self.sec_threats.is_empty() {
+                    "Встроенная проверка безопасности на этом ПК ничего не нашла. Дай 5–6 практических советов, что ещё стоит проверить, чтобы точно словить скрытый майнер, и как понять, не работает ли он уже у меня.".to_string()
+                } else {
+                    let mut p = String::from("Встроенная проверка безопасности нашла подозрительные элементы (опасных — среди них с пометкой high):\n");
+                    for (i, t) in self.sec_threats.iter().take(10).enumerate() {
+                        p.push_str(&format!("{}) {} — где: {} — почему: {}\n", i + 1, t.title, t.where_, t.why));
+                    }
+                    p.push_str("Разбери каждый: что это на самом деле, можно ли убирать в карантин, и как убедиться, что после чистки майнер не вернётся.");
+                    p
+                };
+                self.tab = TAB_AI;
+                self.ai_view = 0;
+                self.place_edit();
+                self.ai_send(Some(&preset));
+                self.invalidate();
             }
             SEC_DEFENDER => {
                 if !security::DEFENDER_BUSY.load(Relaxed) {
@@ -3409,6 +3472,19 @@ impl App {
         );
         let hidden: Vec<String> =
             (1..TAB_NAMES.len()).filter(|&t| t != TAB_WPN as usize && self.tab_hidden(t)).map(|t| format!("{} ({})", TAB_NAMES[t].0, TAB_KEYS[t - 1])).collect();
+        let sec_ctx = if self.sec_scanning {
+            "идёт проверка прямо сейчас".to_string()
+        } else if self.sec_scanned {
+            if self.sec_threats.is_empty() {
+                "последняя проверка: чисто".to_string()
+            } else {
+                let high = self.sec_threats.iter().filter(|t| t.high).count();
+                format!("последняя проверка: нашла {} (опасных {high})", self.sec_threats.len())
+            }
+        } else {
+            "проверку ещё не запускали".to_string()
+        };
+        c += &format!("\nБезопасность: {sec_ctx}.");
         c += &format!(
             "\nРазделы меню: {}. Раздел «Оружие» скрыт совсем и не включается. «Повтор» (последние {} с, клавиша {}): {}.",
             if hidden.is_empty() { "показаны все".to_string() } else { format!("скрыты — {}", hidden.join(", ")) },
@@ -5143,7 +5219,9 @@ impl App {
                 card(hdc, &r, SEL(), SEL(), 0);
                 self.glow(&r, 14, GLOW(), if dark() { 0.42 } else { 0.3 });
             } else if hov {
-                card(hdc, &r, CARD_HOVER(), INK3(), 0);
+                card(hdc, &r, CARD_HOVER(), INK2(), self.s(2));
+            } else {
+                card(hdc, &r, CARD(), LINE(), self.s(2));
             }
             if compact {
                 self.tab_icon(hdc, i, (r.left + r.right) / 2, (r.top + r.bottom) / 2, self.s(17), fg);
@@ -5199,166 +5277,151 @@ impl App {
 
     /// Иконка вкладки (GDI), рисуется в квадрате size×size с центром (cx, cy).
     unsafe fn tab_icon(&self, hdc: HDC, idx: usize, cx: i32, cy: i32, size: i32, color: u32) {
-        let u = |v: i32| (v as f32 * size as f32 / 20.0).round() as i32; // 20 — условная единица
+        let u = |v: f32| (v * size as f32 / 20.0).round() as i32; // 20 — условная единица
         let pen = CreatePen(PS_SOLID, self.s(2).max(2), color);
         let op = SelectObject(hdc, pen);
-        let brush_null = GetStockObject(NULL_BRUSH);
-        let ob = SelectObject(hdc, brush_null);
+        let null_brush = GetStockObject(NULL_BRUSH);
+        let ob = SelectObject(hdc, null_brush);
         SetBkMode(hdc, TRANSPARENT as _);
-        let seg = |x1: i32, y1: i32, x2: i32, y2: i32| {
-            MoveToEx(hdc, cx + x1, cy + y1, null_mut());
-            LineTo(hdc, cx + x2, cy + y2);
+        let seg = |x1: f32, y1: f32, x2: f32, y2: f32| {
+            MoveToEx(hdc, cx + u(x1), cy + u(y1), null_mut());
+            LineTo(hdc, cx + u(x2), cy + u(y2));
         };
-        let ring = |r: i32| {
-            Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+        // залитый круг (глаза, шестерёнка, точка на диске…)
+        let dot = |x: f32, y: f32, r: f32| {
+            let b = CreateSolidBrush(color);
+            let o = SelectObject(hdc, b);
+            Ellipse(hdc, cx + u(x - r), cy + u(y - r), cx + u(x + r) + 1, cy + u(y + r) + 1);
+            SelectObject(hdc, o);
+            DeleteObject(b);
+        };
+        // залитый многоугольник
+        let fill_poly = |pts: &[(f32, f32)]| {
+            let p: Vec<POINT> = pts.iter().map(|&(x, y)| POINT { x: cx + u(x), y: cy + u(y) }).collect();
+            let b = CreateSolidBrush(color);
+            let o = SelectObject(hdc, b);
+            Polygon(hdc, p.as_ptr(), p.len() as i32);
+            SelectObject(hdc, o);
+            DeleteObject(b);
+        };
+        // полукруг-пружина спидометра: дуга от 180° до 0° через верх
+        let arc_top = |r: f32| {
+            let mut pts: Vec<POINT> = Vec::with_capacity(17);
+            for k in 0..=16 {
+                let t = std::f32::consts::PI * k as f32 / 16.0;
+                pts.push(POINT { x: cx - (t.cos() * u(r) as f32) as i32, y: cy - (t.sin() * u(r) as f32) as i32 });
+            }
+            Polyline(hdc, pts.as_ptr(), pts.len() as i32);
         };
         match idx {
             0 => {
-                // мышь: скруглённый корпус + разделитель колёс
-                RoundRect(hdc, cx - u(6), cy - u(9), cx + u(6) + 1, cy + u(9) + 1, u(9), u(9));
-                seg(0, -u(9), 0, -u(2));
-                seg(-u(6), -u(2), u(6), -u(2));
+                // мышь: корпус, колесо, разделитель кнопок
+                RoundRect(hdc, cx - u(6.5), cy - u(9.0), cx + u(6.5) + 1, cy + u(9.0) + 1, u(11.0), u(11.0));
+                seg(0.0, -9.0, 0.0, -2.0);
+                seg(-6.5, -2.0, 6.5, -2.0);
+                seg(0.0, -6.5, 0.0, -4.5); // колесо
             }
             1 => {
-                // лупа
-                Ellipse(hdc, cx - u(8), cy - u(8), cx + u(2), cy + u(2));
-                seg(u(1), u(1), u(9), u(9));
+                // лупа: круг + ручка от края круга
+                Ellipse(hdc, cx + u(-8.0), cy + u(-8.0), cx + u(4.0) + 1, cy + u(4.0) + 1);
+                seg(2.6, 2.6, 9.5, 9.5);
             }
             2 => {
-                // мишень / «где»
-                ring(u(8));
-                ring(u(4));
-                let b = CreateSolidBrush(color);
-                let ob2 = SelectObject(hdc, b);
-                Ellipse(hdc, cx - u(1), cy - u(1), cx + u(2), cy + u(2));
-                SelectObject(hdc, ob2);
-                DeleteObject(b);
+                // «где»: мишень — два кольца и точка
+                let r1 = u(8.0);
+                let r2 = u(4.0);
+                Ellipse(hdc, cx - r1, cy - r1, cx + r1 + 1, cy + r1 + 1);
+                Ellipse(hdc, cx - r2, cy - r2, cx + r2 + 1, cy + r2 + 1);
+                dot(0.0, 0.0, 1.1);
             }
             3 => {
-                // картинка: рамка, гора, солнце
-                Rectangle(hdc, cx - u(9), cy - u(7), cx + u(9) + 1, cy + u(7) + 1);
+                // «графика»: рамка, гора, солнце
+                RoundRect(hdc, cx - u(9.0), cy - u(7.0), cx + u(9.0) + 1, cy + u(7.0) + 1, u(2.5), u(2.5));
                 let pts = [
-                    POINT { x: cx - u(9), y: cy + u(3) },
-                    POINT { x: cx - u(2), y: cy - u(3) },
-                    POINT { x: cx + u(2), y: cy + u(1) },
-                    POINT { x: cx + u(5), y: cy - u(2) },
-                    POINT { x: cx + u(9), y: cy + u(3) },
+                    POINT { x: cx - u(9.0), y: cy + u(3.0) },
+                    POINT { x: cx - u(4.0), y: cy - u(2.5) },
+                    POINT { x: cx + u(0.5), y: cy + u(1.5) },
+                    POINT { x: cx + u(4.0), y: cy - u(1.5) },
+                    POINT { x: cx + u(9.0), y: cy + u(4.5) },
                 ];
                 Polyline(hdc, pts.as_ptr(), 5);
-                let b = CreateSolidBrush(color);
-                let ob2 = SelectObject(hdc, b);
-                Ellipse(hdc, cx + u(3), cy - u(5), cx + u(6), cy - u(2));
-                SelectObject(hdc, ob2);
-                DeleteObject(b);
+                dot(4.6, -3.6, 1.2); // солнце
             }
             4 => {
-                // спидометр «FPS»
-                let r = u(8);
-                Arc(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1, cx + r, cy, cx - r, cy);
-                seg(0, 0, u(4), -u(5));
-                let b = CreateSolidBrush(color);
-                let ob2 = SelectObject(hdc, b);
-                Ellipse(hdc, cx - u(1), cy - u(1), cx + u(2), cy + u(2));
-                SelectObject(hdc, ob2);
-                DeleteObject(b);
+                // «FPS»: спидометр — дуга, стрелка, точка
+                arc_top(8.0);
+                seg(0.0, 4.0, 0.0, 2.0); // ножка спидометра
+                seg(0.0, 2.0, 4.0, -3.0); // стрелка
+                dot(0.0, 2.0, 1.1);
             }
             5 => {
-                // прицел: круг и риски
-                ring(u(7));
-                seg(0, -u(10), 0, -u(4));
-                seg(0, u(4), 0, u(10));
-                seg(-u(10), 0, -u(4), 0);
-                seg(u(4), 0, u(10), 0);
+                // «прицел»: кольцо и четыре риски наружу
+                let r = u(5.0);
+                Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+                seg(0.0, -10.0, 0.0, -6.5);
+                seg(0.0, 6.5, 0.0, 10.0);
+                seg(-10.0, 0.0, -6.5, 0.0);
+                seg(6.5, 0.0, 10.0, 0.0);
+                dot(0.0, 0.0, 0.9);
             }
             6 => {
-                // «умная» искра (4-конечная звезда)
-                let pts = [
-                    POINT { x: cx, y: cy - u(10) },
-                    POINT { x: cx + u(2), y: cy - u(2) },
-                    POINT { x: cx + u(10), y: cy },
-                    POINT { x: cx + u(2), y: cy + u(2) },
-                    POINT { x: cx, y: cy + u(10) },
-                    POINT { x: cx - u(2), y: cy + u(2) },
-                    POINT { x: cx - u(10), y: cy },
-                    POINT { x: cx - u(2), y: cy - u(2) },
-                ];
-                let b = CreateSolidBrush(color);
-                let ob2 = SelectObject(hdc, b);
-                Polygon(hdc, pts.as_ptr(), 8);
-                SelectObject(hdc, ob2);
-                DeleteObject(b);
+                // «умный подбор»: искра-звезда
+                fill_poly(&[
+                    (0.0, -10.0), (2.1, -2.1), (10.0, 0.0), (2.1, 2.1),
+                    (0.0, 10.0), (-2.1, 2.1), (-10.0, 0.0), (-2.1, -2.1),
+                ]);
             }
             7 => {
-                // робот «ИИ»
-                RoundRect(hdc, cx - u(7), cy - u(6), cx + u(7) + 1, cy + u(7) + 1, u(4), u(4));
-                seg(0, -u(10), 0, -u(6));
-                let b = CreateSolidBrush(color);
-                let ob2 = SelectObject(hdc, b);
-                Ellipse(hdc, cx - u(1), cy - u(12), cx + u(2), cy - u(9));
-                Ellipse(hdc, cx - u(4), cy - u(1) , cx - u(1), cy + u(2));
-                Ellipse(hdc, cx + u(2), cy - u(1), cx + u(5), cy + u(2));
-                SelectObject(hdc, ob2);
-                DeleteObject(b);
-            }
-            10 => {
-                // пистолет (силуэт)
-                let pts = [
-                    POINT { x: cx - u(9), y: cy - u(4) },
-                    POINT { x: cx + u(9), y: cy - u(4) },
-                    POINT { x: cx + u(9), y: cy - u(1) },
-                    POINT { x: cx + u(1), y: cy - u(1) },
-                    POINT { x: cx,        y: cy + u(9) },
-                    POINT { x: cx - u(4), y: cy + u(9) },
-                    POINT { x: cx - u(3), y: cy - u(1) },
-                    POINT { x: cx - u(9), y: cy - u(1) },
-                ];
-                let b = CreateSolidBrush(color);
-                let ob2 = SelectObject(hdc, b);
-                Polygon(hdc, pts.as_ptr(), 8);
-                SelectObject(hdc, ob2);
-                DeleteObject(b);
-            }
-            11 => {
-                // щит «безопасность»
-                let pts = [
-                    POINT { x: cx, y: cy - u(9) },
-                    POINT { x: cx + u(8), y: cy - u(6) },
-                    POINT { x: cx + u(8), y: cy + u(1) },
-                    POINT { x: cx, y: cy + u(10) },
-                    POINT { x: cx - u(8), y: cy + u(1) },
-                    POINT { x: cx - u(8), y: cy - u(6) },
-                ];
-                Polygon(hdc, pts.as_ptr(), 6);
-                let pts2 = [
-                    POINT { x: cx - u(4), y: cy },
-                    POINT { x: cx - u(1), y: cy + u(4) },
-                    POINT { x: cx + u(5), y: cy - u(4) },
-                ];
-                Polyline(hdc, pts2.as_ptr(), 3);
+                // «ИИ»: робот — голова, усики, глаза, рот
+                RoundRect(hdc, cx - u(7.5), cy - u(4.5), cx + u(7.5) + 1, cy + u(6.5) + 1, u(3.0), u(3.0));
+                seg(0.0, -4.5, 0.0, -7.5); // антенна
+                dot(0.0, -9.0, 1.3); // шарик
+                seg(-7.5, -0.5, -9.8, -0.5); // «уши»
+                seg(7.5, -0.5, 9.8, -0.5);
+                dot(-3.0, 0.5, 1.1); // глаза
+                dot(3.0, 0.5, 1.1);
+                seg(-3.0, 4.0, 3.0, 4.0); // рот
             }
             8 => {
-                // видеокамера «запись»
-                RoundRect(hdc, cx - u(10), cy - u(6), cx + u(4) + 1, cy + u(6) + 1, u(4), u(4));
-                let pts = [
-                    POINT { x: cx + u(4), y: cy - u(2) },
-                    POINT { x: cx + u(10), y: cy - u(6) },
-                    POINT { x: cx + u(10), y: cy + u(6) },
-                    POINT { x: cx + u(4), y: cy + u(2) },
-                ];
-                Polygon(hdc, pts.as_ptr(), 4);
-                let b = CreateSolidBrush(color);
-                let ob2 = SelectObject(hdc, b);
-                Ellipse(hdc, cx - u(6), cy - u(2), cx - u(2), cy + u(2));
-                SelectObject(hdc, ob2);
-                DeleteObject(b);
+                // «запись»: видеокамера — корпус и объектив
+                RoundRect(hdc, cx - u(9.5), cy - u(6.0), cx + u(3.5) + 1, cy + u(6.0) + 1, u(2.5), u(2.5));
+                fill_poly(&[(3.5, -3.0), (10.0, -6.0), (10.0, 6.0), (3.5, 3.0)]); // объектив
+                dot(-4.5, 0.0, 1.3); // «глаз» на корпусе
             }
             9 => {
-                // диск: «бочка» с полосой заполнения
-                Ellipse(hdc, cx - u(9), cy - u(9), cx + u(9) + 1, cy - u(3) + 1);
-                seg(-u(9), -u(6), -u(9), u(6));
-                seg(u(9), -u(6), u(9), u(6));
-                Arc(hdc, cx - u(9), cy + u(3), cx + u(9) + 1, cy + u(9) + 1, cx - u(9), cy + u(6), cx + u(9), cy + u(6));
-                Arc(hdc, cx - u(9), cy - u(3), cx + u(9) + 1, cy + u(3) + 1, cx - u(9), cy, cx + u(9), cy);
+                // «место на диске»: жёсткий диск — корпус, блины, точка
+                RoundRect(hdc, cx - u(9.5), cy - u(6.5), cx + u(9.5) + 1, cy + u(6.5) + 1, u(2.5), u(2.5));
+                let r = u(3.5);
+                Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+                dot(0.0, 0.0, 0.8);
+                seg(5.0, 3.5, 7.5, 3.5); // светодиод
+            }
+            10 => {
+                // пистолет (скрытый раздел) — силуэт
+                fill_poly(&[
+                    (-9.0, -4.0), (9.0, -4.0), (9.0, -1.0), (1.5, -1.0),
+                    (0.8, 9.0), (-3.8, 9.0), (-3.0, -1.0), (-9.0, -1.0),
+                ]);
+            }
+            11 => {
+                // «безопасность»: щит + галочка
+                let pts = [
+                    POINT { x: cx + u(0.0), y: cy - u(9.5) },
+                    POINT { x: cx + u(7.0), y: cy - u(6.5) },
+                    POINT { x: cx + u(7.0), y: cy + u(1.0) },
+                    POINT { x: cx + u(4.0), y: cy + u(5.5) },
+                    POINT { x: cx + u(0.0), y: cy + u(9.5) },
+                    POINT { x: cx - u(4.0), y: cy + u(5.5) },
+                    POINT { x: cx - u(7.0), y: cy + u(1.0) },
+                    POINT { x: cx - u(7.0), y: cy - u(6.5) },
+                ];
+                Polygon(hdc, pts.as_ptr(), 8);
+                let chk = [
+                    POINT { x: cx - u(3.2), y: cy + u(0.3) },
+                    POINT { x: cx - u(0.8), y: cy + u(2.8) },
+                    POINT { x: cx + u(3.6), y: cy - u(3.2) },
+                ];
+                Polyline(hdc, chk.as_ptr(), 3);
             }
             _ => {}
         }
@@ -5878,9 +5941,12 @@ impl App {
         let (note, nc) = if self.zoom.color_failed {
             ("Windows не дала включить фильтр на этом ПК.", RED)
         } else {
-            ("Фильтр Windows поверх всего экрана: видеокарта почти не замечает, FPS не падает.", INK2())
+            ("Фильтр цветов поверх всего экрана, почти не грузит видеокарту.", INK2())
         };
-        text(hdc, note, &self.row(148, 18), f.small, nc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        let note_r = rect(self.cl(), self.y(148), self.cr() - self.s(248), self.y(148) + self.s(20));
+        text(hdc, note, &note_r, f.small, nc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        let ct_on = boost::cleartype().unwrap_or(false);
+        self.option(hdc, MONCT, &self.monct_rect(), "Текст чётче (ClearType)", ct_on, f.small);
 
         self.label(hdc, "ROBLOX · ТОЛЬКО РАЗРЕШЁННЫЕ НАСТРОЙКИ, БЕЗ БАНА", 176);
         let r = &self.settings.rbx;
@@ -6541,12 +6607,18 @@ impl App {
     fn rpl_len_rect(&self, i: usize) -> RECT {
         self.cols(4, i, 318, 30)
     }
-    /// куда сохранять: диски (до трёх) и «Открыть папку»
+    /// куда сохранять: диски (до трёх) и «Открыть папку» (+ «Вернуть как было», если папка своя)
+    fn rec_drv_n(&self) -> i32 {
+        if rec::out_dir() != rec::default_out_dir() { 5 } else { 4 }
+    }
     fn rec_drv_rect(&self, i: usize) -> RECT {
-        self.cols(4, i, 406, 30)
+        self.cols(self.rec_drv_n(), i, 406, 30)
     }
     fn rec_folder_rect(&self) -> RECT {
-        self.cols(4, 3, 406, 30)
+        self.cols(self.rec_drv_n(), 3, 406, 30)
+    }
+    fn rec_reset_rect(&self) -> RECT {
+        self.cols(5, 4, 406, 30)
     }
     // главная: «Повтор» одной строкой (кнопка «Сохранить» — только пока он идёт)
     fn rpl_chk_rect(&self) -> RECT {
@@ -6556,8 +6628,15 @@ impl App {
     fn rpl_save_rect(&self) -> RECT {
         self.r(CX + self.cw() - 190, 216, 190, 32)
     }
+    fn rec_share_last_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 330, 258, 162, 26)
+    }
     fn rec_join_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 160 - 8 - 210, 258, 210, 26)
+        if self.rec_files.is_empty() {
+            self.r(CX + self.cw() - 160 - 8 - 210, 258, 210, 26)
+        } else {
+            self.r(CX + self.cw() - 540, 258, 202, 26)
+        }
     }
     fn rec_file_rect(&self, i: usize) -> RECT {
         self.row(292 + i as i32 * 54, 50)
@@ -6834,29 +6913,44 @@ impl App {
     }
 
     /// «Куда сохранять записи»: другой диск — новые записи идут туда, старые переезжают вместе с ними.
-    unsafe fn rec_pick_drive(&mut self, l: char) {
+    unsafe fn rec_switch_dir(&mut self, dst: PathBuf, label: &str) {
         let cur = rec::out_dir();
-        if disk::drive_of(&cur) == Some(l) {
+        if cur == dst {
+            self.rec_msg = "И так туда — отменять нечего.".into();
             return;
         }
         if rec::recording() || rec::starting() || rec::finishing() || rec::replay_saving() || self.rec_joining {
-            self.rec_msg = "Не сейчас: идёт запись или сохранение — останови её, потом выбирай диск.".into();
+            self.rec_msg = "Не сейчас: идёт запись или сохранение — останови её, потом меняй папку.".into();
             return;
         }
         if disk::move_busy() {
             self.rec_msg = "Уже переношу файлы — подожди немного.".into();
             return;
         }
-        let def = rec::default_out_dir();
-        let dst = if disk::drive_of(&def) == Some(l) { def.clone() } else { PathBuf::from(format!("{l}:\\AutoClicker записи")) };
         let has = std::fs::read_dir(&cur).map(|mut d| d.next().is_some()).unwrap_or(false);
         if !has {
             self.apply_rec_dir(&dst);
-            self.rec_msg = format!("✓ Новые записи будут на диске {l}: — {}", dst.display());
+            self.rec_msg = format!("✓ Новые записи: {label} — {}", dst.display());
             return;
         }
-        disk::start_move(format!("Записи → {l}:"), cur, dst, None, true);
-        self.rec_msg = format!("Переношу записи на диск {l}:…");
+        disk::start_move(format!("Записи → {label}"), cur, dst, None, true);
+        self.rec_msg = format!("Переношу записи ({label})…");
+    }
+
+    unsafe fn rec_pick_drive(&mut self, l: char) {
+        let cur = rec::out_dir();
+        if disk::drive_of(&cur) == Some(l) {
+            return;
+        }
+        let def = rec::default_out_dir();
+        let dst = if disk::drive_of(&def) == Some(l) { def.clone() } else { PathBuf::from(format!("{l}:\\AutoClicker записи")) };
+        self.rec_switch_dir(dst, &format!("диск {l}:"));
+    }
+
+    /// Отменить случайный выбор диска: вернуться в стандартную папку (старые записи переедут вместе).
+    unsafe fn rec_reset_dir(&mut self) {
+        let def = rec::default_out_dir();
+        self.rec_switch_dir(def, "как было");
     }
     /// Запомнить папку записей (обычная — без своей настройки).
     fn apply_rec_dir(&mut self, dst: &std::path::Path) {
@@ -7329,15 +7423,21 @@ impl App {
         } else {
             "✨ ИИ-монтаж".to_string()
         };
+        if !self.rec_files.is_empty() {
+            let hov = self.hover == REC_SHARE_LAST;
+            let r = self.rec_share_last_rect();
+            card(hdc, &r, if hov { SEL() } else { CARD_HOVER() }, if hov { SEL() } else { LINE() }, 0);
+            text(hdc, "↗ Поделиться", &r, f.body_b, if hov { SEL_TEXT() } else { INK() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
         self.option(hdc, REC_AIMT, &self.rec_aimt_rect(), &mt, montage::busy(), f.small);
         if self.rec_files.is_empty() {
             text(
                 hdc,
-                &format!("Пока пусто. Нажми {k1} в игре, потом ещё раз {k1} — ролик появится здесь."),
-                &self.row(292, 30),
+                &format!("Пока пусто. Нажми {k1} в игре, потом ещё раз {k1} — ролик появится здесь.\nУ каждой записи потом: «↗ Поделиться» — YouTube, TikTok, Medal, Discord/Telegram, копия 9:16."),
+                &self.row(292, 36),
                 f.small,
                 INK3(),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
             );
         }
         for (i, p) in self.rec_files.iter().take(self.rec_n()).enumerate() {
@@ -7448,15 +7548,21 @@ impl App {
             INK2(),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS,
         );
+        let custom = rec::out_dir() != rec::default_out_dir();
         for (i, d) in disk::drives().iter().take(3).enumerate() {
             let t = format!("Диск {}: · {} свободно", d.letter, disk::size_text(d.free));
             self.option(hdc, REC_DRV0 + i as u32, &self.rec_drv_rect(i), &t, cur == Some(d.letter), f.small);
         }
         self.option(hdc, REC_FOLDER, &self.rec_folder_rect(), "Открыть папку", false, f.small);
+        if custom {
+            self.option(hdc, REC_RESET, &self.rec_reset_rect(), "« Вернуть как было", false, f.small);
+        }
         let (mv, pct) = disk::move_progress();
         let hint = if disk::move_busy() {
             format!("Переношу «{mv}»… {pct}%")
-        } else if !self.rec_msg.is_empty() && (self.rec_msg.contains("перен") || self.rec_msg.contains("диск")) {
+        } else if !self.rec_msg.is_empty()
+            && (self.rec_msg.starts_with('✓') || self.rec_msg.starts_with("Не ") || self.rec_msg.contains("еренош") || self.rec_msg.contains("диск"))
+        {
             self.rec_msg.clone()
         } else {
             "Мало места на диске C:? Выбери другой диск — новые записи пойдут туда, а старые переедут вместе с ними. \
@@ -8649,9 +8755,18 @@ impl App {
             }
             if self.sec_threats.is_empty() {
                 let body = if scanning {
-                    "Смотрю процессы и нагрузку на процессор, автозагрузку, планировщик, службы, соединения с майнинг-пулами, \
-                     файл hosts, подмену диспетчера задач и исключения Защитника… Это 5–20 секунд."
-                        .to_string()
+                    let phase = security::SCAN_PHASE.load(Relaxed).clamp(1, security::SCAN_PHASES) as usize;
+                    let now = security::SCAN_NOW.load(Relaxed);
+                    let dots = "…".chars().cycle().take((self.ticks % 3) as usize + 1).collect::<String>();
+                    format!(
+                        "Фаза {}/{}: {}{dots}\nУже проверено объектов в этой фазе: {now}.\n\
+                         Пока идёт проверка, я смотрю не только файлы, но и поведение: кто грузит процессор на 90%+, \
+                         кто открывает соединения на порты майнинга, чей запуск подменён в автозагрузке и у Защитника.\n\
+                         Обычно 5–20 секунд.",
+                        phase,
+                        security::SCAN_PHASES,
+                        security::SCAN_PHASE_NAMES[phase - 1]
+                    )
                 } else if self.sec_scanned {
                     "✓ Ничего подозрительного не нашёл. Майнеры часто прячутся, пока открыт диспетчер задач, — \
                      эта проверка смотрит на нагрузку сама, так что прятаться им бесполезно. Для полной уверенности нажми \
@@ -8662,13 +8777,21 @@ impl App {
                      • процессы — имена и командные строки майнеров (xmrig, nicehash, stratum…), кто грузит процессор почти на 100%;\n\
                      • автозагрузка, задания планировщика и службы — что запускается само;\n\
                      • соединения с майнинг-пулами (типичные порты);\n\
-                     • приёмы маскировки: hosts блокирует сайты антивирусов, подменён диспетчер задач, Защитнику запретили \
-                     проверять целый диск.\n\n\
+                     • приёмы маскировки: hosts, подмена диспетчера задач и «Userinit», запрет проверки Защитнику (целый диск, AppData);\n\
+                     • глубокий анализ: Temp, Downloads и Рабочий стол — имена и содержимое исполняемых файлов (до 6000): \
+                     есть ли внутри код подключения к пулу.\n\
                      Ничего не удаляется само: перед каждым действием программа объяснит, что и зачем, и спросит разрешения."
                         .to_string()
                 };
                 let col = if body.starts_with('✓') { msg_col(body.as_str()) } else { INK2() };
-                text(hdc, &body, &self.row(244, 220), f.small, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+                text(hdc, &body, &self.row(244, 172), f.small, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+                if !scanning && self.sec_scanned && !self.sec_stats.is_empty() {
+                    let st = format!("Проверено за {:.1} с: {}.", self.sec_elapsed as f64 / 1000.0, self.sec_stats.join(" · "));
+                    text(hdc, &st, &self.row(424, 16), f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                }
+                if !scanning && self.sec_scanned {
+                    self.option(hdc, SEC_AI, &self.sec_ai_rect(), "🤖 Спросить ИИ про проверку", false, f.small);
+                }
             } else {
                 self.label(hdc, &format!("НАШЛОСЬ: {} · ОПАСНЫХ: {high}", self.sec_threats.len()), 232);
                 for (i, t) in self.sec_threats.iter().take(SEC_ROWS).enumerate() {
@@ -8693,13 +8816,13 @@ impl App {
                     };
                     self.option(hdc, SEC_DEL0 + i as u32, &br, btn, false, f.small);
                 }
-                if self.sec_threats.len() > SEC_ROWS {
-                    let more = (self.sec_threats.len() - SEC_ROWS) as u64;
-                    text(hdc, &format!("… и ещё {more} — разберись с верхними, список сдвинется."), &self.row(252 + SEC_ROWS as i32 * 50, 18), f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                if self.sec_scanned {
+                    self.option(hdc, SEC_AI, &self.sec_ai_rect(), &format!("🤖 Спросить ИИ про находки ({})", self.sec_threats.len()), false, f.small);
                 }
             }
             if !self.sec_msg.is_empty() {
-                text(hdc, &self.sec_msg, &self.row(574, 34), f.small, msg_col(self.sec_msg.as_str()), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+                let my = if self.sec_threats.is_empty() { 574 } else { 586 };
+                text(hdc, &self.sec_msg, &self.row(my, 28), f.small, msg_col(self.sec_msg.as_str()), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
             }
         } else {
             let n = self.sec_apps.len() as u64;
@@ -9144,6 +9267,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 a.sec_scanning = false;
                 a.sec_scanned = true;
+                a.sec_stats = security::scan_stats().into_iter().map(|(n, c)| format!("{c} {n}")).collect();
+                a.sec_elapsed = security::SCAN_ELAPSED_MS.load(Relaxed);
                 let high = a.sec_threats.iter().filter(|t| t.high).count();
                 a.sec_msg = if a.sec_threats.is_empty() {
                     String::new()
@@ -9378,6 +9503,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // «Повтор»: держим последние секунды окна игры (и сколько накопилось — раз в секунду)
                     a.replay_tick();
                     if (rec::replay_running() || rec::replay_saving()) && a.ticks % 10 == 0 && a.tab == TAB_REC {
+                        a.invalidate();
+                    }
+                    // «Безопасность»: пока идёт проверка — перерисовываем живой прогресс
+                    if a.sec_scanning && a.tab == TAB_SEC && a.ticks % 5 == 0 {
                         a.invalidate();
                     }
                     // «Место на диске»: замер, очистка и перенос идут в фоне
@@ -10015,6 +10144,8 @@ fn main() {
             sec_view: 0,
             sec_threats: Vec::new(),
             sec_scanning: false,
+            sec_stats: Vec::new(),
+            sec_elapsed: 0,
             sec_scanned: false,
             sec_defender: false,
             sec_msg: String::new(),

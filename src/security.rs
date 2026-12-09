@@ -470,19 +470,65 @@ fn tcp_connections() -> Vec<(u32, String, u16)> {
 
 /// Хотим ли мы остановить сканер (пока не используется извне — поток один).
 pub static SCANNING: AtomicBool = AtomicBool::new(false);
+/// Живой прогресс проверки (читает окно): текущая фаза 1..=7, сколько объектов уже проверено в ней.
+pub static SCAN_PHASE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static SCAN_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Что и сколько проверено — заполняется по фазам, показываем пользователю после проверки.
+static SCAN_STATS: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
+/// Сколько заняла последняя проверка, мс.
+pub static SCAN_ELAPSED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Точка входа: полная проверка. Блокирующая (~2 сек) — звать из фонового потока.
+/// Сколько фаз проверки.
+pub const SCAN_PHASES: u32 = 7;
+/// Названия фаз для экрана прогресса.
+pub const SCAN_PHASE_NAMES: [&str; 7] = [
+    "процессы и нагрузка на процессор",
+    "автозагрузка (реестр и папки)",
+    "задания планировщика",
+    "службы Windows",
+    "соединения с майнинг-пулами",
+    "приёмы маскировки (hosts, IFEO, Защитник, Winlogon)",
+    "глубокий анализ файлов в Temp, Downloads и на Рабочем столе",
+];
+
+pub fn scan_stats() -> Vec<(&'static str, u64)> {
+    SCAN_STATS.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+fn scan_now_add(n: u64) {
+    SCAN_NOW.fetch_add(n, Relaxed);
+}
+
+fn scan_phase(phase: u32) {
+    SCAN_PHASE.store(phase, Relaxed);
+    SCAN_NOW.store(0, Relaxed);
+}
+
+fn scan_done(name: &'static str, count: u64) {
+    if let Ok(mut g) = SCAN_STATS.lock() {
+        g.push((name, count));
+    }
+}
+
+/// Точка входа: полная проверка. Блокирующая (несколько секунд) — звать из фонового потока.
 pub fn scan_all() -> Vec<Threat> {
+    let started = std::time::Instant::now();
     SCANNING.store(true, Relaxed);
+    SCAN_PHASE.store(0, Relaxed);
+    if let Ok(mut g) = SCAN_STATS.lock() {
+        g.clear();
+    }
     let mut out: Vec<Threat> = Vec::new();
 
     // ---------- 1. процессы ----------
+    scan_phase(1);
     let pids = snapshot_pids();
+    scan_now_add(pids.len() as u64);
     // первая выборка для CPU — потом подождём и сравним
-    let started = std::time::Instant::now();
+    let cpu_started = std::time::Instant::now();
     let t0 = cpu_times_all(&pids);
     std::thread::sleep(std::time::Duration::from_millis(1200));
-    let elapsed = started.elapsed().as_nanos() as u64; // наносекунды
+    let elapsed = cpu_started.elapsed().as_nanos() as u64; // наносекунды
     let t1 = cpu_times_all(&pids);
     let cores = ncpu() as f64;
 
@@ -562,7 +608,10 @@ pub fn scan_all() -> Vec<Threat> {
         });
     }
 
-    // ---------- 2. автозагрузка: реестр ----------
+    scan_done("процессов", pids.len() as u64);
+    // ---------- 2. автозагрузка: реестр и папки ----------
+    scan_phase(2);
+    let mut autoload_count = 0u64;
     for (machine, root) in [(true, HKEY_LOCAL_MACHINE), (false, HKEY_CURRENT_USER)] {
         for view in [0u32, KEY_WOW64_32KEY, KEY_WOW64_64KEY] {
             for sub in [
@@ -572,6 +621,8 @@ pub fn scan_all() -> Vec<Threat> {
             ] {
                 let Some(key) = reg_open(root, sub, view) else { continue };
                 enum_values(&key, &mut |vname, vdata| {
+                    autoload_count += 1;
+                    scan_now_add(1);
                     let l = vdata.to_lowercase();
                     let mut why: Vec<String> = Vec::new();
                     let mut high = false;
@@ -602,7 +653,7 @@ pub fn scan_all() -> Vec<Threat> {
         }
     }
 
-    // ---------- 3. папки автозагрузки ----------
+    // ---------- 3. папки автозагрузки (в тот же счётчик) ----------
     let mut startup: Vec<PathBuf> = Vec::new();
     if let Some(p) = std::env::var_os("APPDATA") {
         startup.push(PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs\Startup"));
@@ -613,6 +664,8 @@ pub fn scan_all() -> Vec<Threat> {
     for dir in startup {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
+            autoload_count += 1;
+            scan_now_add(1);
             let path = entry.path();
             let l = path.to_string_lossy().to_lowercase();
             let why: Vec<String> = Vec::new();
@@ -647,7 +700,10 @@ pub fn scan_all() -> Vec<Threat> {
         }
     }
 
+    scan_done("записей автозагрузки", autoload_count);
     // ---------- 4. задания планировщика ----------
+    scan_phase(3);
+    let mut tasks_count = 0u64;
     if let Some(win) = std::env::var_os("WINDIR") {
         let tasks_root = PathBuf::from(win).join("System32").join("Tasks");
         let mut stack = vec![tasks_root.clone()];
@@ -669,6 +725,8 @@ pub fn scan_all() -> Vec<Threat> {
                     continue;
                 }
                 // читаем XML задания (ограничим размер)
+                tasks_count += 1;
+                scan_now_add(1);
                 let Ok(meta) = entry.metadata() else { continue };
                 if meta.len() > 512 * 1024 {
                     continue;
@@ -709,10 +767,15 @@ pub fn scan_all() -> Vec<Threat> {
         }
     }
 
+    scan_done("заданий планировщика", tasks_count);
     // ---------- 5. службы ----------
+    scan_phase(4);
+    let mut services_count = 0u64;
     for view in [0u32, KEY_WOW64_32KEY, KEY_WOW64_64KEY] {
         if let Some(key) = reg_open(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services", view) {
             for sub in reg_subkeys(&key) {
+                services_count += 1;
+                scan_now_add(1);
                 let Some(sk) = reg_open(HKEY_LOCAL_MACHINE, &format!(r"SYSTEM\CurrentControlSet\Services\{sub}"), view) else { continue };
                 let Some(img) = reg_string(sk.0, "ImagePath") else { continue };
                 let l = img.to_lowercase();
@@ -758,8 +821,13 @@ pub fn scan_all() -> Vec<Threat> {
         }
     }
 
+    scan_done("служб", services_count);
     // ---------- 6. сеть: соединения с пулами ----------
-    for (pid, ip, port) in tcp_connections() {
+    scan_phase(5);
+    let conns = tcp_connections();
+    let conns_len = conns.len() as u64;
+    scan_now_add(conns_len);
+    for (pid, ip, port) in conns {
         if !MINER_PORTS.contains(&port) {
             continue;
         }
@@ -785,15 +853,158 @@ pub fn scan_all() -> Vec<Threat> {
         });
     }
 
+    scan_done("соединений", conns_len);
     // ---------- 7. то, что майнеры делают, чтобы их не нашли ----------
-    out.extend(stealth_checks());
+    scan_phase(6);
+    let stealth = stealth_checks();
+    let stealth_n = stealth.1;
+    out.extend(stealth.0);
+    scan_done("приёмов маскировки проверено", stealth_n);
+
+    // ---------- 8. глубокий анализ файлов ----------
+    scan_phase(7);
+    scan_deep(&mut out);
 
     // ---------- итог: сортировка и дедупликация по пути ----------
     out.sort_by(|a, b| b.high.cmp(&a.high));
     let mut seen = std::collections::HashSet::new();
     out.retain(|t| seen.insert(format!("{}|{}", t.title, t.where_)));
+    SCAN_ELAPSED_MS.store(started.elapsed().as_millis() as u64, Relaxed);
     SCANNING.store(false, Relaxed);
+    SCAN_PHASE.store(0, Relaxed);
     out
+}
+
+/// Глубокий анализ: обходим Temp / Downloads / Рабочий стол (и папку Temp Windows),
+/// смотрим имена файлов и, если файл небольшой, его содержимое на код майнера.
+fn scan_deep(out: &mut Vec<Threat>) {
+    const CAP: u64 = 6000;
+    const MAX_READ: u64 = 8 * 1024 * 1024; // содержимое читаем только у файлов до 8 МБ
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for var in ["TEMP", "LOCALAPPDATA", "USERPROFILE", "PUBLIC"] {
+        if let Some(v) = std::env::var_os(var) {
+            let p = PathBuf::from(v);
+            match var {
+                "TEMP" | "LOCALAPPDATA" => roots.push(p.join("Temp")),
+                "USERPROFILE" => {
+                    roots.push(p.join("Downloads"));
+                    roots.push(p.join("Desktop"));
+                }
+                "PUBLIC" => roots.push(p.join("Downloads")),
+                _ => {}
+            }
+        }
+    }
+    if let Some(w) = std::env::var_os("WINDIR") {
+        roots.push(PathBuf::from(w).join("Temp"));
+    }
+    let me = std::env::current_exe().ok().map(|p| p.to_string_lossy().to_lowercase());
+    let markers: &[&str] = &[
+        "stratum+tcp", "stratum+ssl", "stratum+tls", "xmr-stak", "xmrig", "cryptonight", "randomx",
+        "moneroocean", "supportxmr", "minexmr", "nicehash", "coinhive", "ethermine", "nanopool", "2miners",
+        "f2pool", "zpool", "xmrpool", "--donate-level", "--cpu-max-threads-hint", "-a randomx",
+    ];
+    let exec_ext = ["exe", "bat", "cmd", "ps1", "vbs", "js", "scr", "com", "wsf", "hta"];
+    let mut files = 0u64;
+    let mut stack: Vec<(PathBuf, u32)> = roots.into_iter().map(|r| (r, 0u32)).collect();
+    let mut seen_dirs = std::collections::HashSet::new();
+    while let Some((dir, depth)) = stack.pop() {
+        if files >= CAP {
+            break;
+        }
+        if depth > 3 {
+            continue;
+        }
+        let key = dir.to_string_lossy().to_lowercase();
+        if !seen_dirs.insert(key) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            if files >= CAP {
+                break;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "windows" | "system32" | ".git" | "cache" | "caches") {
+                    continue;
+                }
+                stack.push((path, depth + 1));
+                continue;
+            }
+            files += 1;
+            scan_now_add(1);
+            let name = path.file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_else(|| name.clone());
+            let ext = Path::new(&name).extension().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let is_exec = exec_ext.contains(&ext.as_str());
+            // 1) имя файла: известные майнеры
+            if let Some(t) = miner_stem_hit(&stem) {
+                out.push(Threat {
+                    title: "Файл похож на майнер".into(),
+                    where_: path.to_string_lossy().into_owned(),
+                    why: format!("имя файла совпало с известным майнером ({t})"),
+                    high: true,
+                    pid: 0,
+                    act: Act::File(path.clone()),
+                });
+                continue;
+            }
+            if !is_exec {
+                continue;
+            }
+            let in_temp = suspicious_dir(&path.to_string_lossy());
+            // «svchost.exe»/«update.exe» из Temp — типичная маскировка
+            if in_temp && CAMO_NAMES.iter().any(|c| stem == *c || stem.starts_with(&format!("{c}_")) || stem.starts_with(&format!("{c}-"))) {
+                out.push(Threat {
+                    title: "Файл маскируется под системный".into(),
+                    where_: path.to_string_lossy().into_owned(),
+                    why: "обычный exe с системным именем лежит во временной папке — так прячут майнера".into(),
+                    high: true,
+                    pid: 0,
+                    act: Act::File(path.clone()),
+                });
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.len() > MAX_READ {
+                continue; // по имени уже проверили — большое содержимое не читаем
+            }
+            if Some(path.to_string_lossy().to_lowercase()) == me {
+                continue; // саму программу не пугаем
+            }
+            // 2) содержимое: код майнера / скрытый скрипт
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let l = String::from_utf8_lossy(&bytes).to_lowercase();
+            if let Some(m) = markers.iter().find(|m| l.contains(**m)) {
+                out.push(Threat {
+                    title: "В файле найден код майнера".into(),
+                    where_: path.to_string_lossy().into_owned(),
+                    why: format!("внутри файла встретился «{m}» — так подключаются к майнинг-пулу"),
+                    high: true,
+                    pid: 0,
+                    act: Act::File(path.clone()),
+                });
+                continue;
+            }
+            if matches!(ext.as_str(), "ps1" | "bat" | "cmd" | "vbs" | "js" | "hta" | "wsf")
+                && (l.contains("frombase64string") || l.contains("-enc ") || l.contains("-encodedcommand"))
+                && (l.contains("invoke-expression") || l.contains(" iex ") || l.contains("iex(") || l.contains("iex ("))
+            {
+                out.push(Threat {
+                    title: "Скрытый закодированный скрипт".into(),
+                    where_: path.to_string_lossy().into_owned(),
+                    why: "скрипт расшифровывает и сразу запускает себя (base64 + IEX) — классика загрузчиков майнеров".into(),
+                    high: in_temp,
+                    pid: 0,
+                    act: Act::File(path.clone()),
+                });
+            }
+        }
+    }
+    scan_done("файлов проверено", files);
 }
 
 fn cpu_times_all(pids: &[u32]) -> std::collections::HashMap<u32, (u64, u64)> {
@@ -1176,10 +1387,12 @@ fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-pub fn stealth_checks() -> Vec<Threat> {
+pub fn stealth_checks() -> (Vec<Threat>, u64) {
+    let mut checks = 0u64;
     let mut out: Vec<Threat> = Vec::new();
 
     // hosts: строки, которые отправляют сайты антивирусов «в никуда»
+    checks += 1;
     if let Some(win) = std::env::var_os("WINDIR") {
         let hosts = PathBuf::from(win).join(r"System32\drivers\etc\hosts");
         if let Ok(text) = std::fs::read(&hosts) {
@@ -1218,6 +1431,7 @@ pub fn stealth_checks() -> Vec<Threat> {
     }
 
     // IFEO: «отладчик» вместо диспетчера задач и антивирусных утилит
+    checks += 1;
     for view in [0u32, KEY_WOW64_64KEY] {
         let base = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
         let Some(key) = reg_open(HKEY_LOCAL_MACHINE, base, view) else { continue };
@@ -1254,6 +1468,7 @@ pub fn stealth_checks() -> Vec<Threat> {
     }
 
     // Защитник Windows выключен политикой
+    checks += 1;
     let pol = r"SOFTWARE\Policies\Microsoft\Windows Defender";
     let mut off: Vec<&str> = Vec::new();
     if let Some(k) = reg_open(HKEY_LOCAL_MACHINE, pol, 0) {
@@ -1282,6 +1497,7 @@ pub fn stealth_checks() -> Vec<Threat> {
     }
 
     // исключения Защитника (если Windows даёт их прочитать): целый диск, Temp, AppData…
+    checks += 1;
     for (sub, kind) in [("Paths", "ExclusionPath"), ("Processes", "ExclusionProcess")] {
         let path = format!(r"SOFTWARE\Microsoft\Windows Defender\Exclusions\{sub}");
         let Some(k) = reg_open(HKEY_LOCAL_MACHINE, &path, 0) else { continue };
@@ -1310,7 +1526,46 @@ pub fn stealth_checks() -> Vec<Threat> {
             }
         });
     }
-    out
+    // Winlogon: подменён «Shell» или «Userinit» — майнер стартует при каждом входе в систему
+    checks += 1;
+    let wl = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+    if let Some(k) = reg_open(HKEY_LOCAL_MACHINE, wl, 0) {
+        if let Some(shell) = reg_string(k.0, "Shell") {
+            let l = shell.trim().trim_matches('"').to_lowercase();
+            let ok = l == "explorer.exe" || l.ends_with("\\explorer.exe");
+            if !ok {
+                out.push(Threat {
+                    title: "Оболочка Windows подменена".into(),
+                    where_: format!("{wl} → Shell = {shell}"),
+                    why: "вместо Проводника при входе запускается другая программа — классический приём угонщиков и майнеров".into(),
+                    high: true,
+                    pid: 0,
+                    act: Act::Elevated(format!(
+                        "Set-ItemProperty -LiteralPath {} -Name Shell -Value 'explorer.exe'",
+                        ps_quote(&format!(r"HKLM:\{wl}"))
+                    )),
+                });
+            }
+        }
+        if let Some(ui) = reg_string(k.0, "Userinit") {
+            let l = ui.to_lowercase();
+            let all_ok = l.split(',').map(|p| p.trim()).all(|p| p.is_empty() || p.ends_with("userinit.exe"));
+            if !all_ok {
+                out.push(Threat {
+                    title: "Вход в Windows подменён".into(),
+                    where_: format!("{wl} → Userinit = {ui}"),
+                    why: "при каждом входе запускается лишняя программа, замаскированная под userinit.exe".into(),
+                    high: true,
+                    pid: 0,
+                    act: Act::Elevated(format!(
+                        "Set-ItemProperty -LiteralPath {} -Name Userinit -Value 'C:\\Windows\\system32\\userinit.exe,'",
+                        ps_quote(&format!(r"HKLM:\{wl}"))
+                    )),
+                });
+            }
+        }
+    }
+    (out, checks)
 }
 
 /// Результат проверки Защитником Windows (из фонового потока).
