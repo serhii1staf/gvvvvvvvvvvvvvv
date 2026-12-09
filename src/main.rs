@@ -3686,7 +3686,7 @@ impl App {
             }
             "rec_on" => {
                 if rec::recording() || rec::starting() || rec::finishing() {
-                    ai::push(ai::Role::Note, "Запись уже идёт (или дописывается) — ничего не включаю.".into());
+                    ai::push(ai::Role::Note, "Запись уже идёт (или дописывается) — ничего не включаю.");
                 } else {
                     self.rec_toggle(false);
                 }
@@ -3695,7 +3695,7 @@ impl App {
                 if rec::recording() {
                     self.rec_toggle(false);
                 } else {
-                    ai::push(ai::Role::Note, "Запись и так не идёт.".into());
+                    ai::push(ai::Role::Note, "Запись и так не идёт.");
                 }
             }
             "shot" => self.rec_shot(false),
