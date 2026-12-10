@@ -105,7 +105,8 @@ pub fn disarm() {
 pub fn keep_awake(on: bool) -> bool {
     use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
     let st = if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
-    unsafe { SetThreadExecutionState(st) } != 0
+    let got = unsafe { SetThreadExecutionState(st) };
+    got != 0
 }
 /// Включить таймер сна заново (на выходе из программы).
 pub fn keep_awake_off() {

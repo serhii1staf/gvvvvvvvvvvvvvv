@@ -2147,7 +2147,8 @@ impl App {
             }
             AFK_DELAY0..=525 => {
                 let v = AFK_DELAYS[(id - AFK_DELAY0) as usize];
-                self.settings.set_x("afk_delay", if v == 0 { "" } else { v.to_string().as_str() });
+                let s = if v == 0 { String::new() } else { v.to_string() };
+                self.settings.set_x("afk_delay", &s);
                 self.save();
             }
             AFK_SCREEN => {
