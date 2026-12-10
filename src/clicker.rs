@@ -84,6 +84,39 @@ pub struct Shared {
     pub turbo: AtomicBool,
 }
 
+// ---------------- AFK: задержка старта и «экран не гаснет» ----------------
+/// Во сколько (клик-времени) можно начинать кликать. 0 — без задержки.
+static ARM_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// AFK: через сколько секунд начинать (после F6). 0 — сразу.
+pub fn arm(delay_secs: u32) {
+    ARM_DEADLINE_MS.store(if delay_secs > 0 { now_ms() + delay_secs as u64 * 1000 } else { 0 }, Relaxed);
+}
+/// Сколько осталось до первого клика (мс). 0 — можно.
+pub fn wait_left_ms() -> u64 {
+    ARM_DEADLINE_MS.load(Relaxed).saturating_sub(now_ms())
+}
+/// Выключились (или ушли со страницы): сбросить паузу и отпустить экран.
+pub fn disarm() {
+    ARM_DEADLINE_MS.store(0, Relaxed);
+    keep_awake(false);
+}
+/// «Экран не гаснет»: Windows не засыпает и не гасит экран, пока включено.
+pub fn keep_awake(on: bool) -> bool {
+    use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
+    let st = if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
+    unsafe { SetThreadExecutionState(st) } != 0
+}
+/// Включить таймер сна заново (на выходе из программы).
+pub fn keep_awake_off() {
+    keep_awake(false);
+}
+/// Гейт в потоке кликера: до срабатывания таймера клики не идут.
+fn afk_gate_open() -> bool {
+    let d = ARM_DEADLINE_MS.load(Relaxed);
+    d == 0 || now_ms() >= d
+}
+
 pub static SHARED: Shared = Shared {
     running: AtomicBool::new(false),
     clicking: AtomicBool::new(false),
@@ -355,6 +388,7 @@ fn worker() {
         let button = SHARED.button.load(Relaxed);
         let clicking = running
             && crate::filter::allowed()
+            && afk_gate_open()
             && match trigger {
                 TRIGGER_LMB => {
                     lmb_physically_down()

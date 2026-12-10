@@ -154,6 +154,11 @@ const KB_BTN0: u32 = 480; // 480..=497 — кнопка мыши (ряд*3 + 0 �
 const KB_DEL0: u32 = 500; // 500..=505 — убрать
 const KB_TRIG0: u32 = 510; // 510 — нет, 511 — ПКМ, 512 — своя кнопка (общий запуск всех клавиш)
 const KB_GRP0: u32 = 515; // 515 — все разом, 516 — по очереди
+/// страница «AFK / экран не гаснет» (автокликера)
+const AFK_DELAY0: u32 = 520; // 520..=525 — «начать через»
+const AFK_SCREEN: u32 = 526; // «экран не гаснет»
+const AFK_VIEW: u32 = 527; // карточка на вкладке «Кликер» → страница AFK
+const AFK_DELAYS: [u32; 6] = [0, 5, 10, 30, 60, 300];
 /// кнопки ряда → действие: «Клавиша» (повтор), ЛКМ, ПКМ
 const KB_ACTS: [u8; 3] = [keyclick::KEY, 0, 1];
 const KB_DEL_END: u32 = KB_DEL0 + keyclick::MAX as u32 - 1;
@@ -641,6 +646,8 @@ struct App {
     ui_fonts: Vec<HFONT>,
     /// вкладка «Кликер»: 0 — главная, 1 — «Клики на клавишах»
     click_view: u8,
+    /// AFK: АФК-задержка старта; следим за running, чтобы взвести паузу и «экран не гаснет»
+    afk_run_seen: bool,
     /// клики на клавишах: список, поля «мс», сообщение, что показано (для перерисовки)
     kb: Vec<keyclick::Bind>,
     kb_edits: [HWND; keyclick::MAX],
@@ -1033,7 +1040,18 @@ impl App {
     }
     // страница «Клики на клавишах»
     fn kb_view_rect(&self) -> RECT {
-        self.r(CX, 552, self.cw(), 36)
+        let half = (self.cw() - 6) / 2;
+        self.r(CX, 552, half, 36)
+    }
+    fn afk_view_rect(&self) -> RECT {
+        let half = (self.cw() - 6) / 2;
+        self.r(CX + half + 6, 552, half, 36)
+    }
+    fn afk_delay_rect(&self, i: usize) -> RECT {
+        self.cols(6, i, 220, 34)
+    }
+    fn afk_screen_rect(&self) -> RECT {
+        self.r(CX, 294, self.cw(), 24)
     }
     fn kb_back_rect(&self) -> RECT {
         self.r(CX + self.cw() - 170, 88, 170, 28)
@@ -1471,8 +1489,16 @@ impl App {
                     v.push((KB_ADD, self.kb_add_rect()));
                 }
             }
+            TAB_CLICKER if self.click_view == 2 => {
+                v.push((KB_BACK, self.kb_back_rect()));
+                for i in 0..AFK_DELAYS.len() {
+                    v.push((AFK_DELAY0 + i as u32, self.afk_delay_rect(i)));
+                }
+                v.push((AFK_SCREEN, self.afk_screen_rect()));
+            }
             TAB_CLICKER => {
                 v.push((KB_VIEW, self.kb_view_rect()));
+                v.push((AFK_VIEW, self.afk_view_rect()));
                 for i in 0..CHIPS.len() {
                     v.push((CHIP0 + i as u32, self.chip_rect(i)));
                 }
@@ -2114,6 +2140,24 @@ impl App {
                 self.click_view = 1;
                 self.kb_msg.clear();
                 self.place_edit();
+            }
+            AFK_VIEW => {
+                self.click_view = 2;
+                self.place_edit();
+            }
+            AFK_DELAY0..=525 => {
+                let v = AFK_DELAYS[(id - AFK_DELAY0) as usize];
+                self.settings.set_x("afk_delay", if v == 0 { "" } else { v.to_string().as_str() });
+                self.save();
+            }
+            AFK_SCREEN => {
+                let on = self.settings.x("afk_screen") != "0";
+                self.settings.set_x("afk_screen", if on { "0" } else { "" });
+                self.save();
+                // если автокликер прямо сейчас включён — сразу включить/выключить «гашение»
+                if self.afk_run_seen {
+                    clicker::keep_awake(on);
+                }
             }
             KB_BACK => {
                 self.click_view = 0;
@@ -5415,6 +5459,10 @@ impl App {
             self.draw_keys(hdc);
             return;
         }
+        if self.click_view == 2 {
+            self.draw_afk(hdc);
+            return;
+        }
         let f = &self.fonts;
         self.label(hdc, "ИНТЕРВАЛ МЕЖДУ КЛИКАМИ", 96);
         let fr = self.field_rect();
@@ -5518,31 +5566,95 @@ impl App {
         let hov = self.hover == KB_VIEW;
         card(hdc, &kr, if hov { CARD_HOVER() } else { CARD() }, INK3(), self.s(2));
         let on = keyclick::ON.load(Relaxed) && self.kb.iter().any(|b| b.vk != 0);
-        let dx = kr.left + self.s(14);
+        let dx = kr.left + self.s(12);
         disc(hdc, dx + self.s(5), (kr.top + kr.bottom) / 2, self.s(5), if on { GREEN } else { LINE() }, INK2());
-        let t1 = rect(dx + self.s(18), kr.top, dx + self.s(200), kr.bottom);
-        text(hdc, "Клики на клавишах", &t1, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        let sum = if self.kb.iter().all(|b| b.vk == 0) {
-            "держишь клавишу — программа сама жмёт её (или кликает мышью)".to_string()
-        } else {
-            let list = self
-                .kb
-                .iter()
-                .filter(|b| b.vk != 0)
-                .map(|b| format!("{} → {} {} мс", keys::name(b.vk), keyclick::button_name(b.button), b.ms))
-                .collect::<Vec<_>>()
-                .join(",  ");
-            let trig = match keyclick::TRIGGER.load(Relaxed) {
-                0 => String::new(),
-                2 => " · ПКМ — все".to_string(),
-                t => format!(" · {} — все", keys::name(t)),
-            };
-            format!("{} · {list}{trig}", if on { "вкл" } else { "выкл" })
+        let t1 = rect(dx + self.s(16), kr.top, kr.right - self.s(64), kr.bottom);
+        text(hdc, "Клики на клавишах", &t1, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let t3 = rect(kr.right - self.s(64), kr.top, kr.right - self.s(10), kr.bottom);
+        text(hdc, if on { "вкл  ›" } else { "выкл  ›" }, &t3, f.small, if hov { INK() } else { INK2() }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        // AFK: таймер старта и «экран не гаснет» — страница
+        let kr = self.afk_view_rect();
+        let hov = self.hover == AFK_VIEW;
+        card(hdc, &kr, if hov { CARD_HOVER() } else { CARD() }, INK3(), self.s(2));
+        let dx = kr.left + self.s(12);
+        let dsec = self.settings.x("afk_delay").parse::<u32>().unwrap_or(0);
+        let scr = self.settings.x("afk_screen") != "0";
+        let dim = |v: u32| {
+            if v == 0 { "сразу".to_string() } else if v % 60 == 0 { format!("{} мин", v / 60) } else { format!("{v} с") }
         };
-        let t2 = rect(dx + self.s(196), kr.top, kr.right - self.s(120), kr.bottom);
-        text(hdc, &sum, &t2, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let t3 = rect(kr.right - self.s(118), kr.top, kr.right - self.s(14), kr.bottom);
-        text(hdc, "Настроить  ›", &t3, f.body, if hov { INK() } else { INK2() }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        let sum = format!("{} · {}", dim(dsec), if scr { "экран вкл" } else { "экран гаснет" });
+        let color = if self.afk_run_seen { GREEN } else if scr { GREEN } else { LINE() };
+        disc(hdc, dx + self.s(5), (kr.top + kr.bottom) / 2, self.s(5), color, INK2());
+        let t1 = rect(dx + self.s(16), kr.top, kr.right - self.s(104), kr.bottom);
+        text(hdc, "AFK и экран", &t1, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let t3 = rect(kr.right - self.s(96), kr.top, kr.right - self.s(10), kr.bottom);
+        text(hdc, &format!("{sum}  ›"), &t3, f.small, if hov { INK() } else { INK2() }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    /// Страница «AFK / экран не гаснет»: таймер старта и запрет гашения экрана, пока автокликер включён.
+    unsafe fn draw_afk(&self, hdc: HDC) {
+        let f = &self.fonts;
+        self.label(hdc, "AFK / ЭКРАН НЕ ГАСНЕТ", 96);
+        self.option(hdc, KB_BACK, &self.kb_back_rect(), "‹  Назад к кликеру", false, f.small);
+        let run = SHARED.running.load(Relaxed);
+        let dsec = self.settings.x("afk_delay").parse::<u32>().unwrap_or(0);
+        let dim = |v: u32| {
+            if v == 0 { "сразу".to_string() } else if v % 60 == 0 { format!("{} мин", v / 60) } else { format!("{v} с") }
+        };
+        // живой статус
+        let (dot, l1, l2) = if run {
+            let left = clicker::wait_left_ms();
+            if left > 0 {
+                (GREEN, format!("Ждём: первый клик через {:.0} с…", (left as f64 / 1000.0).ceil()),
+                 "Экран не гаснет. F6 — отменить таймер и выключить.".to_string())
+            } else {
+                (GREEN, "AFK идёт: кликает.".to_string(),
+                 "Экран не гаснет. F6 — стоп, всё как до включения.".to_string())
+            }
+        } else {
+            (LINE(), "Автокликер выключен.".to_string(),
+             format!("F6 включит — {}. Для ухода нужен режим «Вкл / выкл» (вкладка «Кликер»).",
+                     if dsec == 0 { "клики пойдут сразу".to_string() } else { format!("первый клик — через {}", dim(dsec)) }))
+        };
+        let sr = self.row(128, 52);
+        card(hdc, &sr, CARD(), INK3(), self.s(2));
+        disc(hdc, sr.left + self.s(16), (sr.top + sr.bottom) / 2, self.s(6), dot, INK2());
+        let tr1 = rect(sr.left + self.s(30), sr.top + self.s(2), sr.right - self.s(10), sr.top + self.s(28));
+        let tr2 = rect(sr.left + self.s(30), sr.top + self.s(24), sr.right - self.s(10), sr.bottom - self.s(2));
+        text(hdc, &l1, &tr1, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(hdc, &l2, &tr2, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        // таймер старта
+        self.label(hdc, "НАЧАТЬ ЧЕРЕЗ (ПОСЛЕ F6)", 196);
+        let cur = dsec;
+        for (i, v) in AFK_DELAYS.iter().enumerate() {
+            let lbl = match v {
+                0 => "Сразу".to_string(),
+                5 | 10 | 30 => format!("{v} с"),
+                _ => format!("{} мин", v / 60),
+            };
+            self.option(hdc, AFK_DELAY0 + i as u32, &self.afk_delay_rect(i), &lbl, cur == *v, f.body);
+        }
+        // экран
+        self.label(hdc, "ЭКРАН", 272);
+        let scr = self.settings.x("afk_screen") != "0";
+        self.checkbox(hdc, AFK_SCREEN, &self.afk_screen_rect(), "Не давать экрану гаснуть (и пока ждём первого клика)", scr);
+        let btn = match SHARED.button.load(Relaxed) {
+            1 => "Правая",
+            2 => "Средняя",
+            _ => "Левая",
+        };
+        let trig = match SHARED.trigger.load(Relaxed) {
+            TRIGGER_LMB => "Держу ЛКМ",
+            TRIGGER_HOLD => "Держу клавишу",
+            _ => "Вкл / выкл",
+        };
+        let interval = SHARED.interval_ms.load(Relaxed);
+        self.note(
+            hdc,
+            &format!("Как пользоваться: на вкладке «Кликер» выбери режим «Вкл / выкл» и «Игровые клики» (для Roblox),                      поставь здесь таймер — и уходи. F6 где угодно включает и выключает. Сейчас: кнопка — {btn},                      режим — {trig}, интервал — каждые {interval} мс. В режиме «Держу ЛКМ» экран не гаснет,                      но кликать будет только пока ЛКМ зажата, — для AFK это не нужно."),
+            336,
+            62,
+        );
     }
 
     /// Страница «Клики на клавишах»: клавиша → кнопка мыши + задержка в мс.
@@ -9402,6 +9514,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         a.kb_seen = kb_now;
                         a.invalidate();
                     }
+                    // AFK: идёт обратный отсчёт и старт кликов — перерисовываем чаще, чем раз в секунду
+                    if a.tab == TAB_CLICKER && SHARED.running.load(Relaxed) && a.ticks % 2 == 0 {
+                        a.invalidate();
+                    }
                     // запись: окно игры закрылось — сохраняем; время записи на кнопке — раз в секунду
                     if rec::recording() {
                         rec::poll();
@@ -9563,6 +9679,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_APP_STATE => {
             a.refresh_indicator();
             a.apply_zoom(false);
+            // AFK: включился (F6 или кнопка) — взводим паузу «начать через N с» и «экран не гаснет»; выключился — отпускаем
+            let run = SHARED.running.load(Relaxed);
+            if run != a.afk_run_seen {
+                a.afk_run_seen = run;
+                if run {
+                    let delay = a.settings.x("afk_delay").parse::<u32>().unwrap_or(0).min(36_000);
+                    clicker::arm(delay);
+                    if a.settings.x("afk_screen") != "0" {
+                        clicker::keep_awake(true);
+                    }
+                } else {
+                    clicker::disarm();
+                }
+            }
             a.invalidate();
             0
         }
@@ -9606,6 +9736,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             a.zoom.set_color(None);
             SHARED.running.store(false, Relaxed);
             SHARED.quit.store(true, Relaxed);
+            clicker::keep_awake_off();
             PostQuitMessage(0);
             0
         }
@@ -10059,6 +10190,7 @@ fn main() {
             ai_view: 0,
             ai_key_edit,
             click_view: 0,
+            afk_run_seen: false,
             kb: kb_list,
             kb_edits,
             kb_msg: String::new(),
