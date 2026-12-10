@@ -479,7 +479,7 @@ jobs:
               function GameKeys { [int]((Get-Content $cnt -Raw).Split(';')[2]) }
               # «игра» по центру экрана может закрывать кнопки — перед кликом убираем её вниз
               function KbClick($x, $y) { [W]::SetWindowPos($script:gameWnd, [IntPtr]1, 0, 0, 0, 0, 0x13) | Out-Null; ClickApp $x $y }
-              KbClick 610 570               # «Клики на клавишах — Настроить»
+              KbClick 360 570               # «Клики на клавишах — Настроить» (первая из трёх карточек в нижнем ряду)
               Start-Sleep -Milliseconds 300
               KbClick 382 269               # «+ Добавить первую клавишу» -> сразу ждёт клавишу
               Start-Sleep -Milliseconds 300

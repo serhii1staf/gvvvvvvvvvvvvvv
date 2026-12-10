@@ -21,7 +21,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, PostMessageW, SetWindowsHookExW, HC_ACTION, MSG, MSLLHOOKSTRUCT,
-    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 /// Пауза «кнопка отпущена» в игровом режиме: от 1 кадра (60 FPS = 16,7 мс) с запасом.
@@ -190,6 +191,20 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
     if code == HC_ACTION as i32 && lp != 0 {
         let ms = &*(lp as *const MSLLHOOKSTRUCT);
         if ms.dwExtraInfo != MAGIC {
+            // «Запись мыши»: нажатия кнопок и их позиции (клики по самому автокликеру не пишем)
+            if crate::macrorec::recording() {
+                let btn = match wp as u32 {
+                    WM_LBUTTONDOWN => Some(0u8),
+                    WM_RBUTTONDOWN => Some(1u8),
+                    WM_MBUTTONDOWN => Some(2u8),
+                    _ => None,
+                };
+                if let Some(b) = btn {
+                    if crate::filter::pick_kind(ms.pt.x, ms.pt.y) != 1 {
+                        crate::macrorec::record_click(ms.pt.x, ms.pt.y, b);
+                    }
+                }
+            }
             match wp as u32 {
                 WM_LBUTTONDOWN => {
                     // выбор окна игры. Клики по панели задач / рабочему столу (переключение на игру)
@@ -319,7 +334,7 @@ pub(crate) fn press(button: u8, down: bool) {
     send(&[mouse(if down { d } else { u })]);
 }
 
-fn notify() {
+pub(crate) fn notify() {
     post(WM_APP_STATE, 0);
 }
 
@@ -349,6 +364,10 @@ fn worker() {
     let mut held: Option<u8> = None; // какая кнопка мыши сейчас зажата нами
     let mut arm_presses = 0u64; // счётчик нажатий ЛКМ в момент включения
     let mut next = Instant::now();
+    let mut f7_was = false; // для F7 (макрос) — фронт нажатия
+    let mut play_idx = 0usize; // макрос: какой клик сейчас
+    let mut play_next = Instant::now(); // макрос: когда следующий
+    let mut was_playing = false; // макрос: было ли включено
 
     loop {
         if SHARED.quit.load(Relaxed) {
@@ -374,6 +393,46 @@ fn worker() {
                 SHARED.running.fetch_xor(true, Relaxed);
             }
             key_was = down;
+        }
+
+        // ---------- макрос: F7 переключает проигрывание по кругу (F6 — общий стоп, через WM_APP_STATE) ----------
+        if !SHARED.capturing.load(Relaxed) {
+            let f7 = key_down(crate::macrorec::MAC_KEY);
+            if f7 != f7_was {
+                f7_was = f7;
+                if f7 {
+                    crate::macrorec::toggle_play();
+                    notify();
+                }
+            }
+        } else {
+            f7_was = key_down(crate::macrorec::MAC_KEY);
+        }
+        if crate::macrorec::playing() {
+            if !was_playing {
+                was_playing = true;
+                play_idx = 0;
+                play_next = Instant::now() + Duration::from_millis(120);
+            }
+            let n = crate::macrorec::count();
+            if n == 0 {
+                crate::macrorec::stop_play();
+                notify();
+            } else if Instant::now() >= play_next {
+                if let Some(ev) = crate::macrorec::event(play_idx) {
+                    crate::macrorec::fire(&ev);
+                }
+                play_idx += 1;
+                if play_idx >= n {
+                    play_idx = 0;
+                    play_next = Instant::now() + Duration::from_millis(crate::macrorec::LOOP_GAP_MS);
+                } else {
+                    let dt = crate::macrorec::event(play_idx).map(|e| e.dt).unwrap_or(16);
+                    play_next = Instant::now() + Duration::from_millis(dt);
+                }
+            }
+        } else {
+            was_playing = false;
         }
 
         // ---------- вкл / выкл ----------

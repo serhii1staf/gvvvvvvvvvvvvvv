@@ -5,6 +5,7 @@
 
 mod boost;
 mod clicker;
+mod macrorec;
 mod filter;
 mod game;
 mod gfx;
@@ -159,6 +160,11 @@ const AFK_DELAY0: u32 = 520; // 520..=525 — «начать через»
 const AFK_SCREEN: u32 = 526; // «экран не гаснет»
 const AFK_VIEW: u32 = 527; // карточка на вкладке «Кликер» → страница AFK
 const AFK_DELAYS: [u32; 6] = [0, 5, 10, 30, 60, 300];
+/// страница «Запись мыши»
+const MAC_VIEW: u32 = 528;
+const MAC_REC: u32 = 529;
+const MAC_PLAY: u32 = 530;
+const MAC_CLR: u32 = 531;
 /// кнопки ряда → действие: «Клавиша» (повтор), ЛКМ, ПКМ
 const KB_ACTS: [u8; 3] = [keyclick::KEY, 0, 1];
 const KB_DEL_END: u32 = KB_DEL0 + keyclick::MAX as u32 - 1;
@@ -1039,13 +1045,27 @@ impl App {
         self.r(CX + self.cw() / 2 + 3, 474, self.cw() / 2 - 3, 24)
     }
     // страница «Клики на клавишах»
+    fn third_rect(&self, slot: i32, y: i32, h: i32) -> RECT {
+        let w = (self.cw() - 12) / 3;
+        self.r(CX + slot * (w + 6), y, w, h)
+    }
     fn kb_view_rect(&self) -> RECT {
-        let half = (self.cw() - 6) / 2;
-        self.r(CX, 552, half, 36)
+        self.third_rect(0, 552, 36)
     }
     fn afk_view_rect(&self) -> RECT {
-        let half = (self.cw() - 6) / 2;
-        self.r(CX + half + 6, 552, half, 36)
+        self.third_rect(1, 552, 36)
+    }
+    fn mac_view_rect(&self) -> RECT {
+        self.third_rect(2, 552, 36)
+    }
+    fn mac_rec_rect(&self) -> RECT {
+        self.r(CX, 196, self.cw(), 38)
+    }
+    fn mac_play_rect(&self) -> RECT {
+        self.r(CX, 242, self.cw(), 38)
+    }
+    fn mac_clr_rect(&self) -> RECT {
+        self.r(CX, 288, self.cw(), 26)
     }
     fn afk_delay_rect(&self, i: usize) -> RECT {
         self.cols(6, i, 220, 34)
@@ -1496,9 +1516,20 @@ impl App {
                 }
                 v.push((AFK_SCREEN, self.afk_screen_rect()));
             }
+            TAB_CLICKER if self.click_view == 3 => {
+                v.push((KB_BACK, self.kb_back_rect()));
+                v.push((MAC_REC, self.mac_rec_rect()));
+                if macrorec::count() > 0 || macrorec::playing() {
+                    v.push((MAC_PLAY, self.mac_play_rect()));
+                }
+                if macrorec::count() > 0 && !macrorec::recording() {
+                    v.push((MAC_CLR, self.mac_clr_rect()));
+                }
+            }
             TAB_CLICKER => {
                 v.push((KB_VIEW, self.kb_view_rect()));
                 v.push((AFK_VIEW, self.afk_view_rect()));
+                v.push((MAC_VIEW, self.mac_view_rect()));
                 for i in 0..CHIPS.len() {
                     v.push((CHIP0 + i as u32, self.chip_rect(i)));
                 }
@@ -2144,6 +2175,28 @@ impl App {
             AFK_VIEW => {
                 self.click_view = 2;
                 self.place_edit();
+            }
+            MAC_VIEW => {
+                self.click_view = 3;
+                self.place_edit();
+            }
+            MAC_REC => {
+                if macrorec::recording() {
+                    macrorec::stop_record();
+                    let s = macrorec::to_setting();
+                    self.settings.set_x("macro", &s);
+                } else {
+                    macrorec::start_record();
+                }
+            }
+            MAC_PLAY => {
+                if macrorec::count() > 0 || macrorec::playing() {
+                    macrorec::toggle_play();
+                }
+            }
+            MAC_CLR => {
+                macrorec::clear();
+                self.settings.set_x("macro", "");
             }
             AFK_DELAY0..=525 => {
                 let v = AFK_DELAYS[(id - AFK_DELAY0) as usize];
@@ -5464,6 +5517,10 @@ impl App {
             self.draw_afk(hdc);
             return;
         }
+        if self.click_view == 3 {
+            self.draw_macro(hdc);
+            return;
+        }
         let f = &self.fonts;
         self.label(hdc, "ИНТЕРВАЛ МЕЖДУ КЛИКАМИ", 96);
         let fr = self.field_rect();
@@ -5569,10 +5626,10 @@ impl App {
         let on = keyclick::ON.load(Relaxed) && self.kb.iter().any(|b| b.vk != 0);
         let dx = kr.left + self.s(12);
         disc(hdc, dx + self.s(5), (kr.top + kr.bottom) / 2, self.s(5), if on { GREEN } else { LINE() }, INK2());
-        let t1 = rect(dx + self.s(16), kr.top, kr.right - self.s(64), kr.bottom);
+        let t1 = rect(dx + self.s(16), kr.top, kr.right - self.s(56), kr.bottom);
         text(hdc, "Клики на клавишах", &t1, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let t3 = rect(kr.right - self.s(64), kr.top, kr.right - self.s(10), kr.bottom);
-        text(hdc, if on { "вкл  ›" } else { "выкл  ›" }, &t3, f.small, if hov { INK() } else { INK2() }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        let t3 = rect(kr.right - self.s(56), kr.top, kr.right - self.s(8), kr.bottom);
+        text(hdc, if on { "вкл ›" } else { "выкл ›" }, &t3, f.small, if hov { INK() } else { INK2() }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         // AFK: таймер старта и «экран не гаснет» — страница
         let kr = self.afk_view_rect();
         let hov = self.hover == AFK_VIEW;
@@ -5583,13 +5640,27 @@ impl App {
         let dim = |v: u32| {
             if v == 0 { "сразу".to_string() } else if v % 60 == 0 { format!("{} мин", v / 60) } else { format!("{v} с") }
         };
-        let sum = format!("{} · {}", dim(dsec), if scr { "экран вкл" } else { "экран гаснет" });
-        let color = if self.afk_run_seen { GREEN } else if scr { GREEN } else { LINE() };
+        let color = if scr { GREEN } else { LINE() };
         disc(hdc, dx + self.s(5), (kr.top + kr.bottom) / 2, self.s(5), color, INK2());
-        let t1 = rect(dx + self.s(16), kr.top, kr.right - self.s(104), kr.bottom);
+        let t1 = rect(dx + self.s(16), kr.top, kr.right - self.s(72), kr.bottom);
         text(hdc, "AFK и экран", &t1, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let t3 = rect(kr.right - self.s(96), kr.top, kr.right - self.s(10), kr.bottom);
-        text(hdc, &format!("{sum}  ›"), &t3, f.small, if hov { INK() } else { INK2() }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let t3 = rect(kr.right - self.s(64), kr.top, kr.right - self.s(8), kr.bottom);
+        let afk_lbl = format!("{} ›", dim(dsec));
+        text(hdc, &afk_lbl, &t3, f.small, if hov { INK() } else { INK2() }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        // запись мыши: третья карточка в ряду
+        let kr = self.mac_view_rect();
+        let hov = self.hover == MAC_VIEW;
+        card(hdc, &kr, if hov { CARD_HOVER() } else { CARD() }, INK3(), self.s(2));
+        let dx = kr.left + self.s(12);
+        let n = macrorec::count();
+        let recording = macrorec::recording();
+        let playing = macrorec::playing();
+        disc(hdc, dx + self.s(5), (kr.top + kr.bottom) / 2, self.s(5), if playing || recording { RED } else if n > 0 { GREEN } else { LINE() }, INK2());
+        let t1 = rect(dx + self.s(16), kr.top, kr.right - self.s(64), kr.bottom);
+        text(hdc, "Запись мыши", &t1, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let t3 = rect(kr.right - self.s(56), kr.top, kr.right - self.s(8), kr.bottom);
+        let mac_lbl = if playing { "идёт ›".to_string() } else if n > 0 { format!("{n} ›") } else { "›".to_string() };
+        text(hdc, &mac_lbl, &t3, f.small, if hov { INK() } else { INK2() }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 
     /// Страница «AFK / экран не гаснет»: таймер старта и запрет гашения экрана, пока автокликер включён.
@@ -5655,6 +5726,63 @@ impl App {
             &format!("Как пользоваться: на вкладке «Кликер» выбери режим «Вкл / выкл» и «Игровые клики» (для Roblox),                      поставь здесь таймер — и уходи. F6 где угодно включает и выключает. Сейчас: кнопка — {btn},                      режим — {trig}, интервал — каждые {interval} мс. В режиме «Держу ЛКМ» экран не гаснет,                      но кликать будет только пока ЛКМ зажата, — для AFK это не нужно."),
             336,
             62,
+        );
+    }
+
+    /// Страница «Запись мыши»: куда кликаем — и повтор по кругу (макрос).
+    unsafe fn draw_macro(&self, hdc: HDC) {
+        let f = &self.fonts;
+        self.label(hdc, "ЗАПИСЬ МЫШИ · МАКРОС", 96);
+        self.option(hdc, KB_BACK, &self.kb_back_rect(), "‹  Назад к кликеру", false, f.small);
+        let n = macrorec::count();
+        let rec_on = macrorec::recording();
+        let play_on = macrorec::playing();
+        let (dot, l1, l2) = if rec_on {
+            (RED, "● Записывается…".to_string(),
+             format!("Кликов: {n}. «Остановить запись» сохраняет макрос. F6 тоже останавливает."))
+        } else if play_on {
+            (GREEN, format!("▶  Проигрывается по кругу ({n})"),
+             "Курсор прыгает по точкам и кликает. F7 или F6 — стоп.".to_string())
+        } else if n > 0 {
+            let secs = macrorec::total_ms() as f64 / 1000.0;
+            let secs = format!("{secs:.1}").replace('.', ",");
+            (GREEN, format!("Макрос готов: {n} клик. · ~{secs} с"),
+             "«Проиграть» или F7 — по кругу, пока не остановишь.".to_string())
+        } else {
+            (LINE(), "Макрос пуст.".to_string(),
+             "«● Записать» → кликай по игре/программе → «Остановить запись».".to_string())
+        };
+        let sr = self.row(128, 52);
+        card(hdc, &sr, CARD(), INK3(), self.s(2));
+        disc(hdc, sr.left + self.s(16), (sr.top + sr.bottom) / 2, self.s(6), dot, INK2());
+        let tr1 = rect(sr.left + self.s(30), sr.top + self.s(2), sr.right - self.s(10), sr.top + self.s(28));
+        let tr2 = rect(sr.left + self.s(30), sr.top + self.s(24), sr.right - self.s(10), sr.bottom - self.s(2));
+        text(hdc, &l1, &tr1, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(hdc, &l2, &tr2, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        // кнопки
+        let rec_lbl = if rec_on { "■  Остановить запись (сохранить)" } else { "●  Записать макрос" };
+        self.action_btn(hdc, MAC_REC, &self.mac_rec_rect(), rec_lbl, rec_on);
+        if play_on {
+            self.action_btn(hdc, MAC_PLAY, &self.mac_play_rect(), "■  Остановить", true);
+        } else if n > 0 {
+            let lbl = format!("▶  Проиграть по кругу ({n})");
+            self.action_btn(hdc, MAC_PLAY, &self.mac_play_rect(), &lbl, false);
+        } else {
+            let mr = self.mac_play_rect();
+            card(hdc, &mr, if self.hover == MAC_PLAY { CARD_HOVER() } else { CARD() }, LINE(), self.s(2));
+            text(hdc, "▶  Проиграть (макрос пуст)", &mr, f.body, INK3(), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        if n > 0 && !rec_on {
+            self.option(hdc, MAC_CLR, &self.mac_clr_rect(), "Стереть макрос", false, f.small);
+        }
+        self.note(
+            hdc,
+            "F7 — старт/стоп проигрывания по кругу. F6 — всё стоп: автокликер, макрос, запись макроса. \
+             Пишутся только нажатия кнопок и их позиции: движения курсора и разрыв дольше 30 с не сохраняются. \
+             Клики по самому автокликеру в макрос не попадают. Координаты фиксированные — не двигай окно игры. \
+             Паузы «виден курсор» (меню) здесь не действуют — играй так же, как записывал.",
+            332,
+            96,
         );
     }
 
@@ -9516,7 +9644,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         a.invalidate();
                     }
                     // AFK: идёт обратный отсчёт и старт кликов — перерисовываем чаще, чем раз в секунду
-                    if a.tab == TAB_CLICKER && SHARED.running.load(Relaxed) && a.ticks % 2 == 0 {
+                    if a.tab == TAB_CLICKER && (SHARED.running.load(Relaxed) || macrorec::recording() || macrorec::playing()) && a.ticks % 2 == 0 {
                         a.invalidate();
                     }
                     // запись: окно игры закрылось — сохраняем; время записи на кнопке — раз в секунду
@@ -9692,6 +9820,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 } else {
                     clicker::disarm();
+                    macrorec::stop_play();
+                    if macrorec::recording() {
+                        macrorec::stop_record();
+                        let s = macrorec::to_setting();
+                        a.settings.set_x("macro", &s);
+                        a.save();
+                    }
                 }
             }
             a.invalidate();
@@ -9738,6 +9873,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             SHARED.running.store(false, Relaxed);
             SHARED.quit.store(true, Relaxed);
             clicker::keep_awake_off();
+            macrorec::stop_play();
+            if macrorec::recording() {
+                macrorec::stop_record();
+                let s = macrorec::to_setting();
+                a.settings.set_x("macro", &s);
+                a.save();
+            }
             PostQuitMessage(0);
             0
         }
@@ -10241,6 +10383,7 @@ fn main() {
         );
         keyclick::GROUP.store(if a.settings.x("kb_group") == "1" { 1 } else { 0 }, Relaxed);
         keyclick::set(&a.kb);
+        macrorec::from_setting(a.settings.x("macro"));
         a.wg_load();
         a.kb_fill();
         a.refresh_indicator();
