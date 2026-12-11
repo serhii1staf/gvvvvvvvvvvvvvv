@@ -454,10 +454,13 @@ fn worker() {
         }
 
         // ---------- кликаем ли прямо сейчас ----------
+        // макрос — отдельная штука: пока он играет, автокликер (AFK) не мешает — мы его пропускаем
+        let macro_playing = crate::macrorec::playing();
         let button = SHARED.button.load(Relaxed);
         let clicking = running
             && crate::filter::allowed()
             && afk_gate_open()
+            && !macro_playing
             && match trigger {
                 TRIGGER_LMB => {
                     lmb_physically_down()

@@ -32,6 +32,7 @@ mod icons;
 mod share;
 mod disk;
 mod sysinfo;
+mod update;
 mod thumbs;
 mod fpsmeter;
 mod xhair;
@@ -57,6 +58,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use clicker::{SHARED, TRIGGER_HOLD, TRIGGER_LMB, TRIGGER_TOGGLE, WM_APP_PICKED, WM_APP_RMB, WM_APP_STATE, WM_APP_WEAPONS};
+use update::WM_APP_UPDATE;
 use gfx::*;
 
 pub const MAX_INTERVAL: u32 = 600_000;
@@ -277,6 +279,8 @@ const SETBTN: u32 = 670;
 const SET_TAB0: u32 = 671; // 671..=681 — разделы 1..11
 const SET_ALL: u32 = 684;
 const SET_BACK: u32 = 685;
+/// «Обновить» — оранжевая стрелка на «Настройки» и строка на странице «Настройки»
+const SET_UPDATE: u32 = 565;
 const SET_THEME0: u32 = 686; // 686..=687 — светлая / тёмная
 const RMOTION: u32 = 214;
 const RWINOPT: u32 = 215;
@@ -587,6 +591,8 @@ struct App {
     /// перезапуск Roblox: идёт сейчас / ждёт подтверждения (до какого тика) / итог
     restarting: bool,
     restart_armed: u32,
+    /// «Обновить?» ждём второго нажатия (до какого тика)
+    upd_armed: u32,
     /// когда сам перезапустить Roblox после смены его файлов (тик таймера; 0 — не надо)
     auto_rs: u32,
     restart_msg: String,
@@ -1006,6 +1012,18 @@ impl App {
     /// «Настройки» — слева от темы
     fn setbtn_rect(&self) -> RECT {
         self.r(self.lw - WBTN_W * 3 - 14 - 70 - 10 - 104 - 8 - 116, 6, 116, 28)
+    }
+    /// оранжевая стрелка «обновление есть» — на правом верхнем углу кнопки «Настройки»
+    fn upd_badge_rect(&self) -> RECT {
+        let g = self.setbtn_rect();
+        let r = self.s(11);
+        let cx = g.right - self.s(2);
+        let cy = g.top + self.s(1);
+        rect(cx - r, cy - r, cx + r, cy + r)
+    }
+    /// кнопка «Обновить до vX» на странице «Настройки»
+    fn upd_btn_rect(&self) -> RECT {
+        self.r(self.cl(), 574, 320, 38)
     }
     // страница «Настройки»
     fn set_tab_rect(&self, i: usize) -> RECT {
@@ -1487,6 +1505,9 @@ impl App {
                 for i in 0..2 {
                     v.push((SET_THEME0 + i as u32, self.set_theme_rect(i)));
                 }
+                if update::available().is_some() {
+                    v.push((SET_UPDATE, self.upd_btn_rect()));
+                }
             }
             TAB_REC if self.rec_view == 2 => {
                 v.push((SH_BACK, self.ed_back_rect()));
@@ -1801,6 +1822,9 @@ impl App {
         v.push((STAMP, self.stamp_rect()));
         v.push((SIDETAB, self.side_collapse_rect()));
         v.push((THEME, self.theme_rect()));
+        if update::available().is_some() {
+            v.push((SET_UPDATE, self.upd_badge_rect()));
+        }
         v.push((SETBTN, self.setbtn_rect()));
         for i in 0..3 {
             v.push((WBTN0 + i as u32, self.wbtn_rect(i)));
@@ -2348,6 +2372,19 @@ impl App {
             THEME => {
                 self.settings.dark = !self.settings.dark;
                 self.apply_theme();
+            }
+            SET_UPDATE => {
+                if update::downloading() {
+                    return; // качается — второе нажатие ничего не даёт
+                }
+                if self.ticks < self.upd_armed {
+                    self.upd_armed = 0;
+                    update::start_apply(self.hwnd as isize);
+                } else {
+                    self.upd_armed = self.ticks + 50; // 5 секунд на «Точно?»
+                }
+                self.invalidate();
+                return;
             }
             SETBTN | SET_BACK => {
                 if self.tab == TAB_SET {
@@ -5696,6 +5733,9 @@ impl App {
             } else if SHARED.trigger.load(Relaxed) != TRIGGER_TOGGLE {
                 (RED, "Включено, но режим не для AFK.".to_string(),
                  "Нажми «Вкл / выкл» в жёлтой полосе ниже.".to_string())
+            } else if crate::macrorec::playing() {
+                (rgb(217, 119, 6), "Макрос играет — автокликер ждёт.".to_string(),
+                 "Клики пойдут сами, когда остановишь макрос (F10). F6 — стоп всем.".to_string())
             } else if matches!(&why, Some(filter::Why::Ours)) {
                 (RED, "Пауза: активно окно самого автокликера.".to_string(),
                  "Сделай активным окно игры — клики пойдут сами. F6 — стоп.".to_string())
@@ -7991,6 +8031,33 @@ impl App {
             INK3(),
             DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
         );
+        self.label(hdc, "ОБНОВЛЕНИЕ", 548);
+        let cur = update::current();
+        if let Some(info) = update::available() {
+            let btn = self.upd_btn_rect();
+            let lbl = if update::downloading() {
+                let (done, total) = update::progress();
+                if total > 0 { format!("Скачиваю… {} %", done.saturating_mul(100) / total.max(1)) } else { "Скачиваю…".to_string() }
+            } else if self.ticks < self.upd_armed {
+                "Точно? Нажми ещё раз".to_string()
+            } else {
+                format!("Обновить до {}", info.version)
+            };
+            self.action_btn(hdc, SET_UPDATE, &btn, &lbl, true);
+            let vr = self.row(618, 22);
+            if let Some(m) = update::msg() {
+                text(hdc, &m, &vr, f.small, rgb(200, 60, 40), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            } else {
+                text(hdc, &format!("Сейчас стоит {cur} — нажми, поставлю сам и перезапущусь."), &vr, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+        } else {
+            let vr = self.row(574, 26);
+            let t = match update::msg() {
+                Some(m) => m,
+                None => format!("Автокликер {cur} — свежая версия. Проверка идёт в фоне."),
+            };
+            text(hdc, &t, &vr, f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
     }
 
     unsafe fn draw_editor(&self, hdc: HDC) {
@@ -9182,6 +9249,15 @@ impl App {
             let tt = rect(sr.left + self.s(32), sr.top, sr.right - self.s(6), sr.bottom);
             text(hdc, "Настройки", &tt, f.body_b, ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
+        // оранжевая стрелка: на GitHub вышла версия посвежее — нажми, поставлю сама
+        if update::available().is_some() {
+            let br = self.upd_badge_rect();
+            let bcx = (br.left + br.right) / 2;
+            let bcy = (br.top + br.bottom) / 2;
+            disc(hdc, bcx, bcy, (br.right - br.left) / 2, rgb(217, 119, 6), rgb(160, 84, 0));
+            let ar = rect(br.left, br.top, br.right, br.bottom);
+            text(hdc, "↑", &ar, f.body_b, rgb(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
 
         self.draw_tabs(hdc);
         match self.tab {
@@ -9422,6 +9498,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 a.ed_drag_to(x_of(lp));
                 a.ed_grab = 0;
             }
+            0
+        }
+        WM_APP_UPDATE => {
+            if wp == 1 {
+                // установщик скачан и запущен — тихо ставим и закрываем окно (новая версия откроется сама)
+                a.save();
+                unsafe {
+                    DestroyWindow(a.hwnd);
+                }
+                return 0;
+            }
+            a.invalidate();
             0
         }
         WM_APP_SCAN => {
@@ -10336,6 +10424,7 @@ fn main() {
             boosted: Vec::new(),
             restarting: false,
             restart_armed: 0,
+            upd_armed: 0,
             auto_rs: 0,
             restart_msg: String::new(),
             msg_until: 0,
@@ -10433,6 +10522,7 @@ fn main() {
         }
         rbxinfo::spawn(hwnd as isize);
         ai::init(hwnd as isize);
+        update::start_check_once(); // свежий релиз на GitHub? — покажем стрелку на «Настройки»
         a.reapply_roblox_files();
 
         SHARED.hwnd.store(hwnd as isize, Relaxed);
