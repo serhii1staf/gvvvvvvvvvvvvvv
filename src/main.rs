@@ -68,7 +68,7 @@ const CLASS: &str = "AutoClickerPaperWindow";
 // логические размеры окна (при 100% масштабе). Окно можно растягивать и разворачивать.
 const W0: i32 = 980;
 const H0: i32 = 660;
-const MIN_W: i32 = 900;
+const MIN_W: i32 = 940;
 const MIN_H: i32 = 650;
 const M: i32 = 22;
 /// верхняя полоса (своя, вместо заголовка Windows): игра, тема, ВКЛ/ВЫКЛ, кнопки окна
@@ -1860,10 +1860,9 @@ impl App {
         if cr.right <= 0 || cr.bottom <= 0 {
             return; // свёрнуто
         }
-        // окно больше обычного (развёрнуто на весь экран) — всё крупнее, а не пустые поля; шаг 2 % — плавно
+        // окно растёт — содержимое просто РАСКЛАДЫВАЕТСЯ шире (без «зума» как у картинки): масштаб только DPI
         let dpi = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
-        let z = (cr.right as f32 / dpi / W0 as f32).min(cr.bottom as f32 / dpi / H0 as f32).clamp(1.0, 2.0);
-        let target = dpi * (z * 50.0).floor() / 50.0;
+        let target = dpi;
         let dpi_same = (dpi - self.dpi_seen).abs() < 0.001;
         self.dpi_seen = dpi;
         // развернул / прилепил к краю — крупнеет плавно; тянешь мышкой или окно уменьшается — сразу
@@ -5122,7 +5121,7 @@ impl App {
     /// Текст поверх фото-фона: тёмная тень 1px + светлые буквы — читается на любом участке картинки.
     unsafe fn text_photo(&self, hdc: HDC, s: &str, r: &RECT, font: HFONT, color: u32, flags: u32) {
         let o = self.s(1).max(1);
-        let halo = if dark() { rgb(24, 18, 12) } else { rgb(243, 237, 224) };
+        let halo = if dark() { rgb(44, 33, 26) } else { rgb(251, 246, 237) };
         // подложка в 4 стороны + по диагонали — буквы отделяются от фото
         for (dx, dy) in [(-o, 0), (o, 0), (0, -o), (0, o), (-o, -o), (o, -o), (-o, o), (o, o)] {
             let sh = rect(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
@@ -5221,15 +5220,15 @@ impl App {
     unsafe fn label(&self, hdc: HDC, txt: &str, y: i32) {
         let r = self.row(y, 16);
         let o = self.s(1).max(1);
-        let halo = if dark() { rgb(24, 18, 12) } else { rgb(243, 237, 224) };
+        let halo = if dark() { rgb(44, 33, 26) } else { rgb(251, 246, 237) };
         for (dx, dy) in [(-o, 0), (o, 0), (0, -o), (0, o)] {
             let sh = rect(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
             text_ex(hdc, txt, &sh, self.fonts.label, halo, DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
         }
         text_ex(hdc, txt, &r, self.fonts.label, INK2(), DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
-        // точечная линия до правого края
+        // волосяная линия до правого края
         let tw = text_width(hdc, txt, self.fonts.label) + txt.chars().count() as i32 * self.s(2).max(1);
-        hline_dotted(hdc, r.left + tw + self.s(8), r.right, (r.top + r.bottom) / 2 + self.s(1), LINE(), self.s(3));
+        fill(hdc, &rect(r.left + tw + self.s(10), (r.top + r.bottom) / 2, r.right, (r.top + r.bottom) / 2 + 1), LINE());
     }
 
     unsafe fn option(&self, hdc: HDC, id: u32, r: &RECT, txt: &str, selected: bool, f: HFONT) {
@@ -5391,6 +5390,9 @@ impl App {
     unsafe fn draw_tabs(&self, hdc: HDC) {
         let f = &self.fonts;
         let compact = self.side_compact;
+        // плавающая панель: одна тёплая карточка, на ней все разделы
+        let panel = rect(self.s(6), self.s(HEADER + 2), self.s(self.sb() - 6), self.s(self.lh - 44));
+        card(hdc, &panel, CARD(), LINE(), 1);
         for (i, (name, cap)) in TAB_NAMES.iter().enumerate() {
             if self.tab_hidden(i) {
                 continue;
@@ -5411,7 +5413,11 @@ impl App {
             let (icx, icy, isize_) = if compact {
                 ((r.left + r.right) / 2, (r.top + r.bottom) / 2, self.s(17))
             } else {
-                (r.left + self.s(18), (r.top + r.bottom) / 2, self.s(17))
+                let cy0 = (r.top + r.bottom) / 2;
+                let tile = rect(r.left + self.s(5), cy0 - self.s(11), r.left + self.s(27), cy0 + self.s(11));
+                let ib = if sel { SEL_HOVER() } else { CARD_OFF() };
+                card(hdc, &tile, ib, ib, 0);
+                (r.left + self.s(16), (r.top + r.bottom) / 2, self.s(15))
             };
             if let Some(name) = icons::tab_name(i) {
                 self.icon_reqs.borrow_mut().push((icx, icy, name, sel, isize_));
@@ -9156,12 +9162,33 @@ impl App {
         let trig = SHARED.trigger.load(Relaxed);
         let lmb = trig == TRIGGER_LMB;
 
-        // ----- шапка (картон) = заголовок окна: игра, тема, ВКЛ/ВЫКЛ, кнопки окна -----
+        // ----- шапка (прозрачная поверх тёплого фона) = заголовок окна -----
+        // фирменный знак: янтарное солнце
+        {
+            let (mx, my) = (self.s(M + 9), self.s(HEADER / 2));
+            let r0 = self.s(6);
+            disc(hdc, mx, my, r0, AMBER, AMBER);
+            let pen = CreatePen(PS_SOLID, self.s(1).max(1), AMBER);
+            let op = SelectObject(hdc, pen);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4 + 0.4;
+                let (s0, s1) = ((r0 + self.s(3)) as f32, (r0 + self.s(7)) as f32);
+                let (x0, y0) = ((mx as f32 + a.cos() * s0) as i32, (my as f32 + a.sin() * s0) as i32);
+                let (x1, y1) = ((mx as f32 + a.cos() * s1) as i32, (my as f32 + a.sin() * s1) as i32);
+                MoveToEx(hdc, x0, y0, null_mut());
+                LineTo(hdc, x1, y1);
+            }
+            SelectObject(hdc, op);
+            DeleteObject(pen);
+        }
+        text(hdc, "АВТОКЛИКЕР", &rect(self.s(M + 24), 0, self.s(M + 160), self.s(HEADER - 4)), f.label, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let status_x = self.s(M + 170);
         if self.game.name.is_empty() {
-            self.text_photo(hdc, "игра не запущена", &self.r(M, 0, 420, HEADER - 4), f.sub, KRAFT_SUB(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            disc(hdc, status_x + self.s(5), self.s(HEADER / 2 - 2), self.s(4), INK3(), INK3());
+            self.text_photo(hdc, "игра не запущена", &rect(status_x + self.s(16), 0, self.theme_rect().left - self.s(12), self.s(HEADER - 4)), f.sub, INK2(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         } else {
             // индикатор запущенной игры
-            disc(hdc, self.s(M + 6), self.s(HEADER / 2 - 2), self.s(5), GREEN, rgb(25, 80, 40));
+            disc(hdc, status_x + self.s(5), self.s(HEADER / 2 - 2), self.s(4), GREEN, rgb(25, 80, 40));
             let gname = if self.game.is_roblox() && self.rbx.in_game && !self.rbx.game_name.is_empty() {
                 format!("запущена игра: Roblox · {}", self.rbx.game_name)
             } else {
@@ -9171,9 +9198,9 @@ impl App {
             self.text_photo(
                 hdc,
                 &gname,
-                &rect(self.s(M + 16), 0, right, self.s(HEADER - 4)),
+                &rect(status_x + self.s(16), 0, right, self.s(HEADER - 4)),
                 f.sub,
-                KRAFT_INK(),
+                INK(),
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
             );
         }
@@ -9182,9 +9209,9 @@ impl App {
             let br = self.wbtn_rect(i);
             let hov = self.hover == WBTN0 + i as u32;
             if hov {
-                fill(hdc, &br, if i == 2 { rgb(196, 43, 28) } else { rgb(226, 208, 170) });
+                fill(hdc, &br, if i == 2 { rgb(190, 74, 47) } else { CARD_HOVER() });
             }
-            let fg = if hov && i == 2 { rgb(255, 255, 255) } else { KRAFT_INK() };
+            let fg = if hov && i == 2 { rgb(255, 255, 255) } else { INK() };
             let (cx, cy) = ((br.left + br.right) / 2, (br.top + br.bottom) / 2);
             let k = self.s(5);
             let t = self.s(1).max(1);
@@ -9193,7 +9220,7 @@ impl App {
                 1 => {
                     if IsZoomed(self.hwnd) != 0 {
                         frame(hdc, &rect(cx - k + self.s(2), cy - k, cx + k, cy + k - self.s(2)), fg, t);
-                        fill(hdc, &rect(cx - k, cy - k + self.s(2), cx + k - self.s(2), cy + k), if hov { rgb(226, 208, 170) } else { let (kr, kg, kb) = kraft(); rgb(kr, kg, kb) });
+                        fill(hdc, &rect(cx - k, cy - k + self.s(2), cx + k - self.s(2), cy + k), if hov { CARD_HOVER() } else { CARD() });
                         frame(hdc, &rect(cx - k, cy - k + self.s(2), cx + k - self.s(2), cy + k), fg, t);
                     } else {
                         frame(hdc, &rect(cx - k, cy - k, cx + k, cy + k), fg, t);
@@ -9207,19 +9234,35 @@ impl App {
                 }
             }
         }
+        // штамп — это и кнопка вкл/выкл (большой пилл справа в шапке)
         let st = self.stamp_rect();
-        let sc = if on { RED } else { GREEN };
-        // штамп — это и кнопка вкл/выкл (большую кнопку слева внизу убрали)
-        if self.hover == STAMP {
-            card(hdc, &st, if on { RED } else { GREEN }, sc, 0);
-        }
-        let sc = if self.hover == STAMP { rgb(255, 255, 255) } else { sc };
-        frame(hdc, &st, sc, self.s(2).max(2));
-        let inner = rect(st.left + self.s(4), st.top + self.s(4), st.right - self.s(4), st.bottom - self.s(4));
-        frame(hdc, &inner, sc, 1);
-        text_caps(hdc, if on { "ВКЛ" } else { "ВЫКЛ" }, &st, f.stamp, sc, self.s(2));
+        let hov = self.hover == STAMP;
+        let (fill_c, edge, txt_c) = if on {
+            if hov { (RED_HOVER, RED_HOVER, rgb(255, 252, 246)) } else { (RED, RED_HOVER, rgb(255, 252, 246)) }
+        } else if hov {
+            (CARD_HOVER(), GREEN, GREEN)
+        } else {
+            (CARD(), GREEN, GREEN)
+        };
+        card(hdc, &st, fill_c, edge, self.s(2));
+        text_caps(hdc, if on { "ВКЛ" } else { "ВЫКЛ" }, &st, f.stamp, txt_c, self.s(2));
         if on {
-            self.glow(&st, 10, RED, 0.3);
+            self.glow(&st, 12, RED, 0.4);
+        }
+
+        // тонкая акцентная линия во всю ширину под шапкой (затухает к краям)
+        {
+            let y = self.s(HEADER - 2);
+            let steps = 24;
+            let seg = cw / steps;
+            for i in 0..steps {
+                let t = (i as f32 + 0.5) / steps as f32; // 0..1 от левого к правому
+                let k = (1.0 - (t - 0.5).abs() * 2.0).powf(1.6); // колокол
+                let (br, bg, bb) = if dark() { (229, 136, 76) } else { (201, 106, 47) };
+                let dim = 0.22 + 0.78 * k;
+                let c = rgb((br as f32 * dim) as u8, (bg as f32 * dim) as u8, (bb as f32 * dim) as u8);
+                fill(hdc, &rect(i * seg, y, (i + 1) * seg + 1, y + 2), c);
+            }
         }
 
         // переключатель темы: луна / солнце
@@ -9305,7 +9348,7 @@ impl App {
 
         // ----- подвал -----
         let ly = self.s(self.lh - 40);
-        hline_dotted(hdc, self.s(M), cw - self.s(M), ly, LINE(), self.s(4).max(3));
+        fill(hdc, &rect(self.s(M), ly, cw - self.s(M), ly + 1), LINE());
         let fy = self.s(self.lh - 36);
         let fh = self.s(26);
         disc(hdc, self.s(M) + self.s(6), fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2());
@@ -9345,7 +9388,7 @@ impl App {
         let sr2 = rect(self.s(M) + self.s(20), fy, cw - self.s(M) - self.s(80), fy + fh);
         text(hdc, &status, &sr2, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         let vr = rect(cw - self.s(M) - self.s(80), fy, cw - self.s(M), fy + fh);
-        self.text_photo(hdc, &format!("v{VERSION}"), &vr, f.small, KRAFT_SUB(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        self.text_photo(hdc, &format!("v{VERSION}"), &vr, f.small, INK2(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 }
 
@@ -10066,12 +10109,15 @@ fn open_url(url: &str) {
     }
 }
 
-/// Windows 11: заголовок окна в цвет картона (светлого или тёмного).
+/// Windows 11: тёмный/светлый заголовок в тон тёплого фона и скруглённые углы рамки.
 unsafe fn set_caption_colors(hwnd: HWND) {
-    let k = kraft();
-    let cap = rgb(k.0, k.1, k.2);
-    let txt = KRAFT_INK();
+    let (kr, kg, kb) = kraft();
+    let cap = rgb(kr, kg, kb);
+    let txt = INK();
     let dark_mode: i32 = dark() as i32;
+    // окно тянется — углы остаются аккуратными (Win11)
+    let round: u32 = 2; // DWMWCP_ROUND
+    DwmSetWindowAttribute(hwnd, 33, &round as *const u32 as _, 4);
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark_mode as *const i32 as _, 4);
     DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR as u32, &cap as *const u32 as _, 4);
     DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR as u32, &txt as *const u32 as _, 4);

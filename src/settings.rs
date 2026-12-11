@@ -94,7 +94,7 @@ pub fn load() -> Settings {
         dvr_off: false,
         dvr_prev: String::new(),
         fix_white: true,
-        dark: false,
+        dark: true,
         xh: crate::xhair::Look { style: 0, color: 0, size: 1, img_ver: 0 },
         xh_img: String::new(),
         smart_live: true,
