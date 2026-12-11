@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, PostMessageW, SetWindowsHookExW, HC_ACTION, MSG, MSLLHOOKSTRUCT,
-    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEWHEEL,
+    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
@@ -192,6 +192,12 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
         let ms = &*(lp as *const MSLLHOOKSTRUCT);
         if ms.dwExtraInfo != MAGIC {
             // «Запись мыши»: нажатия кнопок и их позиции (клики по самому автокликеру не пишем)
+            if crate::macrorec::recording() {
+                if wp as u32 == WM_MOUSEMOVE {
+                    // движение — лёгкая вещь, без pick_kind: путь поверх нашего окна безвреден
+                    crate::macrorec::record_move(ms.pt.x, ms.pt.y);
+                }
+            }
             if crate::macrorec::recording() {
                 let btn = match wp as u32 {
                     WM_LBUTTONDOWN => Some(0u8),
@@ -426,9 +432,12 @@ fn worker() {
                 if play_idx >= n {
                     play_idx = 0;
                     play_next = Instant::now() + Duration::from_millis(crate::macrorec::LOOP_GAP_MS);
+                } else if let Some(ev) = crate::macrorec::event(play_idx) {
+                    // точка пути — не дольше 40 мс за шаг, клики ждут свой паузы как записано
+                    let cap = if ev.kind == 3 { 40 } else { 30_000 };
+                    play_next = Instant::now() + Duration::from_millis(ev.dt.min(cap));
                 } else {
-                    let dt = crate::macrorec::event(play_idx).map(|e| e.dt).unwrap_or(16);
-                    play_next = Instant::now() + Duration::from_millis(dt);
+                    play_next = Instant::now() + Duration::from_millis(16);
                 }
             }
         } else {

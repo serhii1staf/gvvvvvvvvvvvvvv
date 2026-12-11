@@ -56,7 +56,7 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use clicker::{SHARED, TRIGGER_HOLD, TRIGGER_LMB, WM_APP_PICKED, WM_APP_RMB, WM_APP_STATE, WM_APP_WEAPONS};
+use clicker::{SHARED, TRIGGER_HOLD, TRIGGER_LMB, TRIGGER_TOGGLE, WM_APP_PICKED, WM_APP_RMB, WM_APP_STATE, WM_APP_WEAPONS};
 use gfx::*;
 
 pub const MAX_INTERVAL: u32 = 600_000;
@@ -165,6 +165,7 @@ const MAC_VIEW: u32 = 528;
 const MAC_REC: u32 = 529;
 const MAC_PLAY: u32 = 530;
 const MAC_CLR: u32 = 531;
+const AFK_TOGGLE: u32 = 532; // страница AFK: в один клик «Вкл / выкл»
 /// кнопки ряда → действие: «Клавиша» (повтор), ЛКМ, ПКМ
 const KB_ACTS: [u8; 3] = [keyclick::KEY, 0, 1];
 const KB_DEL_END: u32 = KB_DEL0 + keyclick::MAX as u32 - 1;
@@ -1067,11 +1068,17 @@ impl App {
     fn mac_clr_rect(&self) -> RECT {
         self.r(CX, 288, self.cw(), 26)
     }
+    fn afk_trigger_rect(&self) -> RECT {
+        self.r(CX, 188, self.cw(), 34)
+    }
+    fn afk_toggle_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 200, 189, 192, 32)
+    }
     fn afk_delay_rect(&self, i: usize) -> RECT {
-        self.cols(6, i, 220, 34)
+        self.cols(6, i, 262, 34)
     }
     fn afk_screen_rect(&self) -> RECT {
-        self.r(CX, 294, self.cw(), 24)
+        self.r(CX, 334, self.cw(), 24)
     }
     fn kb_back_rect(&self) -> RECT {
         self.r(CX + self.cw() - 170, 88, 170, 28)
@@ -1511,6 +1518,9 @@ impl App {
             }
             TAB_CLICKER if self.click_view == 2 => {
                 v.push((KB_BACK, self.kb_back_rect()));
+                if SHARED.trigger.load(Relaxed) != TRIGGER_TOGGLE {
+                    v.push((AFK_TOGGLE, self.afk_toggle_rect()));
+                }
                 for i in 0..AFK_DELAYS.len() {
                     v.push((AFK_DELAY0 + i as u32, self.afk_delay_rect(i)));
                 }
@@ -2212,6 +2222,9 @@ impl App {
                 if self.afk_run_seen {
                     clicker::keep_awake(on);
                 }
+            }
+            AFK_TOGGLE => {
+                SHARED.trigger.store(TRIGGER_TOGGLE, Relaxed);
             }
             KB_BACK => {
                 self.click_view = 0;
@@ -5673,12 +5686,25 @@ impl App {
         let dim = |v: u32| {
             if v == 0 { "сразу".to_string() } else if v % 60 == 0 { format!("{} мин", v / 60) } else { format!("{v} с") }
         };
-        // живой статус
+        // живой статус (если идёт, но клик не проходит — пишем ПОЧЕМУ)
+        let why = if run && clicker::wait_left_ms() == 0 { Some(filter::check()) } else { None };
         let (dot, l1, l2) = if run {
             let left = clicker::wait_left_ms();
             if left > 0 {
                 (GREEN, format!("Ждём: первый клик через {:.0} с…", (left as f64 / 1000.0).ceil()),
                  "Экран не гаснет. F6 — отменить таймер и выключить.".to_string())
+            } else if SHARED.trigger.load(Relaxed) != TRIGGER_TOGGLE {
+                (RED, "Включено, но режим не для AFK.".to_string(),
+                 "Нажми «Вкл / выкл» в жёлтой полосе ниже.".to_string())
+            } else if matches!(&why, Some(filter::Why::Ours)) {
+                (RED, "Пауза: активно окно самого автокликера.".to_string(),
+                 "Сделай активным окно игры — клики пойдут сами. F6 — стоп.".to_string())
+            } else if let Some(filter::Why::Other(n)) = &why {
+                let txt = if n.is_empty() { "Пауза: «только в игре», а активно другое окно.".to_string() } else { format!("Пауза: «только в игре», а сейчас {n}.") };
+                (RED, txt, "Открой игру или отключи «Только в игре» на вкладке «Где». F6 — стоп.".to_string())
+            } else if matches!(&why, Some(filter::Why::Cursor)) {
+                (RED, "Пауза: виден курсор (открыто меню).".to_string(),
+                 "Сними «Только скрытый курсор» на вкладке «Где» или закрой меню. F6 — стоп.".to_string())
             } else {
                 (GREEN, "AFK идёт: кликает.".to_string(),
                  "Экран не гаснет. F6 — стоп, всё как до включения.".to_string())
@@ -5695,8 +5721,22 @@ impl App {
         let tr2 = rect(sr.left + self.s(30), sr.top + self.s(24), sr.right - self.s(10), sr.bottom - self.s(2));
         text(hdc, &l1, &tr1, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         text(hdc, &l2, &tr2, f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        // строка «Режим» — ловушка №1: в «Держу ЛКМ» уходишь, а кликов нет
+        let trig = SHARED.trigger.load(Relaxed);
+        if trig != TRIGGER_TOGGLE {
+            let warn = rgb(124, 84, 6);
+            let tr = self.afk_trigger_rect();
+            card(hdc, &tr, rgb(255, 243, 210), rgb(217, 160, 40), self.s(2));
+            let trig_name = if trig == TRIGGER_LMB { "Держу ЛКМ" } else { "Держу клавишу" };
+            let t1 = rect(tr.left + self.s(12), tr.top, self.afk_toggle_rect().left - self.s(8), tr.bottom);
+            text(hdc, &format!("Режим «{trig_name}» — AFK так не работает (нужна зажатая кнопка)"), &t1, f.small, warn, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            self.option(hdc, AFK_TOGGLE, &self.afk_toggle_rect(), "Вкл / выкл", false, f.small);
+        } else {
+            let t1 = self.row(190, 28);
+            text(hdc, "✓ Режим «Вкл / выкл» — хорошо для AFK", &t1, f.small, GREEN, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
         // таймер старта
-        self.label(hdc, "НАЧАТЬ ЧЕРЕЗ (ПОСЛЕ F6)", 196);
+        self.label(hdc, "НАЧАТЬ ЧЕРЕЗ (ПОСЛЕ F6)", 240);
         let cur = dsec;
         for (i, v) in AFK_DELAYS.iter().enumerate() {
             let lbl = match v {
@@ -5707,25 +5747,17 @@ impl App {
             self.option(hdc, AFK_DELAY0 + i as u32, &self.afk_delay_rect(i), &lbl, cur == *v, f.body);
         }
         // экран
-        self.label(hdc, "ЭКРАН", 272);
+        self.label(hdc, "ЭКРАН", 314);
         let scr = self.settings.x("afk_screen") != "0";
         self.checkbox(hdc, AFK_SCREEN, &self.afk_screen_rect(), "Не давать экрану гаснуть (и пока ждём первого клика)", scr);
-        let btn = match SHARED.button.load(Relaxed) {
-            1 => "Правая",
-            2 => "Средняя",
-            _ => "Левая",
-        };
-        let trig = match SHARED.trigger.load(Relaxed) {
-            TRIGGER_LMB => "Держу ЛКМ",
-            TRIGGER_HOLD => "Держу клавишу",
-            _ => "Вкл / выкл",
-        };
         let interval = SHARED.interval_ms.load(Relaxed);
         self.note(
             hdc,
-            &format!("Как пользоваться: на вкладке «Кликер» выбери режим «Вкл / выкл» и «Игровые клики» (для Roblox),                      поставь здесь таймер — и уходи. F6 где угодно включает и выключает. Сейчас: кнопка — {btn},                      режим — {trig}, интервал — каждые {interval} мс. В режиме «Держу ЛКМ» экран не гаснет,                      но кликать будет только пока ЛКМ зажата, — для AFK это не нужно."),
-            336,
-            62,
+            &format!("Как пользоваться: режим — «Вкл / выкл» (кнопка выше), «Игровые клики» — для Roblox, таймер — вот здесь, и уходи. \
+                     F6 где угодно включает и выключает; F6 на ноутбуке может быть Fn+F6 — то же самое. Сейчас: интервал — каждые {interval} мс. \
+                     «Только в игре» и «Только скрытый курсор» на вкладке «Где» тоже останавливают клики — если что-то не идёт, красная надпись выше скажет почему."),
+            376,
+            76,
         );
     }
 
@@ -5739,14 +5771,14 @@ impl App {
         let play_on = macrorec::playing();
         let (dot, l1, l2) = if rec_on {
             (RED, "● Записывается…".to_string(),
-             format!("Кликов: {n}. «Остановить запись» сохраняет макрос. F6 тоже останавливает."))
+             format!("Событий: {n}. «Остановить запись» сохраняет макрос. F6 тоже останавливает."))
         } else if play_on {
             (GREEN, format!("▶  Проигрывается по кругу ({n})"),
-             "Курсор прыгает по точкам и кликает. F7 или F6 — стоп.".to_string())
+             "Курсор повторяет путь и жмёт кнопки. F7 или F6 — стоп.".to_string())
         } else if n > 0 {
             let secs = macrorec::total_ms() as f64 / 1000.0;
             let secs = format!("{secs:.1}").replace('.', ",");
-            (GREEN, format!("Макрос готов: {n} клик. · ~{secs} с"),
+            (GREEN, format!("Макрос готов: {n} событий · ~{secs} с"),
              "«Проиграть» или F7 — по кругу, пока не остановишь.".to_string())
         } else {
             (LINE(), "Макрос пуст.".to_string(),
@@ -5778,11 +5810,12 @@ impl App {
         self.note(
             hdc,
             "F7 — старт/стоп проигрывания по кругу. F6 — всё стоп: автокликер, макрос, запись макроса. \
-             Пишутся только нажатия кнопок и их позиции: движения курсора и разрыв дольше 30 с не сохраняются. \
-             Клики по самому автокликеру в макрос не попадают. Координаты фиксированные — не двигай окно игры. \
-             Паузы «виден курсор» (меню) здесь не действуют — играй так же, как записывал.",
+             Пишутся движения курсора и нажатия кнопок — проигрывание идёт плавно, как рукой. \
+             Лимит: до 1500 событий (≈2–4 мин записи), разрыв дольше 30 с сжимается до 30 с. \
+             Координаты фиксированные — окно игры не двигай. Клики по самому автокликеру не пишутся. \
+             Если камера по центру (shift-lock) — курсор всегда в центре, позиционный макрос там бесполезен.",
             332,
-            96,
+            92,
         );
     }
 
