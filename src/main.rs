@@ -161,11 +161,11 @@ const AFK_SCREEN: u32 = 526; // «экран не гаснет»
 const AFK_VIEW: u32 = 527; // карточка на вкладке «Кликер» → страница AFK
 const AFK_DELAYS: [u32; 6] = [0, 5, 10, 30, 60, 300];
 /// страница «Запись мыши»
-const MAC_VIEW: u32 = 528;
-const MAC_REC: u32 = 529;
-const MAC_PLAY: u32 = 530;
-const MAC_CLR: u32 = 531;
-const AFK_TOGGLE: u32 = 532; // страница AFK: в один клик «Вкл / выкл»
+const MAC_VIEW: u32 = 560;
+const MAC_REC: u32 = 561;
+const MAC_PLAY: u32 = 562;
+const MAC_CLR: u32 = 563;
+const AFK_TOGGLE: u32 = 564; // страница AFK: в один клик «Вкл / выкл» (свободен: 560..=569 зарезервированы под эти страницы)
 /// кнопки ряда → действие: «Клавиша» (повтор), ЛКМ, ПКМ
 const KB_ACTS: [u8; 3] = [keyclick::KEY, 0, 1];
 const KB_DEL_END: u32 = KB_DEL0 + keyclick::MAX as u32 - 1;
