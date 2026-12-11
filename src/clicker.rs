@@ -370,7 +370,7 @@ fn worker() {
     let mut held: Option<u8> = None; // какая кнопка мыши сейчас зажата нами
     let mut arm_presses = 0u64; // счётчик нажатий ЛКМ в момент включения
     let mut next = Instant::now();
-    let mut f7_was = false; // для F7 (макрос) — фронт нажатия
+    let mut f10_was = false; // для F10 (макрос) — фронт нажатия
     let mut play_idx = 0usize; // макрос: какой клик сейчас
     let mut play_next = Instant::now(); // макрос: когда следующий
     let mut was_playing = false; // макрос: было ли включено
@@ -401,18 +401,18 @@ fn worker() {
             key_was = down;
         }
 
-        // ---------- макрос: F7 переключает проигрывание по кругу (F6 — общий стоп, через WM_APP_STATE) ----------
+        // ---------- макрос: F10 переключает проигрывание по кругу (F6 — общий стоп, через WM_APP_STATE) ----------
         if !SHARED.capturing.load(Relaxed) {
-            let f7 = key_down(crate::macrorec::MAC_KEY);
-            if f7 != f7_was {
-                f7_was = f7;
-                if f7 {
+            let f10 = key_down(crate::macrorec::MAC_KEY);
+            if f10 != f10_was {
+                f10_was = f10;
+                if f10 {
                     crate::macrorec::toggle_play();
                     notify();
                 }
             }
         } else {
-            f7_was = key_down(crate::macrorec::MAC_KEY);
+            f10_was = key_down(crate::macrorec::MAC_KEY);
         }
         if crate::macrorec::playing() {
             if !was_playing {
