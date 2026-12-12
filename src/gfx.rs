@@ -105,9 +105,16 @@ fn glass_bits() -> Option<(*mut u32, i32, i32, f32)> {
 }
 
 /// Мягкое заполнение скруглённого прямоугольника полупрозрачным цветом прямо в DIB.
-fn rounded_blend(bits: *mut u32, bw: i32, bh: i32, r: &RECT, rad: f32, c: (f32, f32, f32), alpha: f32) {
+/// `r` — полный прямоугольник (форма и скругление считаются по нему), `clip` — видимая область
+/// (GDI-клип, если он задан): пиксели вне него не трогаем — иначе стеклянная заливка
+/// вылезает из области, где GDI обрезал рамку и текст.
+fn rounded_blend(bits: *mut u32, bw: i32, bh: i32, r: &RECT, clip: Option<RECT>, rad: f32, c: (f32, f32, f32), alpha: f32) {
     let (x0, y0) = (r.left.max(0), r.top.max(0));
     let (x1, y1) = (r.right.min(bw), r.bottom.min(bh));
+    let (x0, y0, x1, y1) = match clip {
+        Some(cl) => (x0.max(cl.left), y0.max(cl.top), x1.min(cl.right), y1.min(cl.bottom)),
+        None => (x0, y0, x1, y1),
+    };
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -393,7 +400,14 @@ pub unsafe fn card(hdc: HDC, r: &RECT, fill_c: u32, border: u32, _sh: i32) {
     if let Some((bits, bw, bh, alpha)) = glass_bits() {
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let rad = (w.min(h) as f32 * 0.3).clamp(8.0, 18.0);
-        rounded_blend(bits, bw, bh, r, rad, (((fill_c >> 16) & 0xFF) as f32, ((fill_c >> 8) & 0xFF) as f32, (fill_c & 0xFF) as f32), alpha);
+        // заливка пишет прямо в DIB и не видит GDI-клип — ограничиваем сами по GetClipBox
+        // (0 — ERROR, 1 — NULLREGION: клипа нет; 2/3 — область есть, берём её описанный прямоугольник)
+        let mut cb: RECT = std::mem::zeroed();
+        let reg = GetClipBox(hdc, &mut cb);
+        let clip = if reg <= 1 { None } else { Some(cb) };
+        // COLORREF хранит красный в младшем байте; DIB — 0x00RRGGBB; раскладываем по каналам
+        let c = ((fill_c & 0xFF) as f32, ((fill_c >> 8) & 0xFF) as f32, ((fill_c >> 16) & 0xFF) as f32);
+        rounded_blend(bits, bw, bh, r, clip, rad, c, alpha);
         let crad = rad as i32;
         frame_round(hdc, r, border, 1, crad);
         return;
