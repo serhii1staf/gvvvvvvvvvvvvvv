@@ -97,26 +97,34 @@ impl Px<'_> {
         if r <= 0 {
             return;
         }
-        let x0 = (cx - r * 4).max(0);
-        let x1 = (cx + r * 4).min(self.w);
-        let y0 = (cy - r * 4).max(0);
-        let y1 = (cy + r * 4).min(self.h);
+        // узкая граница пересчёта: дальше свет не виден вовсе
+        let span = (r as f32 * 2.6) as i32;
+        let x0 = (cx - span).max(0);
+        let x1 = (cx + span).min(self.w);
+        let y0 = (cy - span).max(0);
+        let y1 = (cy + span).min(self.h);
         let rf = r as f32;
+        let cut2 = (rf * 2.6) * (rf * 2.6);
         for y in y0..y1 {
             let row = (y * self.w) as usize;
             let dy = y as f32 + 0.5 - cy as f32;
             for x in x0..x1 {
                 let dx = x as f32 + 0.5 - cx as f32;
-                let d = (dx * dx + dy * dy).sqrt();
-                let dr = d / rf;
-                // широкое холодно-фиолетовое гало вокруг (как у фотона удерживаемого света)
-                let halo = (-((dr - 1.1).max(0.0)) * 1.35).exp() * 0.055;
-                // тёплое кольцо аккреции: Гаусс по радиусу r
-                let ring = (-((d - rf) / (rf * 0.09)).powi(2)).exp();
-                let dop = 1.0 + 0.5 * ((-dx).max(0.0) / rf).min(1.0); // левое крыло ярче
-                let warm = ring * 0.11 * dop;
-                let a = halo + warm;
-                if a < 0.004 {
+                let d2 = dx * dx + dy * dy;
+                if d2 > cut2 {
+                    continue;
+                }
+                let d = d2.sqrt();
+                // широкое холодно-фиолетовое гало (рациональный профиль — дешевле exp)
+                let halo = 0.055 / (1.0 + ((d - rf * 1.35) / (rf * 0.85)).powi(2));
+                // тёплое кольцо аккреции: тонкий Гаусс по радиусу r (exp — только рядом с кольцом)
+                let warm = if (d - rf).abs() < rf * 0.33 {
+                    let dop = 1.0 + 0.5 * ((-dx).max(0.0) / rf).min(1.0); // левое крыло ярче
+                    (-((d - rf) / (rf * 0.09)).powi(2)).exp() * 0.11 * dop
+                } else {
+                    0.0
+                };
+                if halo + warm < 0.004 {
                     continue;
                 }
                 let i = row + x as usize;
