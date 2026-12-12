@@ -11102,6 +11102,10 @@ fn main() {
         web::self_test(&args[2]);
         return;
     }
+    if args.len() >= 3 && args[1] == "--webview-test" {
+        webview2::self_test(&args[2]);
+        return;
+    }
     if args.len() >= 4 && args[1] == "--music-test" {
         let r = music::render(music::style_of(&args[2]), 12.0, std::path::Path::new(&args[3]));
         let _ = std::fs::write(format!("{}.txt", args[3]), format!("{r:?}"));

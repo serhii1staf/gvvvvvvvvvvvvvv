@@ -218,6 +218,9 @@ jobs:
           Start-Process target\release\AutoClicker.exe -ArgumentList '--web-test', 'web-test.txt' -Wait
           if (Test-Path web-test.txt) { Write-Host "::notice::Интернет для ИИ: $((Get-Content web-test.txt -Raw).Substring(0, [Math]::Min(1500, (Get-Content web-test.txt -Raw).Length)))" }
           else { Write-Host "::warning::web-тест ничего не записал" }
+          # WebView2: живое веб-превью ответа ИИ (Edge Chromium внутри программы)
+          Start-Process target\release\AutoClicker.exe -ArgumentList '--webview-test', 'webview-test.txt' -Wait
+          if (Test-Path webview-test.txt) { Write-Host "::notice::WebView2: $(Get-Content webview-test.txt -Raw)" } else { Write-Host "::warning::WebView2-тест ничего не записал" }
           # голосовой ввод: синтезируем фразу голосом Windows и распознаём её (Whisper без ключа)
           try {
             Add-Type -AssemblyName System.Speech

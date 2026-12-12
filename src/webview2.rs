@@ -247,3 +247,117 @@ fn create(hwnd: isize, b: [i32; 4]) -> std::result::Result<(), String> {
         Err(e) => Err(e),
     }
 }
+
+/// Доступ к созданному WebView (для самотеста): свежая ссылка с AddRef.
+fn webview_clone() -> Option<ICoreWebView2> {
+    STATE.with(|s| s.borrow().as_ref().map(|w| w.webview.clone()))
+}
+
+/// Проверка в CI: `AutoClicker.exe --webview-test out.txt`.
+/// Создаёт скрытое окно, поднимает WebView2 (окружение → контроллер → навигация на
+/// тестовую HTML-страницу), ждёт NavigationCompleted до 20 с и пишет OK/FAIL в файл.
+pub fn self_test(out_path: &str) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    let done = Arc::new(AtomicBool::new(false));
+
+    let result = (|| -> std::result::Result<String, String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        // скрытое окно-родитель
+        let hinst = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
+        let hinst_i: windows::Win32::Foundation::HINSTANCE = hinst.into();
+        let cls = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: hinst_i,
+            lpszClassName: w!("AutoClickerWebView2Test"),
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassExW(&cls);
+        }
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("AutoClickerWebView2Test"),
+                w!("webview2-test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                480,
+                320,
+                None,
+                None,
+                Some(hinst_i),
+                None,
+            )
+            .map_err(|e| e.to_string())?
+        };
+
+        create(parent.0 as isize, [0, 0, 480, 320])?;
+        let webview = webview_clone().ok_or_else(|| "WebView2 не создался".to_string())?;
+
+        // ждём NavigationCompleted
+        let done2 = done.clone();
+        let handler = NavigationCompletedEventHandler::create(Box::new(move |_sender, _args| {
+            done2.store(true, Ordering::SeqCst);
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe {
+            webview
+                .add_NavigationCompleted(&handler, &mut token)
+                .map_err(|e| e.to_string())?;
+            let html = wide("<!doctype html><html><head><meta charset=\"utf-8\"><title>t</title></head><body><h1>WEBVIEW2-CI-OK</h1></body></html>");
+            webview.NavigateToString(PCWSTR(html.as_ptr())).map_err(|e| e.to_string())?;
+        }
+
+        // цикл сообщений до навигации (или таймаут 20 с)
+        let start = Instant::now();
+        let mut msg = MSG::default();
+        let navigated = loop {
+            if done.load(Ordering::SeqCst) {
+                break true;
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                break false;
+            }
+            unsafe {
+                if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        break false;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+        if !navigated {
+            return Err("NavigationCompleted не пришёл за 20 с".to_string());
+        }
+        Ok(format!("среда + контроллер + навигация ок ({} мс)", start.elapsed().as_millis()))
+    })();
+
+    let line = match &result {
+        Ok(m) => format!("OK {m}"),
+        Err(e) => format!("FAIL {e}"),
+    };
+    let _ = std::fs::write(out_path, &line);
+    if result.is_err() {
+        std::process::exit(1);
+    }
+}
