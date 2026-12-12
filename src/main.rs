@@ -9106,7 +9106,7 @@ impl App {
                 for (i, t) in self.sec_threats.iter().take(SEC_ROWS).enumerate() {
                     let r = self.sec_threat_rect(i);
                     let bg = if t.high {
-                        if dark() { rgb(92, 38, 62) } else { rgb(255, 226, 234) }
+                        if dark() { rgb(96, 49, 35) } else { rgb(252, 235, 223) }
                     } else {
                         CARD()
                     };
