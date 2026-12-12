@@ -2933,17 +2933,17 @@ impl App {
                     Some(t) if looks_github_token(&t) => {
                         self.settings.ai_github = t.trim().to_string();
                         self.save();
-                        ai::push(ai::Role::Note, "✓ GitHub-токен сохранён (только на этом ПК). ИИ сможет читать репозитории, issues и PR.".into());
+                        ai::push(ai::Role::Note, "✓ GitHub-токен сохранён (только на этом ПК). ИИ сможет читать репозитории, issues и PR.");
                     }
                     _ => {
-                        ai::push(ai::Role::Note, "⚠ В буфере не похоже на GitHub-токен. Скопируй его (github.com → Settings → Developer settings → Personal access tokens) и нажми «Вставить токен» ещё раз.".into());
+                        ai::push(ai::Role::Note, "⚠ В буфере не похоже на GitHub-токен. Скопируй его (github.com → Settings → Developer settings → Personal access tokens) и нажми «Вставить токен» ещё раз.");
                     }
                 }
             }
             AI_GHCLEAR => {
                 self.settings.ai_github.clear();
                 self.save();
-                ai::push(ai::Role::Note, "GitHub отключён — ИИ больше не ходит в репозитории.".into());
+                ai::push(ai::Role::Note, "GitHub отключён — ИИ больше не ходит в репозитории.");
             }
             AI_COPY => {
                 if let Some(code) = self.ai_last_code() {
@@ -3797,7 +3797,7 @@ impl App {
             self.settings.ai_github = q.clone();
             self.save();
             SetWindowTextW(self.ai_edit, wide("").as_ptr());
-            ai::push(ai::Role::Note, "✓ GitHub-токен сохранён (только на этом ПК). Теперь ИИ сможет читать репозитории, issues и PR.".into());
+            ai::push(ai::Role::Note, "✓ GitHub-токен сохранён (только на этом ПК). Теперь ИИ сможет читать репозитории, issues и PR.");
             self.invalidate();
             return;
         }
