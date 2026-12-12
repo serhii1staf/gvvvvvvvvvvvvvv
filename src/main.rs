@@ -1019,12 +1019,15 @@ fn assemble_web_doc(blocks: &[(String, String)]) -> Option<String> {
         doc.push_str(&format!("<style>\n{BASE}\n{css}</style>"));
         doc.push_str("</head><body>\n");
         if html.trim().is_empty() {
-            doc.push_str("<div style=\"padding:26px;font-size:13px;opacity:.55\">ИИ выдал только стили/скрипт без разметки. Попроси его добавить HTML — или нажми «Открыть в браузере».</div>");
+            if js.trim().is_empty() {
+                doc.push_str("<div style=\"padding:26px;font-size:13px;opacity:.55\">ИИ выдал только стили — попроси его добавить HTML и скрипт.</div>");
+            }
+            // только скрипт (например Three.js): даём пустую страницу — скрипт сам создаст канвас/сцену
         } else {
             doc.push_str(&html);
         }
         if !js.trim().is_empty() {
-            doc.push_str(&format!("\n<script>\n{js}</script>\n"));
+            doc.push_str(&format!("\n<script>\ntry{{\n{js}\n}}catch(e){{document.body.insertAdjacentHTML('beforeend','<pre style=\"position:fixed;left:8px;bottom:8px;max-width:70%;padding:8px 10px;background:#3a1c1a;color:#f3b8b2;border-radius:8px;font:12px system-ui;white-space:pre-wrap\">'+String(e && e.stack || e)+'</pre>')}}</script>\n"));
         }
         doc.push_str("</body></html>");
         Some(doc)
@@ -1566,11 +1569,44 @@ impl App {
         let t = p.top + r * (ch + g);
         rect(l, t, l + cw, t + ch)
     }
+    /// Превью-область внутри превью-панели при монтаже (левая половина тела).
+    fn ai_prev_live_prev(&self, p: RECT, hh: i32) -> RECT {
+        let ex = self.ai_console_extra();
+        let body = rect(p.left + 2, p.top + hh + 1, p.right - 2, p.bottom - 2 - ex);
+        let avail = body.right - body.left;
+        let pw = (avail * 44 / 100).min(self.s(380)).max(self.s(140));
+        rect(body.left, body.top, body.left + pw, body.bottom - self.s(18))
+    }
+    /// Клетка 4×2 в превью монтажа (те же, что в чате, но относительно области `prev`).
+    fn ai_prev_live_cell(&self, prev: RECT, k: usize) -> RECT {
+        let g = self.s(4);
+        let cw = (prev.right - prev.left - g * 3) / 4;
+        let ch = (prev.bottom - prev.top - g) / 2;
+        let (c, r) = ((k % 4) as i32, (k / 4) as i32);
+        let l = prev.left + c * (cw + g);
+        let t = prev.top + r * (ch + g);
+        rect(l, t, l + cw, t + ch)
+    }
     /// прямоуугольник превью-панели в чистом полноэкранном режиме (справа от чата)
     fn ai_prev_rect(&self) -> RECT {
         let (al, aw) = self.achat();
         let (l, w) = (al + aw + 10, self.cw() - aw - 10);
         self.r(l, 114, w.max(120), 414 + self.ai_dy())
+    }
+    /// Высота полосы консоли под превью (0 — консоль пуста).
+    fn ai_console_extra(&self) -> i32 {
+        if webview2::console_count() > 0 {
+            self.s(20)
+        } else {
+            0
+        }
+    }
+    /// Тело превью — то, что занимает дочернее окно WebView2 (или код с подсветкой).
+    fn ai_prev_body(&self) -> RECT {
+        let p = self.ai_prev_rect();
+        let hh = self.s(46);
+        let ex = self.ai_console_extra();
+        rect(p.left + 2, p.top + hh + 1, p.right - 2, p.bottom - 2 - ex)
     }
     /// тонкая полоса-разделитель между чатом и превью (зона захвата мышкой)
     fn ai_split_rect(&self) -> RECT {
@@ -2315,6 +2351,24 @@ impl App {
         self.apply_scale(sc, false);
     }
 
+    /// Быстрый вариант во время перетаскивания разделителя: только передвигаем поле ввода, без лишних сообщений.
+    unsafe fn place_ai_edit_fast(&self) {
+        if self.ai_edit.is_null() {
+            return;
+        }
+        let ir = self.ai_input_rect();
+        let eh = self.s(24);
+        SetWindowPos(
+            self.ai_edit,
+            null_mut(),
+            ir.left + self.s(12),
+            ir.top + (ir.bottom - ir.top - eh) / 2,
+            (ir.right - ir.left - self.s(24)).max(10),
+            eh,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+
     unsafe fn place_edit(&self) {
         let f = self.field_rect();
         let h = self.s(32);
@@ -2368,7 +2422,7 @@ impl App {
             );
             SendMessageW(self.ai_edit, WM_SETFONT, self.fonts.body as usize, 1);
             // серая подсказка в пустом поле (EM_SETCUEBANNER)
-            let hint = wide("Спроси что угодно — текстом или голосом (микрофон справа)");
+            let hint = wide("Спроси что угодно…");
             SendMessageW(self.ai_edit, 0x1501, 1, hint.as_ptr() as isize);
             ShowWindow(self.ai_edit, if self.tab == TAB_AI && self.ai_view == 0 { SW_SHOW } else { SW_HIDE });
         }
@@ -4115,6 +4169,22 @@ impl App {
         if !tips.is_empty() {
             c += &format!("\nПодсказки программы: {}", tips.join(" | "));
         }
+        // что видит пользователь справа (живое превью) и что оно напечатало в консоль — ИИ об этом не знает без нас
+        let console: Vec<String> = webview2::console_lines();
+        if self.ai_full {
+            if webview2::active_visible() {
+                c += "\nЖивое превью: справа открыта страница с последним веб-кодом (WebView2) — кнопки и анимации живые.";
+            } else if webview2::last_error().is_some() {
+                c += "\nЖивое превью недоступно (WebView2 не запустился) — пиши код аккуратно, он будет показан как текст.";
+            } else {
+                c += "\nЖивое превью: справа открыто превью последнего веб-кода (если оно веб). 3D — через Three.js с CDN, оно тоже откроется там.";
+            }
+            if !console.is_empty() {
+                let tail = console.iter().rev().take(3).cloned().collect::<Vec<_>>();
+                let tail = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
+                c += &format!("\nОшибки консоли в превью (последние): {tail}");
+            }
+        }
         c
     }
 
@@ -5794,8 +5864,31 @@ impl App {
             self.draw_tex_images(px);
         }
         if self.tab == TAB_AI && self.ai_view == 0 {
+            if self.side_hidden() {
+                if let Some(lv) = montage::LIVE.lock().ok().and_then(|g| g.clone()) {
+                    let p = self.ai_prev_rect();
+                    let hh = self.s(46);
+                    let prev = self.ai_prev_live_prev(p, hh);
+                    if !lv.sheet.is_empty() {
+                        let ins = self.s(2);
+                        for (k, (img, _)) in lv.sheet.iter().enumerate().take(8) {
+                            let c = self.ai_prev_live_cell(prev, k);
+                            let c = rect(c.left, c.top, c.right, c.bottom - self.s(16));
+                            let im = img.fit(c.right - c.left - ins * 2, c.bottom - c.top - ins * 2);
+                            if im.w > 0 {
+                                px.image(&im, (c.left + c.right - im.w) / 2, (c.top + c.bottom - im.h) / 2, false);
+                            }
+                        }
+                    } else if let Some(img) = &lv.frame {
+                        let im = img.fit(prev.right - prev.left, prev.bottom - prev.top);
+                        if im.w > 0 {
+                            px.image(&im, (prev.left + prev.right - im.w) / 2, (prev.top + prev.bottom - im.h) / 2, false);
+                        }
+                    }
+                }
+            }
             if let Some(lv) = montage::LIVE.lock().ok().and_then(|g| g.clone()) {
-                if !lv.sheet.is_empty() {
+                if !lv.sheet.is_empty() && !self.side_hidden() {
                     let ins = self.s(2);
                     for (k, (img, _)) in lv.sheet.iter().enumerate().take(8) {
                         let c = self.ai_live_cell(k);
@@ -5807,10 +5900,12 @@ impl App {
                         }
                     }
                 } else if let Some(img) = &lv.frame {
-                    let pb = self.ai_live_prev();
-                    let im = img.fit(pb.right - pb.left, pb.bottom - pb.top);
-                    if im.w > 0 {
-                        px.image(&im, (pb.left + pb.right - im.w) / 2, (pb.top + pb.bottom - im.h) / 2, false);
+                    if !self.side_hidden() {
+                        let pb = self.ai_live_prev();
+                        let im = img.fit(pb.right - pb.left, pb.bottom - pb.top);
+                        if im.w > 0 {
+                            px.image(&im, (pb.left + pb.right - im.w) / 2, (pb.top + pb.bottom - im.h) / 2, false);
+                        }
                     }
                 }
             }
@@ -8871,7 +8966,11 @@ impl App {
         let cr = self.ai_chat_rect();
         card(hdc, &cr, CARD(), INK3(), self.s(2));
         // панель ИИ-монтажа: что программа и ИИ делают прямо сейчас
-        let live = montage::LIVE.lock().ok().and_then(|g| g.clone());
+        let live = if self.side_hidden() {
+            None // в чистом полноэкранном режиме монтаж живёт в правом превью (draw_live_preview)
+        } else {
+            montage::LIVE.lock().ok().and_then(|g| g.clone())
+        };
         let ct = match &live {
             Some(lv) => self.draw_live(hdc, lv),
             None => cr.top,
@@ -9068,7 +9167,32 @@ impl App {
                                 _ => {
                                     let ir = rect(r.left + ip + self.s(1), yy + self.s(2), r.left + ip + self.s(1) + iw, yy + self.s(2) + self.s(74));
                                     card(hdc, &ir, CARD_OFF(), LINE(), 0);
-                                    text(hdc, "Загружаю картинку…", &ir, f.small, INK3(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                                    // живая строка состояния: сколько уже скачалось и как быстро
+                                    let line = match preview::progress(url) {
+                                        Some((got, total, sec)) => {
+                                            let mb = |b: u64| b as f32 / 1_048_576.0;
+                                            if total > 0 {
+                                                let pct = got as f32 / total as f32 * 100.0;
+                                                format!("Загружаю… {:.0}% ({:.1} из {:.1} МБ · {} с)", pct, mb(got), mb(total), sec)
+                                            } else if got > 0 {
+                                                format!("Загружаю… получено {:.1} МБ ({} с)", mb(got), sec)
+                                            } else {
+                                                format!("Загружаю картинку… ({} с)", sec)
+                                            }
+                                        }
+                                        None => "Скачиваю картинку…".to_string(),
+                                    };
+                                    text(hdc, &line, &rect(ir.left, ir.top, ir.right, ir.bottom - self.s(14)), f.small, INK3(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                                    // тонкая полоса хода: проценты, если сервер сказал размер
+                                    let bw2 = ir.right - ir.left - self.s(24);
+                                    let bx = ir.left + self.s(12);
+                                    let by = ir.bottom - self.s(16);
+                                    fill(hdc, &rect(bx, by, bx + bw2, by + self.s(4)), LINE());
+                                    let frac = preview::progress_fraction(url).unwrap_or_else(|| {
+                                        let t = (self.ticks % 40) as f32 / 40.0;
+                                        (t * std::f32::consts::PI).sin().abs() * 0.35 + 0.05
+                                    });
+                                    fill(hdc, &rect(bx, by, bx + (bw2 as f32 * frac) as i32, by + self.s(4)), ai_accent());
                                     yy += self.s(2) + self.s(74) + self.s(4);
                                 }
                             }
@@ -9193,11 +9317,24 @@ impl App {
         }
         card(hdc, &p, CARD(), LINE(), self.s(1));
         let hh = self.s(46);
-        fill(hdc, &rect(p.left + 1, p.top + 1, p.right - 1, p.top + self.s(3)), ai_accent());
         let cy = p.top + hh / 2;
         disc(hdc, p.left + self.s(19), cy, self.s(5), ai_accent(), ai_accent());
         let lbl = rect(p.left + self.s(32), p.top, p.left + self.s(32) + self.s(62), p.top + hh);
         text(hdc, "ПРЕВЬЮ", &lbl, f.label, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        // идёт монтаж: живая панель «что сейчас делает ИИ» — прямо вместо превью кода
+        let live = montage::LIVE.lock().ok().and_then(|g| g.clone());
+        if let Some(lv) = &live {
+            let chip_l = p.left + self.s(96);
+            let t = "ИИ-МОНТАЖ";
+            let lw = text_width(hdc, t, f.label);
+            let lr = rect(chip_l, cy - self.s(10), chip_l + lw + self.s(14), cy + self.s(10));
+            card(hdc, &lr, CARD_HOVER(), LINE(), 0);
+            text(hdc, t, &lr, f.label, ai_accent_soft(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            self.draw_live_preview(hdc, lv, p, hh);
+            self.draw_console_strip(hdc, p);
+            self.draw_preview_split(hdc);
+            return;
+        }
         let data = self.ai_last_code_full();
         match &data {
             Some((lang, code)) => {
@@ -9222,7 +9359,7 @@ impl App {
                     // тело панели закрывает дочернее окно WebView2 — код с подсветкой не нужен
                     self.ai_code_max.set(0);
                 } else {
-                    let body = rect(p.left + 2, p.top + hh + 1, p.right - 2, p.bottom - 2);
+                    let body = self.ai_prev_body();
                     let line_h = self.text_h(hdc, "Ag", f.code, self.s(200)) + self.s(3);
                     let total_h = code.lines().count() as i32 * line_h + self.s(18);
                     let area_h = body.bottom - body.top;
@@ -9272,7 +9409,37 @@ impl App {
                 text(hdc, "Здесь появится живое превью того, что напишет ИИ: код с подсветкой, а веб-страницы — одной кнопкой «Открыть в браузере». Разделитель тянется мышкой.", &hint, f.small, INK3(), DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
             }
         }
-        // разделитель: линия во всю высоту + «захват» при наведении/перетаскивании
+        self.draw_preview_split(hdc);
+        self.draw_console_strip(hdc, p);
+    }
+
+    /// Тонкая полоса консоли под превью: ошибки страницы, чтобы и пользователь, и ИИ видели поломку.
+    unsafe fn draw_console_strip(&self, hdc: HDC, p: RECT) {
+        let lines = webview2::console_lines();
+        if lines.is_empty() {
+            return;
+        }
+        let f = &self.fonts;
+        let body = self.ai_prev_body();
+        let strip = rect(p.left + 2, body.bottom, p.right - 2, p.bottom - 2);
+        let warn = lines.iter().filter(|l| l.starts_with("warn:")).count();
+        let errs = lines.len() - warn;
+        let fill_c = if errs > 0 { rgb(58, 28, 26) } else { rgb(52, 42, 20) };
+        fill(hdc, &strip, fill_c);
+        let last = lines.last().cloned().unwrap_or_default();
+        let msg = last.split_once(':').map(|(_, m)| m.trim().to_string()).unwrap_or(last);
+        let dot = if errs > 0 { rgb(240, 110, 95) } else { rgb(235, 190, 110) };
+        let cy = (strip.top + strip.bottom) / 2;
+        disc(hdc, strip.left + self.s(12), cy, self.s(3), dot, dot);
+        let cnt = lines.len();
+        let extra = if cnt > 1 { format!("  + ещё {}", cnt - 1) } else { String::new() };
+        let t = format!("{msg}{extra}");
+        let tx = strip.left + self.s(21);
+        text(hdc, &t, &rect(tx, strip.top, strip.right - self.s(4), strip.bottom), f.small, rgb(243, 220, 214), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    /// Разделитель чат|превью: линия во всю высоту + «захват» при наведении/перетаскивании.
+    unsafe fn draw_preview_split(&self, hdc: HDC) {
         let sp = self.ai_split_rect();
         let hov = self.hover == AI_SPLIT || self.ai_split_drag;
         let cx = (sp.left + sp.right) / 2;
@@ -9565,6 +9732,172 @@ impl App {
         let y = b.bottom + s(6);
         hline_dotted(hdc, b.left, b.right, y, LINE(), s(3));
         y + s(2)
+    }
+
+    /// Превью при монтаже: всё, что делает ИИ, прямо в правой панели.
+    unsafe fn draw_live_preview(&self, hdc: HDC, lv: &montage::Live, p: RECT, hh: i32) {
+        let f = &self.fonts;
+        let s = |v: i32| self.s(v);
+        let kc = |k: u8| match k {
+            montage::MK_KILL => RED,
+            montage::MK_DEATH => rgb(150, 150, 160),
+            montage::MK_WIN => GREEN,
+            montage::MK_FIGHT => AMBER,
+            montage::MK_HUD => rgb(240, 120, 30),
+            9 => rgb(84, 78, 70),
+            _ => rgb(230, 226, 214),
+        };
+        const SHOT: u32 = rgb(236, 230, 216);
+        const LOOK: u32 = rgb(96, 168, 232);
+
+        let ex = self.ai_console_extra();
+        let body = rect(p.left + 2, p.top + hh + 1, p.right - 2, p.bottom - 2 - ex);
+        fill(hdc, &body, rgb(20, 18, 16));
+
+        // слева — кадр(ы), которые ИИ смотрит прямо сейчас
+        let pb = self.ai_prev_live_prev(p, hh);
+        if !lv.sheet.is_empty() {
+            for (k, (_, kind)) in lv.sheet.iter().enumerate().take(8) {
+                let c = self.ai_prev_live_cell(pb, k);
+                fill(hdc, &c, rgb(34, 31, 27));
+                let strip = rect(c.left, c.bottom - s(16), c.right, c.bottom);
+                fill(hdc, &strip, if *kind == 0 { rgb(64, 58, 50) } else { kc(*kind) });
+                let note = lv.sheet_notes.get(k).cloned().unwrap_or_default();
+                let word = if *kind == 0 {
+                    "думает…".to_string()
+                } else {
+                    note.split(':').next().unwrap_or("").trim().to_string()
+                };
+                let light = matches!(*kind, 0 | 9 | montage::MK_KILL | montage::MK_HUD);
+                let tc = if light { rgb(250, 246, 238) } else { rgb(26, 22, 18) };
+                text(hdc, &word, &rect(strip.left + s(2), strip.top, strip.right - s(2), strip.bottom), f.small, tc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+        } else if lv.frame.is_none() {
+            let t = if lv.done { "" } else { "кадры появятся здесь" };
+            text(hdc, t, &pb, f.small, rgb(170, 160, 140), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        let cap = if lv.done {
+            ""
+        } else if !lv.sheet.is_empty() {
+            "кадры, которые ИИ смотрит сейчас"
+        } else if lv.frame.is_some() {
+            "кадр, который сейчас смотрит программа"
+        } else {
+            ""
+        };
+        text(hdc, cap, &rect(pb.left, pb.bottom + s(3), pb.right, pb.bottom + s(17)), f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // справа — этап, модель, прогресс по записи
+        let rx = pb.right + s(14);
+        let rr = body.right - s(12);
+        let mut y = body.top + s(4);
+        let sc = if lv.stage.starts_with('✓') {
+            GREEN
+        } else if lv.stage.starts_with('⚠') {
+            RED
+        } else {
+            rgb(245, 240, 230)
+        };
+        let el = lv.started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        let et = if lv.done || lv.started.is_none() { String::new() } else { format!("идёт {}:{:02}", el / 60, el % 60) };
+        let ew = if et.is_empty() { 0 } else { text_width(hdc, &et, f.small) + s(8) };
+        text(hdc, &lv.stage, &rect(rx, y, rr - ew, y + s(22)), f.body_b, sc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(hdc, &et, &rect(rr - ew, y, rr, y + s(22)), f.small, rgb(170, 160, 140), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        y += s(26);
+        // к какой модели ИИ стучится прямо сейчас
+        let short = |m: &str| -> String {
+            let last = m.rsplit('/').next().unwrap_or(m);
+            let m = if last == "free" || last.len() < 4 { m } else { last };
+            m.trim_end_matches(":free").trim_end_matches("-Instruct").to_string()
+        };
+        let calls: Vec<ai::Call> = ai::CALLS.lock().map(|c| c.clone()).unwrap_or_default();
+        if let Some(c) = calls.last() {
+            let (dot, line) = match c.state {
+                0 => (AMBER, format!("Спрашиваю {} — жду ответ {} с", short(&c.model), c.t0.elapsed().as_secs())),
+                1 => (GREEN, format!("Ответила {} за {:.1} с", short(&c.model), c.secs).replace('.', ",")),
+                _ => (RED, format!("{} не ответила — пробую другую", short(&c.model))),
+            };
+            let q = s(8);
+            let my = y + s(6);
+            fill(hdc, &rect(rx, my, rx + q, my + q), dot);
+            text(hdc, &line, &rect(rx + q + s(6), y, rr, y + s(20)), f.small, rgb(210, 204, 192), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += s(20);
+        } else {
+            let t = if lv.done { "" } else { "ИИ ещё не спрашивал — программа сама смотрит запись" };
+            text(hdc, t, &rect(rx, y, rr, y + s(18)), f.small, rgb(170, 160, 140), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += s(22);
+        }
+        // что происходит / что решил ИИ
+        text(hdc, &lv.detail, &rect(rx, y, rr, y + s(56)), f.small, rgb(214, 209, 198), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+        y += s(58);
+        // тонкая полоса прогресса по записи
+        let pw = rr - rx;
+        fill(hdc, &rect(rx, y, rr, y + s(5)), rgb(64, 58, 50));
+        fill(hdc, &rect(rx, y, rx + (pw as f32 * lv.progress.clamp(0.0, 1.0)) as i32, y + s(5)), GREEN);
+        y += s(12);
+        // лента всей записи: активность, план, выстрелы, «ИИ смотрит», надписи, смерть, бой
+        let ty = y;
+        let tb = (body.bottom - s(30)).min(y + s(46));
+        if tb - ty > s(14) {
+            fill(hdc, &rect(rx, ty, rr, tb), rgb(28, 25, 22));
+            if lv.total > 0.0 {
+                let xof = |t: f64| rx + ((t / lv.total).clamp(0.0, 1.0) * (pw - 1) as f64) as i32;
+                let h = tb - ty - s(4);
+                for (t, v) in &lv.activity {
+                    let x = xof(*t);
+                    let bh = (h * (*v as i32).min(10) / 10).max(1);
+                    fill(hdc, &rect(x, tb - bh, x + 1, tb), rgb(120, 112, 100));
+                }
+                for (a, z) in &lv.plan {
+                    fill(hdc, &rect(xof(*a), tb - s(5), xof(*z).max(xof(*a) + 2), tb), GREEN);
+                }
+                for t in &lv.shots {
+                    let x = xof(*t);
+                    fill(hdc, &rect(x, ty, x + s(2).max(2), ty + s(9)), SHOT);
+                }
+                for (t, k) in &lv.marks {
+                    let x = xof(*t);
+                    fill(hdc, &rect(x, ty + s(7), x + s(2), tb), kc(*k));
+                }
+                for t in &lv.look {
+                    let x = xof(*t);
+                    fill(hdc, &rect(x - 1, ty, x + 2, ty + s(4)), LOOK);
+                    fill(hdc, &rect(x - 1, tb - s(4), x + 2, tb), LOOK);
+                }
+            }
+        }
+        // снизу во всю ширину: что нашлось / что вошло в ролик
+        let fy = body.bottom - s(20);
+        hline_dotted(hdc, body.left, body.right, fy - s(2), rgb(58, 52, 44), s(3));
+        if !lv.found.is_empty() {
+            let head = if lv.plan.is_empty() { "Нашёл:" } else { "В ролике:" };
+            let hw = text_width(hdc, head, f.label) + s(8);
+            text(hdc, head, &rect(body.left + s(10), fy, body.left + s(10) + hw, body.bottom - s(2)), f.label, rgb(245, 240, 230), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            let mut x = body.left + s(10) + hw;
+            for (k, (t, kind, what)) in lv.found.iter().enumerate() {
+                let label = if lv.plan.is_empty() {
+                    let ts = t.max(0.0) as u64;
+                    format!("{}:{:02} {}", ts / 60, ts % 60, what)
+                } else {
+                    format!("{}) {}", k + 1, what)
+                };
+                let label: String = label.chars().take(34).collect();
+                let w = text_width(hdc, &label, f.small) + s(14);
+                if x + w > body.right {
+                    let more = format!("и ещё {}", lv.found.len() - k);
+                    text(hdc, &more, &rect(x, fy, body.right - s(6), body.bottom - s(2)), f.small, rgb(170, 160, 140), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    break;
+                }
+                let q = s(6);
+                let my = (fy + body.bottom - s(2)) / 2;
+                fill(hdc, &rect(x, my - q / 2, x + q, my - q / 2 + q), kc(*kind));
+                text(hdc, &label, &rect(x + q + s(4), fy, x + w, body.bottom - s(2)), f.small, rgb(214, 209, 198), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                x += w + s(6);
+            }
+        } else {
+            let t = if lv.done { "" } else { "Здесь появится, что нашлось: убийства, победы — с секундами" };
+            text(hdc, t, &rect(body.left + s(10), fy, body.right - s(10), body.bottom - s(2)), f.small, rgb(170, 160, 140), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
     }
 
     /// Страница «Ключ и модель»: куда вставить ключ, проверка, выбор модели.
@@ -10581,6 +10914,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let full = a.cw() as f32;
                 let chat_w = (xl - CX as f32 - 4.0).max(420.0);
                 a.ai_split = (1.0 - chat_w / (full - 10.0)).clamp(0.28, 0.72);
+                // перетаскиваем нативный EDIT вместе с полем ввода, чтобы он не отставал от отрисовки
+                a.place_ai_edit_fast();
+                a.invalidate();
             }
             let h = a.hit(x_of(lp), y_of(lp));
             if h != a.hover {
@@ -10714,8 +11050,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.ticks = a.ticks.wrapping_add(1);
                     // живое веб-превью ответа ИИ (WebView2) — только в чистом полноэкранном режиме
                     if a.side_hidden() {
-                        let p = a.ai_prev_rect();
-                        let body = [p.left + 2, p.top + a.s(46) + 1, p.right - 2, p.bottom - 2];
+                        let p = a.ai_prev_body();
+                        let body = [p.left, p.top, p.right, p.bottom];
                         let doc = a.ai_web_document();
                         webview2::sync(hwnd as isize, Some(body), doc.as_deref());
                         if webview2::last_error().is_some() && !WEBVIEW2_NOTE.swap(true, Relaxed) {
@@ -10736,8 +11072,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     overlay::tick(a.rec_ovl(), rec::elapsed().unwrap_or(0), a.ticks);
                     a.fps_test_tick();
-                    // монтаж: «жду ответ N с» и «идёт 1:23» на панели — раз в секунду
-                    if a.tab == TAB_AI && a.ai_view == 0 && montage::busy() && a.ticks % 10 == 3 {
+                    // монтаж: живые кадры, этапы и секундомер — перерисовываем так же часто, как во время размышления
+                    if a.tab == TAB_AI && a.ai_view == 0 && (montage::busy() || montage::live_visible()) && a.ticks % 2 == 0 {
                         a.invalidate();
                     }
                     // ИИ занят: живой таймлайн шагов и секундомер — перерисовываем

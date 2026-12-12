@@ -5,18 +5,56 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use crate::gfx::Img;
 
 static CACHE: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
 static TX: Mutex<Option<Sender<String>>> = Mutex::new(None);
 static HWND: AtomicIsize = AtomicIsize::new(0);
+/// Живой прогресс загрузки картинок: сколько скачано, всего (0 — сервер не сказал), когда начали.
+static PROGRESS: Mutex<Option<HashMap<String, (u64, u64, Instant)>>> = Mutex::new(None);
 
-#[derive(Clone)]
-enum Slot {
-    Loading,
-    /// None — не вышло (сеть/формат), Some — готово
-    Ready(Option<Img>),
+/// Прогресс для отрисовки: (скачано байт, всего байт или 0, секунд с начала).
+pub fn progress(url: &str) -> Option<(u64, u64, u64)> {
+    let g = PROGRESS.lock().ok()?;
+    let (got, total, started) = g.as_ref()?.get(url)?;
+    Some((*got, *total, started.elapsed().as_secs()))
+}
+
+pub fn progress_fraction(url: &str) -> Option<f32> {
+    let (got, total, _) = progress(url)?;
+    (total > 0).then(|| (got as f32 / total as f32).clamp(0.0, 1.0))
+}
+
+fn note_progress(url: &str, got: u64, total: u64) {
+    if let Ok(mut g) = PROGRESS.lock() {
+        let m = g.get_or_insert_with(HashMap::new);
+        match m.get_mut(url) {
+            Some(e) => {
+                e.0 = got;
+                e.1 = total;
+            }
+            None => {
+                m.insert(url.to_string(), (got, total, Instant::now()));
+            }
+        }
+    }
+    // перерисовать окно, чтобы ход загрузки был виден
+    let h = HWND.load(Relaxed);
+    if h != 0 {
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(h as _, std::ptr::null(), 0);
+        }
+    }
+}
+
+fn clear_progress(url: &str) {
+    if let Ok(mut g) = PROGRESS.lock() {
+        if let Some(m) = g.as_mut() {
+            m.remove(url);
+        }
+    }
 }
 
 /// Состояние для ключа кэша раскладки: 0 — грузится, 1 — готово, 2 — ошибка
@@ -76,6 +114,7 @@ pub fn get(url: &str) -> Option<Img> {
             let _ = std::thread::Builder::new().name("preview".into()).spawn(move || {
                 while let Ok(url) = rx.recv() {
                     let img = download(&url);
+                    clear_progress(&url);
                     if let Ok(mut g) = CACHE.lock() {
                         g.get_or_insert_with(HashMap::new).insert(url, Slot::Ready(img.clone()));
                     }
@@ -97,10 +136,6 @@ pub fn get(url: &str) -> Option<Img> {
 }
 
 fn download(url: &str) -> Option<Img> {
-    let body = crate::net::get(url)?;
-    if body.len() < 64 {
-        return None;
-    }
     let lower = url.to_ascii_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or("");
     let ext = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
@@ -117,7 +152,12 @@ fn download(url: &str) -> Option<Img> {
         h.finish()
     };
     p.push(format!("{name:x}{ext}"));
-    std::fs::write(&p, &body).ok()?;
+    let _ = std::fs::remove_file(&p);
+    note_progress(url, 0, 0);
+    match crate::net::download(url, &p, |got, total| note_progress(url, got, total)) {
+        Ok(n) if (n as usize) >= 64 => {}
+        _ => return None,
+    }
     crate::thumbs::image_file(&p, 640)
 }
 

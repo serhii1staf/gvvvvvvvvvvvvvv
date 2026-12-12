@@ -11,6 +11,8 @@
 //! COM — однопоточный (STA), весь модуль работает строго в UI-потоке (как и вся программа).
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -19,6 +21,49 @@ use webview2_com::*;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{E_POINTER, HWND, RECT};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+/// Ошибки/предупреждения из консоли страницы превью (последние `MAX_CONSOLE`).
+/// Формат строки: «error: текст» или «warn: текст».
+static CONSOLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+const MAX_CONSOLE: usize = 40;
+/// Куда прислать перерисовку при новой записи консоли (главное окно программы).
+static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+fn console_push(level: &str, msg: String) {
+    let line = format!("{level}: {msg}");
+    if let Ok(mut c) = CONSOLE.lock() {
+        if c.last().map(|l| l == &line).unwrap_or(false) {
+            return; // та же строка подряд — не плодим
+        }
+        if c.len() >= MAX_CONSOLE {
+            c.remove(0);
+        }
+        c.push(line);
+    }
+    let h = NOTIFY_HWND.load(Relaxed);
+    if h != 0 {
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(h as _, std::ptr::null(), 0);
+        }
+    }
+}
+
+/// Строки консоли превью (старые → новые).
+pub fn console_lines() -> Vec<String> {
+    CONSOLE.lock().map(|c| c.clone()).unwrap_or_default()
+}
+
+/// Сколько ошибок/предупреждений сейчас в консоли.
+pub fn console_count() -> usize {
+    CONSOLE.lock().map(|c| c.len()).unwrap_or(0)
+}
+
+/// Стереть консоль (новый документ — чистые ошибки).
+pub fn console_clear() {
+    if let Ok(mut c) = CONSOLE.lock() {
+        c.clear();
+    }
+}
 
 thread_local! {
     static STATE: RefCell<Option<WebPreview>> = const { RefCell::new(None) };
@@ -43,6 +88,11 @@ fn wide(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
     v.push(0);
     v
+}
+
+/// Запомнить окно программы: сюда будет приходить InvalidateRect при новых строках консоли.
+pub fn note_notify(hwnd: isize) {
+    NOTIFY_HWND.store(hwnd, Relaxed);
 }
 
 /// Идёт вложенный опрос сообщений из-за создания WebView2: оконная процедура должна
@@ -83,6 +133,7 @@ pub fn hide() {
 /// `bounds` — тело превью-панели в физических пикселях относительно клиентской области окна;
 /// `doc` — полный HTML документ для показа (только когда код ИИ — веб).
 pub fn sync(hwnd: isize, bounds: Option<[i32; 4]>, doc: Option<&str>) {
+    note_notify(hwnd);
     let Some(b) = bounds else {
         hide();
         return;
@@ -127,6 +178,7 @@ pub fn sync(hwnd: isize, bounds: Option<[i32; 4]>, doc: Option<&str>) {
         }
         // документ — не чаще, чем раз в 700 мс (ИИ «дописывает» код по мере печати)
         if w.last_doc != doc && w.last_nav.elapsed().as_millis() >= 700 {
+            console_clear();
             let wide_doc = wide(doc);
             unsafe {
                 match w.webview.NavigateToString(PCWSTR(wide_doc.as_ptr())) {
@@ -226,6 +278,80 @@ fn create(hwnd: isize, b: [i32; 4]) -> std::result::Result<(), String> {
                 let _ = settings.SetIsZoomControlEnabled(false);
                 let _ = settings.SetIsStatusBarEnabled(false);
             }
+        }
+        // «глаза» для ИИ: ошибки скриптов страницы, необработанные промисы и console.error/warn
+        // летят в программу — она показывает их полосой под превью и пересылает ИИ в контекст.
+        const CONSOLE_JS: &str = r#"
+(function () {
+  if (window.__ac_console_installed) { return; }
+  window.__ac_console_installed = true;
+  function send(level, parts) {
+    try {
+      var text = parts.map(function (a) {
+        if (a && a.stack) { return String(a.stack).split('\n')[0]; }
+        if (typeof a === 'object') { try { return JSON.stringify(a); } catch (_) { return String(a); } }
+        return String(a);
+      }).join(' ').slice(0, 500);
+      window.chrome.webview.postMessage(JSON.stringify({ ac_source: 'console', level: level, msg: text }));
+    } catch (_) { }
+  }
+  window.addEventListener('error', function (e) {
+    var w = (e.filename ? String(e.filename).split('?')[0].split('/').pop() : 'inline') + ':' + (e.lineno || 0);
+    send('error', [(e && e.message ? e.message : 'script error') + ' (' + w + ')']);
+  }, true);
+  window.addEventListener('unhandledrejection', function (e) {
+    var r = e && e.reason;
+    send('error', ['unhandled: ' + ((r && (r.message || r.toString())) || String(r))]);
+  });
+  ['error', 'warn'].forEach(function (kind) {
+    var orig = console[kind];
+    console[kind] = function () {
+      try { send(kind, Array.prototype.slice.call(arguments)); } catch (_) { }
+      orig.apply(console, arguments);
+    };
+  });
+})();
+"#;
+        {
+            let js = wide(CONSOLE_JS);
+            let wv = webview.clone();
+            AddScriptToExecuteOnDocumentCreatedCompletedHandler::wait_for_async_operation(
+                Box::new(move |handler| unsafe {
+                    wv.AddScriptToExecuteOnDocumentCreated(PCWSTR(js.as_ptr()), &handler)
+                        .map_err(webview2_com::Error::WindowsError)
+                }),
+                Box::new(|error_code, _id| error_code),
+            )
+            .map_err(|e| format!("не вышло установить перехват консоли: {e}"))?;
+        }
+        // и слушаем, что страница присылает
+        let handler = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
+            if let Some(args) = args {
+                let mut raw = windows::core::PWSTR(std::ptr::null_mut());
+                let text = unsafe {
+                    if args.WebMessageAsJson(&mut raw).is_ok() && !raw.0.is_null() {
+                        Some(take_pwstr(raw))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(text) = text {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if v.get("ac_source").and_then(|x| x.as_str()) == Some("console") {
+                            let level = v.get("level").and_then(|x| x.as_str()).unwrap_or("error");
+                            let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                            if !msg.is_empty() {
+                                console_push(level, msg);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }));
+        unsafe {
+            let mut token = 0i64;
+            let _ = webview.add_WebMessageReceived(&handler, &mut token);
         }
 
         Ok(WebPreview {
