@@ -1,5 +1,6 @@
 //! Рисование: фон-картина (фото пляжа), бумажные карточки, текст. Только GDI.
 
+use std::cell::RefCell;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{POINT, RECT};
