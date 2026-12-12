@@ -531,8 +531,8 @@ struct CodeHit {
     body: String,
 }
 
-const AI_CODETGL0: u32 = 600; // 600..=639 — развернуть/свернуть блок кода
-const AI_CODECOPY0: u32 = 640; // 640..=679 — скопировать блок кода
+const AI_CODETGL0: u32 = 900; // 900..=939 — развернуть/свернуть блок кода (в 600.. сидят ЗВУКИ)
+const AI_CODECOPY0: u32 = 940; // 940..=979 — скопировать блок кода
 
 struct App {
     hwnd: HWND,
@@ -3140,7 +3140,7 @@ impl App {
                 self.ai_send(Some(q));
                 return;
             }
-            AI_CODETGL0..=639 => {
+            AI_CODETGL0..=939 => {
                 if let Some(h) = self.code_hits.borrow().iter().find(|h| h.id == id).cloned() {
                     let key = (h.mkey, h.run);
                     {
@@ -3153,7 +3153,7 @@ impl App {
                     self.invalidate();
                 }
             }
-            AI_CODECOPY0..=679 => {
+            AI_CODECOPY0..=979 => {
                 if let Some(h) = self.code_hits.borrow().iter().find(|h| h.id == id).cloned() {
                     let ok = share::copy_text(self.hwnd as isize, &h.body);
                     if let Ok(mut c) = ai::CHAT.lock() {
