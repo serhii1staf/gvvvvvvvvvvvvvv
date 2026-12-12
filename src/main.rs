@@ -506,6 +506,34 @@ struct FpsTest {
     without: f32,
 }
 
+/// Хэш текста сообщения — чтобы свёрнутость кодовых «файлов» не плыла при новых сообщениях.
+fn msg_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// Вырезать подстроку между a и b (для <title>).
+fn between<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> {
+    let i = s.find(a)? + a.len();
+    let j = s[i..].find(b)? + i;
+    Some(&s[i..j])
+}
+
+/// Кнопки «файлов» в чате: развернуть/свернуть блок кода и скопировать его.
+#[derive(Clone)]
+struct CodeHit {
+    id: u32,
+    mkey: u64,
+    run: usize,
+    rect: RECT,
+    body: String,
+}
+
+const AI_CODETGL0: u32 = 600; // 600..=639 — развернуть/свернуть блок кода
+const AI_CODECOPY0: u32 = 640; // 640..=679 — скопировать блок кода
+
 struct App {
     hwnd: HWND,
     edit: HWND,
@@ -533,6 +561,11 @@ struct App {
     dpi_seen: f32,
     /// раскладка чата ИИ (высоты сообщений) — пересчитывается только когда чат или ширина поменялись
     ai_layout: RefCell<(u64, Vec<(i32, i32)>, i32)>,
+    /// свёрнутость кодовых «файлов» в чате (сообщение, номер кодового блока)
+    ai_code_open: std::cell::RefCell<std::collections::HashSet<(u64, usize)>>,
+    ai_code_stamp: Cell<u64>,
+    /// прямоугольники кнопок файлов — пересобираются при каждой отрисовке чата
+    code_hits: RefCell<Vec<CodeHit>>,
     /// логический размер клиентской области
     lw: i32,
     lh: i32,
@@ -2275,6 +2308,16 @@ impl App {
         if update::available().is_some() {
             v.push((SET_UPDATE, self.upd_badge_rect()));
         }
+        if self.tab == TAB_AI {
+            // «файлы» ИИ: сначала кнопки копирования (они внутри заголовков и должны иметь приоритет)
+            let ch = self.code_hits.borrow();
+            for h in ch.iter().filter(|h| h.id >= AI_CODECOPY0) {
+                v.push((h.id, h.rect));
+            }
+            for h in ch.iter().filter(|h| h.id < AI_CODECOPY0) {
+                v.push((h.id, h.rect));
+            }
+        }
         v.push((SETBTN, self.setbtn_rect()));
         for i in 0..3 {
             v.push((WBTN0 + i as u32, self.wbtn_rect(i)));
@@ -3091,6 +3134,30 @@ impl App {
                 let q = AI_QUESTIONS[(id - AI_Q0) as usize].1;
                 self.ai_send(Some(q));
                 return;
+            }
+            AI_CODETGL0..=639 => {
+                if let Some(h) = self.code_hits.borrow().iter().find(|h| h.id == id).cloned() {
+                    let key = (h.mkey, h.run);
+                    {
+                        let mut o = self.ai_code_open.borrow_mut();
+                        if !o.remove(&key) {
+                            o.insert(key);
+                        }
+                    }
+                    self.ai_code_stamp.set(self.ai_code_stamp.get().wrapping_add(1));
+                    self.invalidate();
+                }
+            }
+            AI_CODECOPY0..=679 => {
+                if let Some(h) = self.code_hits.borrow().iter().find(|h| h.id == id).cloned() {
+                    let ok = share::copy_text(self.hwnd as isize, &h.body);
+                    if let Ok(mut c) = ai::CHAT.lock() {
+                        c.push(ai::Msg {
+                            role: ai::Role::Note,
+                            text: if ok { "✓ Код скопирован в буфер обмена".to_string() } else { "Не вышло скопировать — буфер обмена занят".into() },
+                        });
+                    }
+                }
             }
             AI_PCOPY => {
                 if let Some((_, code)) = self.ai_last_code_full() {
@@ -5751,7 +5818,11 @@ impl App {
                     SetTimer(self.hwnd, TIMER_PGF, 15, None);
                 }
             }
+            if bg_space {
+                glass_on(bits as *mut u32, cw, ch);
+            }
             self.draw(mem, cw);
+            glass_off();
             GdiFlush();
             {
                 let mut px = Px { p: buf, w: cw, h: ch };
@@ -9056,6 +9127,8 @@ impl App {
                     preview::slot_state(&u).hash(&mut h);
                 }
             }
+            // свёрнутость кодовых блоков влияет на высоты — включаем в ключ
+            self.ai_code_stamp.get().hash(&mut h);
             h.finish()
         };
         let cached = {
@@ -9091,13 +9164,13 @@ impl App {
                         // пузырь с кодом: плитки во всю ширину — считаем по тем же правилам, что и рисуем
                         let tile_w = bw - ip * 2 - self.s(4);
                         let mut h = 0;
-                        for (is_code, body, lang) in Self::chat_runs(&m.text) {
+                        let mkey = msg_hash(&m.text);
+                        let mut run_i = 0usize;
+                        for (is_code, body, _lang) in Self::chat_runs(&m.text) {
                             if is_code {
-                                let mut th = self.text_h(hdc, &body, f.code, tile_w - self.s(18)) + self.s(14);
-                                if !lang.is_empty() {
-                                    th += self.s(15);
-                                }
-                                h += th + self.s(6);
+                                let open = self.ai_code_open.borrow().contains(&(mkey, run_i));
+                                run_i += 1;
+                                h += self.code_tile_h(hdc, &body, open) + self.s(6);
                             } else {
                                 h += self.text_h(hdc, body.trim_end(), f.body, bw - ip * 2 - self.s(4)) + self.s(6);
                             }
@@ -9138,6 +9211,8 @@ impl App {
         IntersectClipRect(hdc, cr.left + 2, ct + 2, cr.right - 2, cr.bottom - 2);
         let mut y = cb - pad + scroll;
         let mut rail_prev: Option<i32> = None;
+        self.code_hits.borrow_mut().clear();
+        let mut code_cid = 0u32;
         for (i, (m, (w, h))) in msgs.iter().zip(blocks.iter()).enumerate().rev() {
             let step = timeline && i >= step_from;
             y -= h;
@@ -9159,25 +9234,50 @@ impl App {
                         let mut yy = r.top + ip - self.s(1);
                         if m.text.contains("```") {
                             let tile_w = bw - ip * 2 - self.s(4);
+                            let mkey = msg_hash(&m.text);
+                            let mut run_i = 0usize;
                             for (is_code, body, lang) in Self::chat_runs(&m.text) {
                                 if is_code {
-                                    let pad_code = self.s(8);
-                                    let mut th = self.text_h(hdc, &body, f.code, tile_w - self.s(18)) + self.s(14);
-                                    let has_lang = !lang.is_empty();
-                                    if has_lang {
-                                        th += self.s(15);
-                                    }
+                                    let run = run_i;
+                                    run_i += 1;
+                                    let open = self.ai_code_open.borrow().contains(&(mkey, run));
+                                    let th = self.code_tile_h(hdc, &body, open);
                                     let tile = rect(r.left + ip, yy, r.left + ip + tile_w, yy + th);
-                                    card(hdc, &tile, code_bg(), code_line(), 0);
-                                    fill(hdc, &rect(tile.left, tile.top + self.s(7), tile.left + self.s(3), tile.bottom - self.s(7)), if self.side_hidden() { ai_accent() } else { SEL_HOVER() });
-                                    let mut ty = tile.top + pad_code - self.s(2);
-                                    if has_lang {
-                                        let lr = rect(tile.left + pad_code + self.s(3), ty, tile.right - pad_code, ty + self.s(14));
-                                        text(hdc, &lang.to_uppercase(), &lr, f.label, code_lang(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                                        ty += self.s(15);
+                                    let hov_t = self.hover == AI_CODETGL0 + code_cid;
+                                    card(hdc, &tile, code_bg(), if hov_t { ai_accent() } else { code_line() }, 0);
+                                    fill(hdc, &rect(tile.left, tile.top + self.s(9), tile.left + self.s(3), tile.bottom - self.s(9)), if self.side_hidden() { ai_accent() } else { SEL_HOVER() });
+                                    // шапка файла: «светофор», имя, строки, копирование
+                                    let cy = tile.top + self.s(18);
+                                    for (k, c) in [rgb(209, 102, 84), rgb(226, 180, 70), rgb(99, 189, 106)].iter().enumerate() {
+                                        disc(hdc, tile.left + self.s(15) + k as i32 * self.s(12), cy, self.s(3), *c, *c);
                                     }
-                                    let cr2 = rect(tile.left + pad_code + self.s(3), ty, tile.right - self.s(2), tile.bottom - pad_code + self.s(2));
-                                    text(hdc, &body, &cr2, f.code, code_fg(), DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                                    let fname = Self::code_file_name(&lang, &body);
+                                    let lname = if lang.trim().is_empty() { String::new() } else { format!("   ·   {}", lang.trim().to_uppercase()) };
+                                    let name_r = rect(tile.left + self.s(52), tile.top + self.s(2), (tile.right - self.s(170)).max(tile.left + self.s(80)), tile.top + self.s(35));
+                                    text(hdc, &format!("{fname}{lname}"), &name_r, f.small, ai_accent_soft(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                                    let copy_w = self.s(98);
+                                    let copy_chip = rect(tile.right - self.s(8) - copy_w, tile.top + self.s(5), tile.right - self.s(8), tile.top + self.s(31));
+                                    let hov_c = self.hover == AI_CODECOPY0 + code_cid;
+                                    card(hdc, &copy_chip, if hov_c { CARD_HOVER() } else { code_bg() }, if hov_c { ai_accent() } else { code_line() }, 0);
+                                    text(hdc, "Копировать", &copy_chip, f.small, if hov_c { ai_accent() } else { INK2() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                                    let lines_n = body.lines().count();
+                                    let chev = if open { "▴" } else { "▾" };
+                                    let info_r = rect(copy_chip.left - self.s(102), tile.top, copy_chip.left - self.s(12), tile.top + self.s(36));
+                                    text(hdc, &format!("{lines_n} строк {chev}"), &info_r, f.small, INK3(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                                    {
+                                        let mut ch = self.code_hits.borrow_mut();
+                                        if (ch.len() as u32) < (AI_CODECOPY0 - AI_CODETGL0) * 2 {
+                                            ch.push(CodeHit { id: AI_CODECOPY0 + code_cid, mkey, run, rect: copy_chip, body: body.clone() });
+                                            ch.push(CodeHit { id: AI_CODETGL0 + code_cid, mkey, run, rect: rect(tile.left, tile.top, copy_chip.left, tile.top + self.s(36)), body: String::new() });
+                                        }
+                                    }
+                                    code_cid += 1;
+                                    if open {
+                                        let sep_y = tile.top + self.s(36);
+                                        fill(hdc, &rect(tile.left, sep_y, tile.right, sep_y + 1), code_line());
+                                        let area = rect(tile.left, sep_y + 1, tile.right, tile.bottom - self.s(2));
+                                        self.paint_code(hdc, &body, &lang, area);
+                                    }
                                     yy += th + self.s(6);
                                 } else {
                                     let th = self.text_h(hdc, body.trim_end(), f.body, bw - ip * 2 - self.s(4));
@@ -9343,6 +9443,106 @@ impl App {
             self.checkbox(hdc, AI_AUTO, &auto_r, "ИИ сам включает функции программы", self.settings.ai_auto);
         }
         self.draw_ai_preview(hdc);
+    }
+
+    /// Подсвеченный код с номерами строк в прямоугольнике area (без прокрутки, с обрезкой по краю).
+    unsafe fn paint_code(&self, hdc: HDC, body: &str, lang: &str, area: RECT) {
+        let f = &self.fonts;
+        let line_h = self.text_h(hdc, "Ag", f.code, self.s(200)) + self.s(3);
+        let gutter_r = area.left + self.s(36);
+        let code_l = gutter_r + self.s(8);
+        let kws = kws_for(&lang.to_lowercase());
+        SaveDC(hdc);
+        IntersectClipRect(hdc, area.left, area.top, area.right, area.bottom);
+        for (i, line) in body.lines().enumerate() {
+            let ly = area.top + self.s(7) + i as i32 * line_h;
+            if ly + line_h < area.top {
+                continue;
+            }
+            if ly > area.bottom {
+                break;
+            }
+            let nr = rect(area.left, ly, gutter_r - self.s(6), ly + line_h);
+            text(hdc, &(i + 1).to_string(), &nr, f.code, INK3(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            let mut tx = code_l;
+            for (tok, t) in hl(line, kws) {
+                let w = text_width(hdc, &tok, f.code);
+                if tx < area.right && w > 0 {
+                    let tr = rect(tx, ly, area.right, ly + line_h);
+                    text(hdc, &tok, &tr, f.code, tok_color(t), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                }
+                tx += w;
+            }
+        }
+        RestoreDC(hdc, -1);
+    }
+
+    /// Высота «файла» с кодом: шапка всегда, тело — только когда развёрнут.
+    unsafe fn code_tile_h(&self, hdc: HDC, body: &str, open: bool) -> i32 {
+        let head = self.s(37);
+        if !open {
+            return head;
+        }
+        let line_h = self.text_h(hdc, "Ag", self.fonts.code, self.s(200)) + self.s(3);
+        head + self.s(1) + body.lines().count().max(1) as i32 * line_h + self.s(14)
+    }
+
+    /// Имя файла для блока — «как у IDE»: по языку; для HTML берём <title>, если он есть.
+    fn code_file_name(lang: &str, body: &str) -> String {
+        let l = lang.trim().to_lowercase();
+        let low = body.to_lowercase();
+        let is_web = l == "html" || l == "htm" || l == "xhtml" || low.contains("<!doctype") || low.contains("<html");
+        if is_web {
+            if let Some(t) = between(body, "<title>", "</title>").or_else(|| between(body, "<TITLE>", "</TITLE>")) {
+                let slug: String = t
+                    .trim()
+                    .chars()
+                    .map(|c| if c == '\u{2014}' || c == '\u{2013}' { '-' } else { c })
+                    .map(|c| if c.is_alphanumeric() { c } else { '-' })
+                    .collect::<String>();
+                let slug = slug.trim_matches('-').split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
+                let slug: String = slug.chars().take(40).collect();
+                if !slug.is_empty() {
+                    return format!("{slug}.html");
+                }
+            }
+            return "index.html".to_string();
+        }
+        match l.as_str() {
+            "css" | "scss" | "less" => "style.css".to_string(),
+            "js" | "javascript" | "mjs" => "script.js".to_string(),
+            "ts" | "typescript" => "main.ts".to_string(),
+            "rust" | "rs" => "main.rs".to_string(),
+            "python" | "py" => "main.py".to_string(),
+            "json" => "data.json".to_string(),
+            "svg" => "image.svg".to_string(),
+            "xml" => "data.xml".to_string(),
+            "md" | "markdown" => "README.md".to_string(),
+            "sh" | "bash" | "shell" | "zsh" => "run.sh".to_string(),
+            "c" => "main.c".to_string(),
+            "cpp" | "cc" => "main.cpp".to_string(),
+            "csharp" | "cs" => "Program.cs".to_string(),
+            "java" => "Main.java".to_string(),
+            "go" => "main.go".to_string(),
+            "php" => "index.php".to_string(),
+            "sql" => "query.sql".to_string(),
+            "yaml" | "yml" => "config.yml".to_string(),
+            "toml" => "Cargo.toml".to_string(),
+            "lua" => "main.lua".to_string(),
+            "kt" | "kotlin" => "Main.kt".to_string(),
+            "swift" => "main.swift".to_string(),
+            _ => {
+                if low.contains("<svg") {
+                    "image.svg".to_string()
+                } else if low.contains("<?xml") {
+                    "data.xml".to_string()
+                } else if l.is_empty() {
+                    "code.txt".to_string()
+                } else {
+                    format!("code.{l}")
+                }
+            }
+        }
     }
 
     /// Правая панель полноэкранного чата: живое превью последнего блока кода от ИИ.
@@ -11771,6 +11971,9 @@ fn main() {
             last_tab: 255,
             dpi_seen: 0.0,
             ai_layout: RefCell::new((0, Vec::new(), 0)),
+            ai_code_open: std::cell::RefCell::new(std::collections::HashSet::new()),
+            ai_code_stamp: Cell::new(0),
+            code_hits: RefCell::new(Vec::new()),
             lw: W0,
             lh: H0,
             hover: 0,

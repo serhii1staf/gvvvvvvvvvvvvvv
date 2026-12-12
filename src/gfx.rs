@@ -81,6 +81,70 @@ pub struct Px<'a> {
     pub h: i32,
 }
 
+thread_local! {
+    static GLASS: RefCell<Option<GlassSink>> = const { RefCell::new(None) };
+}
+struct GlassSink {
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+    alpha: f32,
+}
+
+/// «Жидкое стекло»: карточки в разделе «ИИ» рисуются полупрозрачными прямо в задний буфер —
+/// под ними сквозит космос (глубокий чёрный фон + летящие звёзды). Однопоточно (UI-поток).
+pub fn glass_on(bits: *mut u32, w: i32, h: i32) {
+    GLASS.with(|g| *g.borrow_mut() = Some(GlassSink { bits, w, h, alpha: 0.72 }));
+}
+pub fn glass_off() {
+    GLASS.with(|g| *g.borrow_mut() = None);
+}
+fn glass_bits() -> Option<(*mut u32, i32, i32, f32)> {
+    GLASS.with(|g| g.borrow().as_ref().map(|s| (s.bits, s.w, s.h, s.alpha)))
+}
+
+/// Мягкое заполнение скруглённого прямоугольника полупрозрачным цветом прямо в DIB.
+fn rounded_blend(bits: *mut u32, bw: i32, bh: i32, r: &RECT, rad: f32, c: (f32, f32, f32), alpha: f32) {
+    let (x0, y0) = (r.left.max(0), r.top.max(0));
+    let (x1, y1) = (r.right.min(bw), r.bottom.min(bh));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let (mx, my) = ((r.left + r.right) as f32 * 0.5, (r.top + r.bottom) as f32 * 0.5);
+    let (hw, hh) = ((r.right - r.left) as f32 * 0.5, (r.bottom - r.top) as f32 * 0.5);
+    let rad = rad.clamp(2.0, hw.min(hh));
+    for y in y0..y1 {
+        let py = y as f32 + 0.5 - my;
+        let row = (y * bw) as usize;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5 - mx;
+            // знаковое расстояние до скруглённого прямоугольника (SDF)
+            let qx = px.abs() - (hw - rad);
+            let qy = py.abs() - (hh - rad);
+            // внутренняя область без sqrt — большинство пикселей панели
+            let cov = if qx <= 0.0 && qy <= 0.0 {
+                1.0
+            } else {
+                let ax = qx.max(0.0);
+                let ay = qy.max(0.0);
+                let d = (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - rad;
+                if d >= 1.0 {
+                    continue; // снаружи
+                }
+                (0.5 - d).clamp(0.0, 1.0) // мягкий край ~1px
+            };
+            let a = alpha * cov;
+            if a <= 0.0 {
+                continue;
+            }
+            let i = row + x as usize;
+            let cur = unsafe { std::ptr::read(bits.add(i)) };
+            let out = blend(cur, c.0, c.1, c.2, a);
+            unsafe { std::ptr::write(bits.add(i), out) };
+        }
+    }
+}
+
 #[inline]
 fn blend(dst: u32, r: f32, g: f32, b: f32, a: f32) -> u32 {
     let dr = ((dst >> 16) & 0xFF) as f32;
@@ -324,6 +388,15 @@ pub unsafe fn hline_dotted(hdc: HDC, x1: i32, x2: i32, y: i32, c: u32, step: i32
 
 /// Скруглённая карточка плавает над тёплым фоном: заливка и волосяная рамка (без теней и «полосок»).
 pub unsafe fn card(hdc: HDC, r: &RECT, fill_c: u32, border: u32, _sh: i32) {
+    // «Жидкое стекло» (только раздел «ИИ»): панель полупрозрачна — космос сквозит сквозь неё
+    if let Some((bits, bw, bh, alpha)) = glass_bits() {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let rad = (w.min(h) as f32 * 0.3).clamp(8.0, 18.0);
+        rounded_blend(bits, bw, bh, r, rad, (((fill_c >> 16) & 0xFF) as f32, ((fill_c >> 8) & 0xFF) as f32, (fill_c & 0xFF) as f32), alpha);
+        let crad = rad as i32;
+        frame_round(hdc, r, border, 1, crad);
+        return;
+    }
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     let rad = ((w.min(h) * 3 / 10).clamp(8, 18)) * 2; // диаметр скругления для RoundRect
     let b = CreateSolidBrush(fill_c);

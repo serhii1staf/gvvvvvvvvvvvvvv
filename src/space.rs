@@ -30,10 +30,23 @@ struct Star {
     y: f32,
     z: f32,
     kind: u8,
+    ph: f32,
+    tw: f32,
+}
+
+/// Неподвижная далёкая звезда, которая просто мерцает (в фазе со своими соседями).
+struct Twinkle {
+    x: f32,
+    y: f32,
+    ph: f32,
+    tw: f32,
+    warm: bool,
 }
 
 pub struct Space {
     stars: Vec<Star>,
+    twinkles: Vec<Twinkle>,
+    t: f32,
     last: Instant,
     rng: Rng,
 }
@@ -52,7 +65,9 @@ fn spawn(rng: &mut Rng, anywhere: bool) -> Star {
         27..=32 => 3, // красные гиганты
         _ => 0,       // белые
     };
-    Star { x: dx, y: dy, z, kind }
+    let ph = rng.unit() * 6.2831853;
+    let tw = 2.1 + rng.unit() * 2.4;
+    Star { x: dx, y: dy, z, kind, ph, tw }
 }
 
 #[inline]
@@ -119,7 +134,19 @@ impl Space {
         for _ in 0..STAR_N {
             stars.push(spawn(&mut rng, true));
         }
-        Space { stars, last: Instant::now(), rng }
+        // фиксированные «мерцающие» звёзды далёкого поля
+        let mut trng = Rng(0xC0FF_EE15_600D_1234);
+        let mut twinkles = Vec::with_capacity(64);
+        for _ in 0..64 {
+            twinkles.push(Twinkle {
+                x: trng.unit(),
+                y: trng.unit(),
+                ph: trng.unit() * 6.2831853,
+                tw: 1.3 + trng.unit() * 2.6,
+                warm: trng.next() % 5 == 0,
+            });
+        }
+        Space { stars, twinkles, t: 0.0, last: Instant::now(), rng }
     }
 
     /// Статичный базис космо-фона (детерминированный): вертикальный глубокий градиент,
@@ -173,6 +200,30 @@ impl Space {
         }
         let dt = self.last.elapsed().as_secs_f32().clamp(0.008, 0.05);
         self.last = Instant::now();
+        self.t += dt;
+        // далёкие звёзды: стоят на месте, мерцают (дыхание яркости)
+        for tw in &self.twinkles {
+            let a = (self.t * tw.tw + tw.ph).sin();
+            if a <= 0.35 {
+                continue;
+            }
+            let k = ((a - 0.35) / 0.65).powi(2);
+            let x = (tw.x * w as f32) as i32;
+            let y = (tw.y * h as f32) as i32;
+            let c = if tw.warm {
+                (255.0 * k, 226.0 * k, 178.0 * k)
+            } else {
+                (238.0 * k, 240.0 * k, 255.0 * k)
+            };
+            splat(buf, w, x, y, c);
+            if k > 0.62 {
+                // у самых ярких — крестик-блик
+                splat(buf, w, x - 1, y, (c.0 * 0.4, c.1 * 0.4, c.2 * 0.4));
+                splat(buf, w, x + 1, y, (c.0 * 0.4, c.1 * 0.4, c.2 * 0.4));
+                splat(buf, w, x, y - 1, (c.0 * 0.4, c.1 * 0.4, c.2 * 0.4));
+                splat(buf, w, x, y + 1, (c.0 * 0.4, c.1 * 0.4, c.2 * 0.4));
+            }
+        }
         let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.40);
         let f = (w.min(h) as f32) * 0.58;
         for k in 0..self.stars.len() {
@@ -192,7 +243,9 @@ impl Space {
                 self.stars[k] = spawn(&mut self.rng, false);
                 continue;
             }
-            let bright = (1.0 - s.z).powf(2.15) * 0.85 + 0.15;
+            // мерцание: лёгкое синусное дрожание яркости — звёзды «живут»
+            let tw = 0.80 + 0.20 * (self.t * s.tw + s.ph).sin();
+            let bright = ((1.0 - s.z).powf(2.15) * 0.85 + 0.15) * tw;
             let tint = match s.kind {
                 1 => (176.0, 200.0, 255.0),
                 2 => (255.0, 222.0, 170.0),
