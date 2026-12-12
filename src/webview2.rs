@@ -193,6 +193,23 @@ pub fn sync(hwnd: isize, bounds: Option<[i32; 4]>, doc: Option<&str>) {
     });
 }
 
+/// Подвинуть дочернее окно превью под новое место панели (перетаскивание разделителя чат|превью).
+/// Без создания контроллера и навигации — только SetBounds, когда превью уже существует.
+pub fn resize_now(bounds: [i32; 4]) {
+    STATE.with(|s| {
+        let mut borrow = s.borrow_mut();
+        let Some(w) = borrow.as_mut() else { return };
+        if w.last_bounds == (bounds[0], bounds[1], bounds[2], bounds[3]) {
+            return;
+        }
+        let r = RECT { left: bounds[0], top: bounds[1], right: bounds[2], bottom: bounds[3] };
+        unsafe {
+            let _ = w.controller.SetBounds(r);
+        }
+        w.last_bounds = (bounds[0], bounds[1], bounds[2], bounds[3]);
+    });
+}
+
 /// Создать окружение: сначала с папкой данных в %LOCALAPPDATA% (EXE может лежать в
 /// защищённой папке), при неудаче — вариант по умолчанию.
 fn try_create_environment(user_data: Option<String>) -> std::result::Result<ICoreWebView2Environment, webview2_com::Error> {

@@ -193,11 +193,11 @@ const AI_SEND: u32 = 284;
 const AI_Q0: u32 = 285; // 285..=287
 const AI_COPY: u32 = 558; // «Копировать код» в чате (только когда ИИ прислал код)
 const AI_FULL: u32 = 559; // чат ИИ на весь экран / свернуть
-const AI_OPENB: u32 = 560; // «Открыть в браузере» — предпросмотр кода (HTML/CSS/JS)
-const AI_PCOPY: u32 = 562; // «Копировать» в шапке превью
-const AI_GHPASTE: u32 = 563; // «Вставить токен» GitHub на странице «Ключ и модель»
-const AI_GHCLEAR: u32 = 564; // «Убрать» токен GitHub
-const AI_SPLIT: u32 = 561; // разделитель «чат | превью» в полноэкранном режиме
+const AI_OPENB: u32 = 566; // «Открыть в браузере» — предпросмотр кода (HTML/CSS/JS)
+const AI_PCOPY: u32 = 568; // «Копировать» в шапке превью
+const AI_GHPASTE: u32 = 569; // «Вставить токен» GitHub на странице «Ключ и модель»
+const AI_GHCLEAR: u32 = 570; // «Убрать» токен GitHub
+const AI_SPLIT: u32 = 567; // разделитель «чат | превью» в полноэкранном режиме
 const AI_CLEAR: u32 = 288;
 const AI_MIC: u32 = 289;
 const AI_AUTO: u32 = 291;
@@ -5843,7 +5843,9 @@ impl App {
         };
         card(hdc, r, bg, if selected && !prs { SEL() } else { LINE() }, sh);
         if prs {
-            frame(hdc, &rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1), INK3(), 1);
+            let rr = rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1);
+            let crad = (((rr.right - rr.left).min(rr.bottom - rr.top)) * 3 / 10).clamp(8, 18) - 1;
+            frame_round(hdc, &rr, INK3(), 1, crad);
         }
         text(hdc, txt, r, f, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         if selected && !prs {
@@ -6777,7 +6779,9 @@ impl App {
         };
         card(hdc, r, bg, bg, self.s(2));
         if prs {
-            frame(hdc, &rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1), SEL_SUB(), 1);
+            let rr = rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1);
+            let crad = (((rr.right - rr.left).min(rr.bottom - rr.top)) * 3 / 10).clamp(8, 18) - 1;
+            frame_round(hdc, &rr, SEL_SUB(), 1, crad);
         }
         if accent && !prs {
             self.glow(r, 10, RED, if dark() { 0.3 } else { 0.16 });
@@ -9454,12 +9458,19 @@ impl App {
     /// Тонкая полоса консоли под превью: ошибки страницы, чтобы и пользователь, и ИИ видели поломку.
     unsafe fn draw_console_strip(&self, hdc: HDC, p: RECT) {
         let lines = webview2::console_lines();
-        if lines.is_empty() {
-            return;
-        }
         let f = &self.fonts;
         let body = self.ai_prev_body();
         let strip = rect(p.left + 2, body.bottom, p.right - 2, p.bottom - 2);
+        if lines.is_empty() {
+            // тихая зелёная полоска — место под превью работает даже без ошибок
+            if webview2::active_visible() {
+                fill(hdc, &strip, rgb(30, 38, 32));
+                let cy = (strip.top + strip.bottom) / 2;
+                disc(hdc, strip.left + self.s(12), cy, self.s(3), rgb(110, 210, 150), rgb(110, 210, 150));
+                text(hdc, "живое превью · консоль чистая", &rect(strip.left + self.s(21), strip.top, strip.right - self.s(4), strip.bottom), f.small, rgb(150, 225, 180), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+            return;
+        }
         let warn = lines.iter().filter(|l| l.starts_with("warn:")).count();
         let errs = lines.len() - warn;
         let fill_c = if errs > 0 { rgb(58, 28, 26) } else { rgb(52, 42, 20) };
@@ -10751,6 +10762,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.sized.set(true);
                 }
                 a.update_size();
+                // превью подстраивается под новый размер окна сразу
+                if a.tab == TAB_AI && a.side_hidden() {
+                    let p = a.ai_prev_body();
+                    webview2::resize_now([p.left, p.top, p.right, p.bottom]);
+                }
             }
             0
         }
@@ -10960,6 +10976,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 a.ai_split = (1.0 - chat_w / (full - 10.0)).clamp(0.28, 0.72);
                 // перетаскиваем нативный EDIT вместе с полем ввода, чтобы он не отставал от отрисовки
                 a.place_ai_edit_fast();
+                // превью подстраивается ПОД МЫШЬ, а не на следующем тике таймера
+                let p = a.ai_prev_body();
+                webview2::resize_now([p.left, p.top, p.right, p.bottom]);
                 a.invalidate();
             }
             let h = a.hit(x_of(lp), y_of(lp));

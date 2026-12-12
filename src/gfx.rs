@@ -289,6 +289,17 @@ pub unsafe fn frame(hdc: HDC, r: &RECT, c: u32, w: i32) {
     DeleteObject(b);
 }
 
+/// Скруглённая рамка (для «нажатого» состояния скруглённых кнопок — FrameRect давал квадрат).
+pub unsafe fn frame_round(hdc: HDC, r: &RECT, c: u32, w: i32, rad: i32) {
+    let p = CreatePen(PS_SOLID, w.max(1), c);
+    let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    let op = SelectObject(hdc, p);
+    RoundRect(hdc, r.left, r.top, r.right, r.bottom, rad.max(2) * 2, rad.max(2) * 2);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(p);
+}
+
 /// Пунктирная рамка (как линия отреза на билете).
 pub unsafe fn dashed(hdc: HDC, r: &RECT, c: u32) {
     let pen = CreatePen(PS_DOT, 1, c);
