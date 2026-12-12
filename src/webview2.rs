@@ -143,7 +143,7 @@ pub fn sync(hwnd: isize, bounds: Option<[i32; 4]>, doc: Option<&str>) {
 
 /// Создать окружение: сначала с папкой данных в %LOCALAPPDATA% (EXE может лежать в
 /// защищённой папке), при неудаче — вариант по умолчанию.
-fn try_create_environment(user_data: Option<String>) -> Result<ICoreWebView2Environment, webview2_com::Error> {
+fn try_create_environment(user_data: Option<String>) -> std::result::Result<ICoreWebView2Environment, webview2_com::Error> {
     let (tx, rx) = std::sync::mpsc::channel();
     let wide_dir = user_data.as_deref().map(wide);
     CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
@@ -171,7 +171,7 @@ fn try_create_environment(user_data: Option<String>) -> Result<ICoreWebView2Envi
         .map_err(webview2_com::Error::WindowsError)
 }
 
-fn create(hwnd: isize, b: [i32; 4]) -> Result<(), String> {
+fn create(hwnd: isize, b: [i32; 4]) -> std::result::Result<(), String> {
     // COM-потоковая модель: отдельная квартира (STA), иначе WebView2 не работает
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // уже инициализировано — не страшно
@@ -183,7 +183,7 @@ fn create(hwnd: isize, b: [i32; 4]) -> Result<(), String> {
     });
 
     IN_INIT.with(|c| c.set(true));
-    let result = (|| -> Result<WebPreview, String> {
+    let result = (|| -> std::result::Result<WebPreview, String> {
         let environment = match try_create_environment(user_data) {
             Ok(e) => e,
             Err(e1) => try_create_environment(None).map_err(|e2| format!("{e1}; повторно по умолчанию: {e2}"))?,
