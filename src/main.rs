@@ -8888,6 +8888,11 @@ impl App {
             2 => msgs.push(ai::Msg { role: ai::Role::Note, text: "Распознаю речь…".into() }),
             _ => {}
         }
+        // таймлайн шагов ИИ виден только пока он думает и только в чистом полноэкранном режиме:
+        // ходы после последнего вопроса — шаги (поиск, чтение страниц, GitHub, рисование), с живым «пульсом» текущего
+        let timeline = busy && self.side_hidden();
+        let last_user = msgs.iter().rposition(|m| m.role == ai::Role::User);
+        let step_from = last_user.map(|u| u + 1).unwrap_or(usize::MAX);
         let chips = self.ai_chips();
         let pad = self.s(12);
         let inner = cr.right - cr.left - pad * 2;
@@ -8939,7 +8944,8 @@ impl App {
                     }
                     add
                 };
-                for m in &msgs {
+                for (i, m) in msgs.iter().enumerate() {
+                    let step = timeline && i >= step_from;
                     if m.role == ai::Role::Ai && m.text.contains("```") {
                         // пузырь с кодом: плитки во всю ширину — считаем по тем же правилам, что и рисуем
                         let tile_w = bw - ip * 2 - self.s(4);
@@ -8962,7 +8968,7 @@ impl App {
                         continue;
                     }
                     let font = if m.role == ai::Role::Note { f.small } else { f.body };
-                    let maxw = if m.role == ai::Role::Note { inner } else { bw - ip * 2 };
+                    let maxw = if m.role == ai::Role::Note { if step { inner - self.s(17) } else { inner } } else { bw - ip * 2 };
                     let one = text_width(hdc, &m.text, font);
                     let w = if m.text.contains('\n') { maxw } else { one.min(maxw) + self.s(2) };
                     let h = self.text_h(hdc, &m.text, font, w);
@@ -8990,7 +8996,9 @@ impl App {
         SaveDC(hdc);
         IntersectClipRect(hdc, cr.left + 2, ct + 2, cr.right - 2, cr.bottom - 2);
         let mut y = cb - pad + scroll;
-        for (m, (w, h)) in msgs.iter().zip(blocks.iter()).rev() {
+        let mut rail_prev: Option<i32> = None;
+        for (i, (m, (w, h))) in msgs.iter().zip(blocks.iter()).enumerate().rev() {
+            let step = timeline && i >= step_from;
             y -= h;
             if y + h < ct {
                 break;
@@ -9067,15 +9075,45 @@ impl App {
                         }
                     }
                     ai::Role::Note => {
-                        let c = if m.text.starts_with('✓') {
-                            GREEN
-                        } else if m.text.starts_with('⚠') || m.text.starts_with('⚡') {
-                            if dark() { AMBER } else { RED }
+                        if step {
+                            // шаг таймлайна: точка на «рельсе» + текст с отступом; текущий шаг пульсирует
+                            let dot_x = cr.left + pad + self.s(5);
+                            let cy = y + h / 2;
+                            if let Some(py) = rail_prev {
+                                fill(hdc, &rect(dot_x - self.s(1), cy, dot_x + self.s(2), py), ai_accent_soft());
+                            }
+                            let is_active = busy && i + 1 == msgs.len();
+                            if is_active {
+                                let ph = ((self.ticks % 24) as f32 / 24.0 * std::f32::consts::TAU).sin();
+                                let rr = self.s(5) + (ph * self.s(2) as f32) as i32;
+                                disc(hdc, dot_x, cy, rr.max(self.s(4)) + self.s(2), ai_accent_soft(), ai_accent_soft());
+                                disc(hdc, dot_x, cy, self.s(3), ai_accent(), ai_accent());
+                            } else {
+                                disc(hdc, dot_x, cy, self.s(4), ai_accent(), ai_accent());
+                            }
+                            rail_prev = Some(cy);
+                            let c = if is_active {
+                                ai_accent()
+                            } else if m.text.starts_with('✓') {
+                                GREEN
+                            } else if m.text.starts_with('⚠') || m.text.starts_with('⚡') {
+                                if dark() { AMBER } else { RED }
+                            } else {
+                                INK2()
+                            };
+                            let r = rect(cr.left + pad + self.s(17), y + self.s(2), cr.right - pad, y + h);
+                            text(hdc, &m.text, &r, f.small, c, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
                         } else {
-                            INK2()
-                        };
-                        let r = rect(cr.left + pad, y + self.s(2), cr.left + pad + w + self.s(2), y + h);
-                        text(hdc, &m.text, &r, f.small, c, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                            let c = if m.text.starts_with('✓') {
+                                GREEN
+                            } else if m.text.starts_with('⚠') || m.text.starts_with('⚡') {
+                                if dark() { AMBER } else { RED }
+                            } else {
+                                INK2()
+                            };
+                            let r = rect(cr.left + pad, y + self.s(2), cr.left + pad + w + self.s(2), y + h);
+                            text(hdc, &m.text, &r, f.small, c, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                        }
                     }
                 }
             }
@@ -10700,6 +10738,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.fps_test_tick();
                     // монтаж: «жду ответ N с» и «идёт 1:23» на панели — раз в секунду
                     if a.tab == TAB_AI && a.ai_view == 0 && montage::busy() && a.ticks % 10 == 3 {
+                        a.invalidate();
+                    }
+                    // ИИ занят: живой таймлайн шагов и секундомер — перерисовываем
+                    if a.tab == TAB_AI && ai::BUSY.load(Relaxed) && a.ticks % 2 == 0 {
                         a.invalidate();
                     }
                     // клики на клавишах: перерисовать, когда клавиша зажата / отпущена (и счётчик на их странице)
