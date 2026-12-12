@@ -156,6 +156,116 @@ pub fn current_cap() -> Option<i32> {
     settings_files().first().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| read_cap(&t))
 }
 
+// ---------------- другие настройки самого Roblox (тот же файл) ----------------
+// То же, что игрок сам ставит в «Esc → Настройки»: меньше движения, прозрачность меню, размер текста.
+
+fn prop_key(name: &str) -> String {
+    format!("name=\"{name}\">")
+}
+
+fn read_prop(text: &str, name: &str) -> Option<String> {
+    let k = prop_key(name);
+    let i = text.find(&k)? + k.len();
+    Some(text[i..].chars().take_while(|c| *c != '<').collect::<String>().trim().to_string())
+}
+
+fn write_prop(text: &str, kind: &str, name: &str, val: Option<&str>) -> Option<String> {
+    let k = prop_key(name);
+    if let Some(i) = text.find(&k) {
+        let start = i + k.len();
+        let end = start + text[start..].find('<')?;
+        return Some(match val {
+            Some(v) => format!("{}{}{}", &text[..start], v, &text[end..]),
+            None => {
+                let ls = text[..i].rfind('<')?;
+                let le = end + text[end..].find('>')? + 1;
+                format!("{}{}", &text[..ls], &text[le..])
+            }
+        });
+    }
+    let v = val?;
+    let item = text.find("class=\"UserGameSettings\"")?;
+    let props = item + text[item..].find("<Properties>")? + "<Properties>".len();
+    Some(format!("{}\n\t\t\t<{kind} name=\"{name}\">{v}</{kind}>{}", &text[..props], &text[props..]))
+}
+
+fn prop_prev_file(name: &str) -> Option<PathBuf> {
+    Some(our_dir()?.join(format!("gbs_prev_{name}.txt")))
+}
+
+/// Записать настройки Roblox: (тип, имя, значение; None — вернуть, как было до нас).
+/// Только пока Roblox закрыт (он перезаписывает файл при выходе). Ok(сколько файлов).
+pub fn sync_props(want: &[(&str, &str, Option<String>)]) -> Result<usize, String> {
+    if want.is_empty() {
+        return Ok(0);
+    }
+    if crate::boost::roblox_running() {
+        return Err("Roblox открыт — поставлю, когда закроешь Roblox (или нажми «Перезапустить Roblox»).".into());
+    }
+    let files = settings_files();
+    if files.is_empty() {
+        return Err("Файл настроек Roblox ещё не создан — зайди в Roblox один раз.".into());
+    }
+    let mut n = 0;
+    for f in &files {
+        let Ok(mut text) = std::fs::read_to_string(f) else { continue };
+        if std::fs::metadata(f).map(|m| m.permissions().readonly()).unwrap_or(false) {
+            continue; // файл закреплён «только чтение» — не трогаем
+        }
+        let orig = text.clone();
+        for (kind, name, val) in want {
+            let Some(pf) = prop_prev_file(name) else { continue };
+            match val {
+                Some(v) => {
+                    if !pf.exists() {
+                        let _ = std::fs::create_dir_all(pf.parent().unwrap_or(Path::new(".")));
+                        let _ = std::fs::write(&pf, read_prop(&text, name).unwrap_or_else(|| "-".into()));
+                    }
+                    if read_prop(&text, name).as_deref() != Some(v.as_str()) {
+                        if let Some(t) = write_prop(&text, kind, name, Some(v.as_str())) {
+                            text = t;
+                        }
+                    }
+                }
+                None => {
+                    let Ok(prev) = std::fs::read_to_string(&pf) else { continue };
+                    let prev = prev.trim();
+                    let pv = if prev == "-" { None } else { Some(prev) };
+                    if let Some(t) = write_prop(&text, kind, name, pv) {
+                        text = t;
+                    }
+                }
+            }
+        }
+        if text == orig || std::fs::write(f, &text).is_ok() {
+            n += 1;
+        }
+    }
+    if n > 0 {
+        // вернули «как было» — прежние значения больше не нужны
+        for (_, name, val) in want {
+            if val.is_none() {
+                if let Some(pf) = prop_prev_file(name) {
+                    let _ = std::fs::remove_file(pf);
+                }
+            }
+        }
+        Ok(n)
+    } else {
+        Err("Не получилось записать настройки Roblox.".into())
+    }
+}
+
+/// Значение настройки Roblox сейчас (для отчёта).
+pub fn prop_now(name: &str) -> Option<String> {
+    settings_files().first().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| read_prop(&t, name))
+}
+
+/// Есть ли что вернуть (мы меняли эту настройку).
+pub fn prop_changed(name: &str) -> bool {
+    prop_prev_file(name).map_or(false, |p| p.exists())
+}
+
 // ---------------- свой курсор ----------------
 
 const ORIG: &str = ".autoclicker-orig";

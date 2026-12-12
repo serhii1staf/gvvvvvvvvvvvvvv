@@ -1,4 +1,7 @@
-//! Рисование: бумажная фактура, «бумажные» карточки, текст. Только GDI.
+//! Рисование: фон-картина (фото пляжа), бумажные карточки, текст. Только GDI.
+
+use std::cell::RefCell;
+use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -30,49 +33,117 @@ macro_rules! themed {
     };
 }
 
+// ---- палитра «тёплое окно»: светлое «Песок» и тёмное «Закат» ----
+// Светлая: кремовые панели на тёплом песке, терракота-акцент.
+// Тёмная:  тёплый уголь, янтарное свечение сверху (затмение), медные акценты.
 themed! {
-    INK = rgb(38, 34, 28), rgb(238, 228, 210);
-    INK2 = rgb(112, 102, 86), rgb(178, 166, 146);
-    INK3 = rgb(150, 139, 120), rgb(122, 112, 98);
-    CARD = rgb(250, 247, 239), rgb(46, 42, 38);
-    CARD_HOVER = rgb(236, 228, 211), rgb(62, 56, 49);
+    INK = rgb(51, 40, 32), rgb(243, 228, 209);
+    INK2 = rgb(111, 95, 79), rgb(190, 172, 150);
+    INK3 = rgb(150, 136, 120), rgb(125, 110, 92);
+    CARD = rgb(255, 253, 247), rgb(48, 39, 33);
+    CARD_HOVER = rgb(248, 240, 228), rgb(60, 49, 41);
     /// неактивная карточка
-    CARD_OFF = rgb(238, 232, 219), rgb(38, 35, 32);
-    SHADOW = rgb(208, 197, 176), rgb(16, 14, 12);
-    LINE = rgb(196, 184, 162), rgb(84, 76, 66);
-    /// выбранный вариант: тёмные чернила / в тёмной теме — янтарь
-    SEL = rgb(52, 47, 40), rgb(234, 190, 112);
-    SEL_HOVER = rgb(28, 25, 21), rgb(246, 206, 136);
-    SEL_TEXT = rgb(248, 243, 232), rgb(30, 25, 18);
-    SEL_SUB = rgb(196, 184, 160), rgb(92, 70, 36);
-    KRAFT_INK = rgb(74, 52, 26), rgb(244, 216, 170);
-    KRAFT_SUB = rgb(96, 70, 38), rgb(206, 176, 128);
+    CARD_OFF = rgb(238, 231, 219), rgb(37, 30, 25);
+    SHADOW = rgb(205, 193, 176), rgb(12, 9, 7);
+    LINE = rgb(226, 215, 201), rgb(78, 64, 53);
+    /// выбранный вариант: терракота / янтарная медь
+    SEL = rgb(176, 82, 44), rgb(199, 99, 47);
+    SEL_HOVER = rgb(159, 70, 38), rgb(216, 116, 60);
+    SEL_TEXT = rgb(254, 248, 240), rgb(254, 243, 229);
+    SEL_SUB = rgb(222, 190, 163), rgb(226, 186, 142);
+    /// чернила над шапкой (шапка теперь прозрачная, надпись кладём гало)
+    KRAFT_INK = rgb(96, 78, 62), rgb(243, 228, 209);
+    KRAFT_SUB = rgb(138, 120, 99), rgb(180, 162, 139);
     /// цвет свечения выбранного / активного
-    GLOW = rgb(190, 52, 36), rgb(240, 186, 96);
+    GLOW = rgb(201, 106, 47), rgb(229, 136, 76);
 }
 
-pub fn paper() -> (u8, u8, u8) {
-    if dark() { (33, 30, 27) } else { (243, 237, 224) }
-}
+/// Тон шапки (совпадает с верхом фона — шапка прозрачная одна с фоном).
 pub fn kraft() -> (u8, u8, u8) {
-    if dark() { (74, 56, 36) } else { (198, 165, 118) }
+    if dark() { (46, 34, 26) } else { (251, 246, 237) }
 }
-/// Обратная совместимость: картон для заголовка окна.
-pub const KRAFT: (u8, u8, u8) = (198, 165, 118);
-pub const RED: u32 = rgb(190, 52, 36);
-pub const RED_HOVER: u32 = rgb(170, 42, 28);
-pub const GREEN: u32 = rgb(46, 140, 72);
-pub const GREEN_HOVER: u32 = rgb(36, 120, 60);
-/// «включено, но здесь не работает» (не та программа / виден курсор)
-pub const AMBER: u32 = rgb(236, 172, 32);
 
-// ---------------- свечение и картинки (прямо в пикселях буфера) ----------------
+pub const RED: u32 = rgb(178, 74, 45);
+pub const RED_HOVER: u32 = rgb(157, 62, 38);
+pub const GREEN: u32 = rgb(96, 130, 80);
+pub const GREEN_HOVER: u32 = rgb(80, 112, 66);
+/// «включено, но здесь не работает» (не та программа / виден курсор)
+pub const AMBER: u32 = rgb(206, 146, 64);
+/// радиус скругления карточек (зарезервировано)
+#[allow(dead_code)]
+pub const RADIUS: i32 = 13;
+
+// ---------------- картинки поверх GDI (прямо в пикселях буфера) ----------------
 
 /// Буфер кадра: пиксели 0x00RRGGBB, сверху вниз.
 pub struct Px<'a> {
     pub p: &'a mut [u32],
     pub w: i32,
     pub h: i32,
+}
+
+thread_local! {
+    static GLASS: RefCell<Option<GlassSink>> = const { RefCell::new(None) };
+}
+struct GlassSink {
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+    alpha: f32,
+}
+
+/// «Жидкое стекло»: карточки в разделе «ИИ» рисуются полупрозрачными прямо в задний буфер —
+/// под ними сквозит космос (глубокий чёрный фон + летящие звёзды). Однопоточно (UI-поток).
+pub fn glass_on(bits: *mut u32, w: i32, h: i32) {
+    GLASS.with(|g| *g.borrow_mut() = Some(GlassSink { bits, w, h, alpha: 0.72 }));
+}
+pub fn glass_off() {
+    GLASS.with(|g| *g.borrow_mut() = None);
+}
+fn glass_bits() -> Option<(*mut u32, i32, i32, f32)> {
+    GLASS.with(|g| g.borrow().as_ref().map(|s| (s.bits, s.w, s.h, s.alpha)))
+}
+
+/// Мягкое заполнение скруглённого прямоугольника полупрозрачным цветом прямо в DIB.
+fn rounded_blend(bits: *mut u32, bw: i32, bh: i32, r: &RECT, rad: f32, c: (f32, f32, f32), alpha: f32) {
+    let (x0, y0) = (r.left.max(0), r.top.max(0));
+    let (x1, y1) = (r.right.min(bw), r.bottom.min(bh));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let (mx, my) = ((r.left + r.right) as f32 * 0.5, (r.top + r.bottom) as f32 * 0.5);
+    let (hw, hh) = ((r.right - r.left) as f32 * 0.5, (r.bottom - r.top) as f32 * 0.5);
+    let rad = rad.clamp(2.0, hw.min(hh));
+    for y in y0..y1 {
+        let py = y as f32 + 0.5 - my;
+        let row = (y * bw) as usize;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5 - mx;
+            // знаковое расстояние до скруглённого прямоугольника (SDF)
+            let qx = px.abs() - (hw - rad);
+            let qy = py.abs() - (hh - rad);
+            // внутренняя область без sqrt — большинство пикселей панели
+            let cov = if qx <= 0.0 && qy <= 0.0 {
+                1.0
+            } else {
+                let ax = qx.max(0.0);
+                let ay = qy.max(0.0);
+                let d = (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - rad;
+                if d >= 1.0 {
+                    continue; // снаружи
+                }
+                (0.5 - d).clamp(0.0, 1.0) // мягкий край ~1px
+            };
+            let a = alpha * cov;
+            if a <= 0.0 {
+                continue;
+            }
+            let i = row + x as usize;
+            let cur = unsafe { std::ptr::read(bits.add(i)) };
+            let out = blend(cur, c.0, c.1, c.2, a);
+            unsafe { std::ptr::write(bits.add(i), out) };
+        }
+    }
 }
 
 #[inline]
@@ -85,6 +156,50 @@ fn blend(dst: u32, r: f32, g: f32, b: f32, a: f32) -> u32 {
 }
 
 impl Px<'_> {
+    /// Еле заметный «далёкий свет» чёрной дыры, пробивающийся сквозь тёмные панели в разделе «ИИ»:
+    /// широкое холодное гало + тонкое тёплое кольцо аккреции. Очень тихо — панели не спорят с текстом.
+    pub fn deep_leak(&mut self, cx: i32, cy: i32, r: i32) {
+        if r <= 0 {
+            return;
+        }
+        // узкая граница пересчёта: дальше свет не виден вовсе
+        let span = (r as f32 * 2.6) as i32;
+        let x0 = (cx - span).max(0);
+        let x1 = (cx + span).min(self.w);
+        let y0 = (cy - span).max(0);
+        let y1 = (cy + span).min(self.h);
+        let rf = r as f32;
+        let cut2 = (rf * 2.6) * (rf * 2.6);
+        for y in y0..y1 {
+            let row = (y * self.w) as usize;
+            let dy = y as f32 + 0.5 - cy as f32;
+            for x in x0..x1 {
+                let dx = x as f32 + 0.5 - cx as f32;
+                let d2 = dx * dx + dy * dy;
+                if d2 > cut2 {
+                    continue;
+                }
+                let d = d2.sqrt();
+                // широкое холодно-фиолетовое гало (рациональный профиль — дешевле exp)
+                let halo = 0.055 / (1.0 + ((d - rf * 1.35) / (rf * 0.85)).powi(2));
+                // тёплое кольцо аккреции: тонкий Гаусс по радиусу r (exp — только рядом с кольцом)
+                let warm = if (d - rf).abs() < rf * 0.33 {
+                    let dop = 1.0 + 0.5 * ((-dx).max(0.0) / rf).min(1.0); // левое крыло ярче
+                    (-((d - rf) / (rf * 0.09)).powi(2)).exp() * 0.11 * dop
+                } else {
+                    0.0
+                };
+                if halo + warm < 0.004 {
+                    continue;
+                }
+                let i = row + x as usize;
+                let p = self.p[i];
+                let p = blend(p, 120.0, 108.0, 190.0, halo.min(1.0));
+                self.p[i] = blend(p, 255.0, 214.0, 148.0, warm.min(1.0));
+            }
+        }
+    }
+
     /// Мягкое свечение вокруг прямоугольника (внутрь не рисуем — там карточка).
     /// `bg` — чистый фон: если задан, свечение ложится только на него (текст и карточки рядом не трогает).
     pub fn glow(&mut self, r: &RECT, rad: i32, color: u32, strength: f32, bg: Option<&[u32]>) {
@@ -239,6 +354,17 @@ pub unsafe fn frame(hdc: HDC, r: &RECT, c: u32, w: i32) {
     DeleteObject(b);
 }
 
+/// Скруглённая рамка (для «нажатого» состояния скруглённых кнопок — FrameRect давал квадрат).
+pub unsafe fn frame_round(hdc: HDC, r: &RECT, c: u32, w: i32, rad: i32) {
+    let p = CreatePen(PS_SOLID, w.max(1), c);
+    let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    let op = SelectObject(hdc, p);
+    RoundRect(hdc, r.left, r.top, r.right, r.bottom, rad.max(2) * 2, rad.max(2) * 2);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(p);
+}
+
 /// Пунктирная рамка (как линия отреза на билете).
 pub unsafe fn dashed(hdc: HDC, r: &RECT, c: u32) {
     let pen = CreatePen(PS_DOT, 1, c);
@@ -259,13 +385,30 @@ pub unsafe fn hline_dotted(hdc: HDC, x1: i32, x2: i32, y: i32, c: u32, step: i32
     }
 }
 
-/// Бумажная карточка: тень со сдвигом + заливка + тонкая рамка.
-pub unsafe fn card(hdc: HDC, r: &RECT, fill_c: u32, border: u32, sh: i32) {
-    if sh > 0 {
-        fill(hdc, &rect(r.left + sh, r.top + sh, r.right + sh, r.bottom + sh), SHADOW());
+// ---------------- карточки и текст ----------------
+
+/// Скруглённая карточка плавает над тёплым фоном: заливка и волосяная рамка (без теней и «полосок»).
+pub unsafe fn card(hdc: HDC, r: &RECT, fill_c: u32, border: u32, _sh: i32) {
+    // «Жидкое стекло» (только раздел «ИИ»): панель полупрозрачна — космос сквозит сквозь неё
+    if let Some((bits, bw, bh, alpha)) = glass_bits() {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let rad = (w.min(h) as f32 * 0.3).clamp(8.0, 18.0);
+        rounded_blend(bits, bw, bh, r, rad, (((fill_c >> 16) & 0xFF) as f32, ((fill_c >> 8) & 0xFF) as f32, (fill_c & 0xFF) as f32), alpha);
+        let crad = rad as i32;
+        frame_round(hdc, r, border, 1, crad);
+        return;
     }
-    fill(hdc, r, fill_c);
-    frame(hdc, r, border, 1);
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let rad = ((w.min(h) * 3 / 10).clamp(8, 18)) * 2; // диаметр скругления для RoundRect
+    let b = CreateSolidBrush(fill_c);
+    let p = CreatePen(PS_SOLID, 1, border);
+    let ob = SelectObject(hdc, b);
+    let op = SelectObject(hdc, p);
+    RoundRect(hdc, r.left, r.top, r.right, r.bottom, rad, rad);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(b);
+    DeleteObject(p);
 }
 
 pub unsafe fn disc(hdc: HDC, cx: i32, cy: i32, rad: i32, c: u32, border: u32) {
@@ -403,7 +546,7 @@ pub unsafe fn blit_pixels(hdc: HDC, x: i32, y: i32, w: i32, h: i32, px: &[u32]) 
     StretchDIBits(hdc, x, y, w, h, 0, 0, w, h, px.as_ptr() as _, &bi, DIB_RGB_COLORS, SRCCOPY);
 }
 
-// ---------------- фактура ----------------
+// ---------------- фон окна: тёплый градиент ----------------
 
 struct Rng(u32);
 impl Rng {
@@ -420,72 +563,74 @@ impl Rng {
     }
 }
 
-fn px(c: (u8, u8, u8), d: i32) -> u32 {
-    let f = |v: u8| (v as i32 + d).clamp(0, 255) as u32;
-    f(c.0) << 16 | f(c.1) << 8 | f(c.2)
-}
-
-/// Верхняя граница «оторванного» края картонной шапки для столбца x.
-fn torn_edge(x: i32, base: i32, scale: f32, rng_seed: u32) -> i32 {
-    let p = (11.0 * scale).max(4.0);
-    let t = (x as f32 % p) / p;
-    let tooth = if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
-    let jitter = ((x as u32).wrapping_mul(2654435761).wrapping_add(rng_seed) >> 29) as f32 * 0.35 * scale;
-    base + (tooth * 4.0 * scale + jitter) as i32
-}
-
-/// Фон окна: бумага + картонная шапка высотой header с зубчатым краем и тенью.
-pub fn paper_texture(w: i32, h: i32, header: i32, scale: f32) -> Vec<u32> {
+/// Фон целиком: тёплый вертикальный градиент, верхнее свечение (в тёмной теме — «затмение» над горизонтом),
+/// зёрна бумаги и мягкая виньетка. Без фото — одна и та же картина тянется на любой размер окна.
+pub fn background_texture(w: i32, h: i32, _header: i32, _scale: f32) -> Vec<u32> {
     let (w, h) = (w.max(1), h.max(1));
+    let dark = dark();
     let mut out = vec![0u32; (w * h) as usize];
-    let mut rng = Rng(0x9E37_79B9);
-    let edge: Vec<i32> = (0..w).map(|x| torn_edge(x, header, scale, 7)).collect();
-    let (paper, kraft) = (paper(), kraft());
-    // волокна на светлой бумаге темнее фона, на тёмной — светлее
-    let fiber_sign = if dark() { -1 } else { 1 };
+    let mut rng = Rng(0x51F15EED);
 
-    // мягкие пятна (неравномерность бумаги)
-    let blotch = |x: i32, y: i32| -> i32 {
-        let fx = x as f32 / (90.0 * scale);
-        let fy = y as f32 / (70.0 * scale);
-        ((fx.sin() * 1.3 + (fy * 1.7 + fx * 0.6).sin() + (fy * 0.5).cos() * 0.8) * 1.4) as i32
-    };
+    // вертикальный градиент
+    let (top, bot) = if dark { ((47, 35, 27), (20, 15, 12)) } else { ((252, 247, 238), (232, 221, 207)) };
+    let mix = |a: u32, b: u32, t: f32| a as f32 + (b as f32 - a as f32) * t;
+    let mut row_col = Vec::with_capacity(h as usize);
+    for y in 0..h {
+        let t = y as f32 / (h - 1).max(1) as f32;
+        let ease = t * t * (3.0 - 2.0 * t); // плавный S-переход
+        row_col.push((
+            mix(top.0, bot.0, ease),
+            mix(top.1, bot.1, ease),
+            mix(top.2, bot.2, ease),
+        ));
+    }
+
+    // верхнее янтарное свечение (центр по x, чуть выше верхнего края)
+    let (gx, gy) = (w as f32 * 0.5, -h as f32 * 0.22);
+    let g_rad = (h as f32 * 0.95).max(w as f32 * 0.55);
+    let glow_col = if dark { (235, 148, 82) } else { (255, 240, 214) };
+    let glow_str = if dark { 1.0 } else { 0.72 };
+    // маленькое тёплое пятно слева внизу — живость сцены
+    let (lx, ly) = (w as f32 * 0.08, h as f32 * 1.02);
+    let l_rad = w as f32 * 0.42;
+    let l_col = if dark { (120, 62, 34) } else { (255, 249, 236) };
+    let l_str = if dark { 0.55 } else { 0.8 };
 
     for y in 0..h {
+        let (br, bgc, bb) = row_col[y as usize];
         for x in 0..w {
-            let e = edge[x as usize];
-            let n = rng.range(9) - 4;
-            let v = if y < e {
-                let grain = if rng.range(7) == 0 { -6 } else { 0 };
-                px(kraft, n + grain + blotch(x, y) * 2 - (y * 6 / e.max(1)))
-            } else {
-                let d = y - e;
-                let shade = if d < (4.0 * scale) as i32 { -14 + d * 14 / (4.0 * scale).max(1.0) as i32 } else { 0 };
-                // лёгкая виньетка у краёв
-                let edge_dist = x.min(w - 1 - x).min(h - 1 - y) as f32 / (24.0 * scale);
-                let vig = if edge_dist < 1.0 { (-(1.0 - edge_dist) * 7.0) as i32 } else { 0 };
-                px(paper, n / 2 + shade + blotch(x, y) + vig)
-            };
-            out[(y * w + x) as usize] = v;
+            let dxg = x as f32 - gx;
+            let dyg = y as f32 - gy;
+            let dg = (dxg * dxg + dyg * dyg).sqrt() / g_rad;
+            let ga = if dg < 1.0 { (1.0 - dg) * (1.0 - dg) * glow_str } else { 0.0 };
+            let dxl = x as f32 - lx;
+            let dyl = y as f32 - ly;
+            let dl = (dxl * dxl + dyl * dyl).sqrt() / l_rad;
+            let la = if dl < 1.0 { (1.0 - dl) * (1.0 - dl) * l_str } else { 0.0 };
+            let n = (rng.range(9) - 4) as f32;
+            let r = (br + (glow_col.0 as f32 - br) * ga * 0.85 + (l_col.0 as f32 - br) * la * 0.5 + n).clamp(0.0, 255.0) as u32;
+            let g = (bgc + (glow_col.1 as f32 - bgc) * ga * 0.85 + (l_col.1 as f32 - bgc) * la * 0.5 + n).clamp(0.0, 255.0) as u32;
+            let b = (bb + (glow_col.2 as f32 - bb) * ga * 0.85 + (l_col.2 as f32 - bb) * la * 0.5 + n).clamp(0.0, 255.0) as u32;
+            out[(y * w + x) as usize] = r << 16 | g << 8 | b;
         }
     }
 
-    // волокна
-    let fibers = (w * h) / (650.0 * scale * scale).max(1.0) as i32;
-    for _ in 0..fibers {
+    // тонкое «плетение» — редкие волокна, чтобы фон не был стерильным
+    let fiber_sign: f32 = if dark { 14.0 } else { -14.0 };
+    for _ in 0..((w * h) as f32 / 900.0) as i32 {
         let mut x = rng.range(w as u32) as f32;
         let mut y = rng.range(h as u32) as f32;
         let ang = rng.range(628) as f32 / 100.0;
-        let len = (6 + rng.range(18)) as f32 * scale;
+        let len = 5.0 + rng.range(15) as f32;
         let (dx, dy) = (ang.cos(), ang.sin());
-        let dark = (5 + rng.range(6)) * fiber_sign;
+        let d = (fiber_sign * (0.5 + rng.range(10) as f32 / 10.0)) as i32;
         let mut t = 0.0;
         while t < len {
             let (ix, iy) = (x as i32, y as i32);
             if ix >= 0 && iy >= 0 && ix < w && iy < h {
                 let i = (iy * w + ix) as usize;
                 let c = out[i];
-                let f = |s: u32| ((s & 0xFF) as i32 - dark).clamp(0, 255) as u32;
+                let f = |s: u32| ((s & 0xFF) as i32 + d).clamp(0, 255) as u32;
                 out[i] = f(c >> 16) << 16 | f(c >> 8) << 8 | f(c);
             }
             x += dx;
@@ -493,7 +638,32 @@ pub fn paper_texture(w: i32, h: i32, header: i32, scale: f32) -> Vec<u32> {
             t += 1.0;
         }
     }
+
+    // виньетка по углам
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let max_d = (cx * cx + cy * cy).sqrt();
+    let vig_str = if dark { 0.55 } else { 0.22 };
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let d = (dx * dx + dy * dy).sqrt() / max_d;
+            if d > 0.70 {
+                let k = 1.0 - (d - 0.70) * vig_str;
+                let i = (y * w + x) as usize;
+                out[i] = scale_px(out[i], k);
+            }
+        }
+    }
+
     out
+}
+
+/// Умножение цвета на коэффициент (сохраняет яркость по каналам).
+#[inline]
+fn scale_px(c: u32, k: f32) -> u32 {
+    let f = |s: u32| (((s & 0xFF) as f32 * k).clamp(0.0, 255.0)) as u32;
+    f(c >> 16) << 16 | f(c >> 8) << 8 | f(c)
 }
 
 /// Кружок-индикатор: premultiplied BGRA, с мягкой тенью и бликом.
@@ -601,4 +771,37 @@ pub fn scope_pixels(size: i32, d: i32, crosshair: bool) -> Vec<u32> {
         }
     }
     out
+}
+
+/// Картинку с прозрачностью (Img: 0xAABBGGRR, без premultiply) положить поверх того, что уже нарисовано.
+pub unsafe fn blit_rgba(hdc: HDC, x: i32, y: i32, img: &Img) {
+    if img.w <= 0 || img.h <= 0 {
+        return;
+    }
+    let mem = CreateCompatibleDC(hdc);
+    let mut bi: BITMAPINFO = std::mem::zeroed();
+    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = img.w;
+    bi.bmiHeader.biHeight = -img.h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    if !bmp.is_null() && !bits.is_null() {
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u32, img.px.len());
+        for (d, &p) in dst.iter_mut().zip(img.px.iter()) {
+            let a = p >> 24;
+            let r = (p & 0xFF) * a / 255;
+            let g = ((p >> 8) & 0xFF) * a / 255;
+            let b = ((p >> 16) & 0xFF) * a / 255;
+            *d = a << 24 | r << 16 | g << 8 | b;
+        }
+        let old = SelectObject(mem, bmp);
+        let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        AlphaBlend(hdc, x, y, img.w, img.h, mem, 0, 0, img.w, img.h, bf);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+    }
+    DeleteDC(mem);
 }

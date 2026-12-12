@@ -21,15 +21,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, PostMessageW, SetWindowsHookExW, HC_ACTION, MSG, MSLLHOOKSTRUCT,
-    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 /// Пауза «кнопка отпущена» в игровом режиме: от 1 кадра (60 FPS = 16,7 мс) с запасом.
-const GAME_GAP_MIN_MS: u64 = 20;
-const GAME_GAP_MAX_MS: u64 = 40;
+pub(crate) const GAME_GAP_MIN_MS: u64 = 20;
+pub(crate) const GAME_GAP_MAX_MS: u64 = 40;
 /// «Турбо»: пауза 8 мс — до ~60 кликов в секунду. Игра с FPS 120+ видит каждый клик,
 /// при 60 FPS часть кликов может склеиться (это предел самой игры, не автокликера).
-const TURBO_GAP_MS: u64 = 8;
+pub(crate) const TURBO_GAP_MS: u64 = 8;
 
 /// Метка наших собственных кликов (dwExtraInfo). Окно и хук игнорируют такие события.
 pub const MAGIC: usize = 0x4143_4C4B; // "ACLK"
@@ -40,6 +41,8 @@ pub const WM_APP_STATE: u32 = 0x8000 + 1;
 pub const WM_APP_RMB: u32 = 0x8000 + 2;
 /// Сообщение окну: пользователь кликнул по окну, которое выбирает «программой для работы».
 pub const WM_APP_PICKED: u32 = 0x8000 + 3;
+/// Сообщение окну: колесо переключило оружие — обнови круг слева внизу.
+pub const WM_APP_WEAPONS: u32 = 0x8000 + 25;
 
 pub const TRIGGER_LMB: u8 = 0; // включено + зажата ЛКМ -> кликает
 pub const TRIGGER_TOGGLE: u8 = 1; // клавиша: нажал — кликает, ещё раз — стоп
@@ -80,6 +83,40 @@ pub struct Shared {
     pub pick_y: AtomicI32,
     /// Турбо для игровых кликов (пауза 8 мс вместо 20).
     pub turbo: AtomicBool,
+}
+
+// ---------------- AFK: задержка старта и «экран не гаснет» ----------------
+/// Во сколько (клик-времени) можно начинать кликать. 0 — без задержки.
+static ARM_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// AFK: через сколько секунд начинать (после F6). 0 — сразу.
+pub fn arm(delay_secs: u32) {
+    ARM_DEADLINE_MS.store(if delay_secs > 0 { now_ms() + delay_secs as u64 * 1000 } else { 0 }, Relaxed);
+}
+/// Сколько осталось до первого клика (мс). 0 — можно.
+pub fn wait_left_ms() -> u64 {
+    ARM_DEADLINE_MS.load(Relaxed).saturating_sub(now_ms())
+}
+/// Выключились (или ушли со страницы): сбросить паузу и отпустить экран.
+pub fn disarm() {
+    ARM_DEADLINE_MS.store(0, Relaxed);
+    keep_awake(false);
+}
+/// «Экран не гаснет»: Windows не засыпает и не гасит экран, пока включено.
+pub fn keep_awake(on: bool) -> bool {
+    use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
+    let st = if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
+    let got = unsafe { SetThreadExecutionState(st) };
+    got != 0
+}
+/// Включить таймер сна заново (на выходе из программы).
+pub fn keep_awake_off() {
+    keep_awake(false);
+}
+/// Гейт в потоке кликера: до срабатывания таймера клики не идут.
+fn afk_gate_open() -> bool {
+    let d = ARM_DEADLINE_MS.load(Relaxed);
+    d == 0 || now_ms() >= d
 }
 
 pub static SHARED: Shared = Shared {
@@ -124,6 +161,11 @@ fn should_swallow_lmb() -> bool {
         && crate::filter::allowed()
 }
 
+/// Колесо переключило оружие — сказать окну, что надо обновить круг.
+pub fn post_weapons() {
+    post(WM_APP_WEAPONS, 0);
+}
+
 fn post(msg: u32, wp: usize) {
     let h = SHARED.hwnd.load(Relaxed);
     if h != 0 {
@@ -149,6 +191,26 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
     if code == HC_ACTION as i32 && lp != 0 {
         let ms = &*(lp as *const MSLLHOOKSTRUCT);
         if ms.dwExtraInfo != MAGIC {
+            // «Запись мыши»: нажатия кнопок и их позиции (клики по самому автокликеру не пишем)
+            if crate::macrorec::recording() {
+                if wp as u32 == WM_MOUSEMOVE {
+                    // движение — лёгкая вещь, без pick_kind: путь поверх нашего окна безвреден
+                    crate::macrorec::record_move(ms.pt.x, ms.pt.y);
+                }
+            }
+            if crate::macrorec::recording() {
+                let btn = match wp as u32 {
+                    WM_LBUTTONDOWN => Some(0u8),
+                    WM_RBUTTONDOWN => Some(1u8),
+                    WM_MBUTTONDOWN => Some(2u8),
+                    _ => None,
+                };
+                if let Some(b) = btn {
+                    if crate::filter::pick_kind(ms.pt.x, ms.pt.y) != 1 {
+                        crate::macrorec::record_click(ms.pt.x, ms.pt.y, b);
+                    }
+                }
+            }
             match wp as u32 {
                 WM_LBUTTONDOWN => {
                     // выбор окна игры. Клики по панели задач / рабочему столу (переключение на игру)
@@ -162,6 +224,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
                         post(WM_APP_PICKED, 0);
                         return 1;
                     }
+                    crate::rec::mark(crate::rec::MARK_SHOT);
                     let swallow = should_swallow_lmb();
                     SHARED.lmb_swallowed.store(swallow, Relaxed);
                     SHARED.phys_lmb.store(true, Relaxed);
@@ -181,12 +244,20 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: usize, lp: isize) -> isize {
                     }
                 }
                 WM_RBUTTONDOWN => {
+                    crate::rec::mark(crate::rec::MARK_AIM);
                     SHARED.phys_rmb.store(true, Relaxed);
                     post(WM_APP_RMB, 1);
                 }
                 WM_RBUTTONUP => {
                     SHARED.phys_rmb.store(false, Relaxed);
                     post(WM_APP_RMB, 0);
+                }
+                WM_MOUSEWHEEL => {
+                    // «Оружие»: колесо переключает ячейку (в игру уходит цифра 1..9)
+                    let delta = ((ms.mouseData >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    if crate::weapons::on_wheel(delta) {
+                        return 1;
+                    }
                 }
                 _ => {}
             }
@@ -243,7 +314,7 @@ fn send(inputs: &[INPUT]) {
 }
 
 /// Обычный клик: нажать + отпустить.
-fn click(button: u8) {
+pub(crate) fn click(button: u8) {
     let (d, u) = flags_for(button);
     send(&[mouse(d), mouse(u)]);
 }
@@ -256,7 +327,7 @@ fn reclick(button: u8) {
 }
 
 /// Сдвиг мыши на dx пикселей (туда и сразу обратно — на глаз не видно, прицел не сбивается).
-fn nudge(dx: i32) {
+pub(crate) fn nudge(dx: i32) {
     let mut i = mouse(MOUSEEVENTF_MOVE);
     unsafe {
         i.Anonymous.mi.dx = dx;
@@ -264,12 +335,12 @@ fn nudge(dx: i32) {
     send(&[i]);
 }
 
-fn press(button: u8, down: bool) {
+pub(crate) fn press(button: u8, down: bool) {
     let (d, u) = flags_for(button);
     send(&[mouse(if down { d } else { u })]);
 }
 
-fn notify() {
+pub(crate) fn notify() {
     post(WM_APP_STATE, 0);
 }
 
@@ -299,6 +370,10 @@ fn worker() {
     let mut held: Option<u8> = None; // какая кнопка мыши сейчас зажата нами
     let mut arm_presses = 0u64; // счётчик нажатий ЛКМ в момент включения
     let mut next = Instant::now();
+    let mut f10_was = false; // для F10 (макрос) — фронт нажатия
+    let mut play_idx = 0usize; // макрос: какой клик сейчас
+    let mut play_next = Instant::now(); // макрос: когда следующий
+    let mut was_playing = false; // макрос: было ли включено
 
     loop {
         if SHARED.quit.load(Relaxed) {
@@ -326,6 +401,49 @@ fn worker() {
             key_was = down;
         }
 
+        // ---------- макрос: F10 переключает проигрывание по кругу (F6 — общий стоп, через WM_APP_STATE) ----------
+        if !SHARED.capturing.load(Relaxed) {
+            let f10 = key_down(crate::macrorec::MAC_KEY);
+            if f10 != f10_was {
+                f10_was = f10;
+                if f10 {
+                    crate::macrorec::toggle_play();
+                    notify();
+                }
+            }
+        } else {
+            f10_was = key_down(crate::macrorec::MAC_KEY);
+        }
+        if crate::macrorec::playing() {
+            if !was_playing {
+                was_playing = true;
+                play_idx = 0;
+                play_next = Instant::now() + Duration::from_millis(120);
+            }
+            let n = crate::macrorec::count();
+            if n == 0 {
+                crate::macrorec::stop_play();
+                notify();
+            } else if Instant::now() >= play_next {
+                if let Some(ev) = crate::macrorec::event(play_idx) {
+                    crate::macrorec::fire(&ev);
+                }
+                play_idx += 1;
+                if play_idx >= n {
+                    play_idx = 0;
+                    play_next = Instant::now() + Duration::from_millis(crate::macrorec::LOOP_GAP_MS);
+                } else if let Some(ev) = crate::macrorec::event(play_idx) {
+                    // точка пути — не дольше 40 мс за шаг, клики ждут свой паузы как записано
+                    let cap = if ev.kind == 3 { 40 } else { 30_000 };
+                    play_next = Instant::now() + Duration::from_millis(ev.dt.min(cap));
+                } else {
+                    play_next = Instant::now() + Duration::from_millis(16);
+                }
+            }
+        } else {
+            was_playing = false;
+        }
+
         // ---------- вкл / выкл ----------
         let running = SHARED.running.load(Relaxed);
         if running != was_running {
@@ -336,9 +454,13 @@ fn worker() {
         }
 
         // ---------- кликаем ли прямо сейчас ----------
+        // макрос — отдельная штука: пока он играет, автокликер (AFK) не мешает — мы его пропускаем
+        let macro_playing = crate::macrorec::playing();
         let button = SHARED.button.load(Relaxed);
         let clicking = running
             && crate::filter::allowed()
+            && afk_gate_open()
+            && !macro_playing
             && match trigger {
                 TRIGGER_LMB => {
                     lmb_physically_down()
