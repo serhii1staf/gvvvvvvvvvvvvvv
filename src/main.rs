@@ -1651,11 +1651,12 @@ impl App {
     fn ai_prev_rect(&self) -> RECT {
         let (al, aw) = self.achat();
         let (l, w) = (al + aw + 10, self.cw() - aw - 10);
-        self.r(l, 114, w.max(120), 414 + self.ai_dy())
+        self.r(l, 114, w.max(120), 510 + self.ai_dy())
     }
     /// Высота полосы консоли под превью (0 — консоль пуста).
     fn ai_console_extra(&self) -> i32 {
-        if webview2::console_count() > 0 {
+        // полоса нужна и при ошибках, и просто когда живое превью открыто (молча «консоль чистая»)
+        if webview2::console_count() > 0 || webview2::active_visible() {
             self.s(20)
         } else {
             0
@@ -1666,24 +1667,29 @@ impl App {
         let p = self.ai_prev_rect();
         let hh = self.s(46);
         let ex = self.ai_console_extra();
-        rect(p.left + 2, p.top + hh + 1, p.right - 2, p.bottom - 2 - ex)
+        // место под футер зарезервировано всегда (геометрия не зависит от содержимого чата — иначе дёрганье при вводе)
+        let ft = if p.right - p.left >= self.s(300) { self.s(50) } else { 0 };
+        rect(p.left + 2, p.top + hh + 1, p.right - 2, p.bottom - 2 - ex - ft)
     }
     /// тонкая полоса-разделитель между чатом и превью (зона захвата мышкой)
     fn ai_split_rect(&self) -> RECT {
         let (al, aw) = self.achat();
-        self.r(al + aw + 1, 114, 8, 414 + self.ai_dy())
+        self.r(al + aw + 1, 114, 8, 510 + self.ai_dy())
     }
-    /// кнопки в шапке превью: «Копировать» слева, (для HTML) «Открыть в браузере» справа;
-    /// если открывать в браузере нечего — «Копировать» одна, прижата к правому краю
+    /// кнопки в футере под превью (там было пусто): во всю ширину, большие;
+    /// для HTML — «Копировать» слева и «Открыть в браузере» справа поровну, иначе «Копировать» одна
     fn ai_prev_btns(&self, web: bool) -> (RECT, Option<RECT>) {
         let p = self.ai_prev_rect();
-        let (t, b) = (p.top + self.s(9), p.top + self.s(9 + 27));
+        let ex = self.ai_console_extra();
+        let (t, b) = (p.bottom - 2 - ex - self.s(44), p.bottom - 2 - ex - self.s(6));
+        let gap = self.s(10);
         if web {
-            let open = rect(p.right - self.s(10 + 170), t, p.right - self.s(10), b);
-            let copy = rect(open.left - self.s(8 + 118), t, open.left - self.s(8), b);
+            let w = (p.right - p.left - self.s(20) - gap) / 2;
+            let copy = rect(p.left + self.s(10), t, p.left + self.s(10) + w, b);
+            let open = rect(copy.right + gap, t, p.right - self.s(10), b);
             (copy, Some(open))
         } else {
-            (rect(p.right - self.s(10 + 118), t, p.right - self.s(10), b), None)
+            (rect(p.left + self.s(10), t, p.right - self.s(10), b), None)
         }
     }
     /// можно ли открыть код в браузере как страницу (HTML/SVG)
@@ -3180,7 +3186,13 @@ impl App {
                     let ext = if lang == "svg" || code.trim_start().to_lowercase().starts_with("<svg") { "svg" } else { "html" };
                     let p = std::env::temp_dir().join(format!("autoclicker-preview.{ext}"));
                     match std::fs::write(&p, &code) {
-                        Ok(_) => open_url(&p.to_string_lossy()),
+                        Ok(_) => {
+                            if !open_url(&p.to_string_lossy()) {
+                                if let Ok(mut c) = ai::CHAT.lock() {
+                                    c.push(ai::Msg { role: ai::Role::Note, text: "Не вышло открыть браузер — открой превью в самой панели или поставь браузер по умолчанию".to_string() });
+                                }
+                            }
+                        }
                         Err(e) => {
                             if let Ok(mut c) = ai::CHAT.lock() {
                                 c.push(ai::Msg { role: ai::Role::Note, text: format!("Не вышло открыть в браузере: {e}") });
@@ -5825,8 +5837,12 @@ impl App {
             }
             if bg_space {
                 glass_on(bits as *mut u32, cw, ch);
+                DARK.store(true, Relaxed); // раздел «ИИ» — тёмный космос: светлые буквы, остальные разделы не трогаем
             }
             self.draw(mem, cw);
+            if bg_space {
+                DARK.store(self.settings.dark, Relaxed); // вернуть пользовательскую тему остальным вкладкам
+            }
             glass_off();
             GdiFlush();
             {
@@ -9592,15 +9608,6 @@ impl App {
                     card(hdc, &lr, CARD_HOVER(), LINE(), 0);
                     text(hdc, &lang.to_uppercase(), &lr, f.label, ai_accent_soft(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
-                // кнопки шапки рисуем и активируем, только если панель достаточно широкая
-                if p.right - p.left >= self.s(300) {
-                    let web = Self::ai_code_web(lang, code);
-                    let (copy, open) = self.ai_prev_btns(web);
-                    self.option(hdc, AI_PCOPY, &copy, "Копировать", false, f.small);
-                    if let Some(o) = open {
-                        self.option(hdc, AI_OPENB, &o, "Открыть в браузере", false, f.small);
-                    }
-                }
                 let web_live = webview2::active_visible() && Self::ai_code_web(&lang, code);
                 if web_live {
                     // тело панели закрывает дочернее окно WebView2 — код с подсветкой не нужен
@@ -9656,6 +9663,20 @@ impl App {
                 text(hdc, "Здесь появится живое превью того, что напишет ИИ: код с подсветкой, а веб-страницы — одной кнопкой «Открыть в браузере». Разделитель тянется мышкой.", &hint, f.small, INK3(), DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
             }
         }
+        // футер с действиями во всю ширину (место было пусто) — рисуем, только когда панель широкая и есть код
+        if let Some((lang, code)) = &data {
+            if p.right - p.left >= self.s(300) {
+                let web = Self::ai_code_web(lang, code);
+                let (copy, open) = self.ai_prev_btns(web);
+                // подложка-футер: чуть плотнее тела, чтобы кнопки читались на стекле
+                if let Some(o) = open {
+                    self.option(hdc, AI_PCOPY, &copy, "Копировать", false, f.body_b);
+                    self.option(hdc, AI_OPENB, &o, "Открыть в браузере", false, f.body_b);
+                } else {
+                    self.option(hdc, AI_PCOPY, &copy, "Копировать код", false, f.body_b);
+                }
+            }
+        }
         self.draw_preview_split(hdc);
         self.draw_console_strip(hdc, p);
     }
@@ -9664,8 +9685,8 @@ impl App {
     unsafe fn draw_console_strip(&self, hdc: HDC, p: RECT) {
         let lines = webview2::console_lines();
         let f = &self.fonts;
-        let body = self.ai_prev_body();
-        let strip = rect(p.left + 2, body.bottom, p.right - 2, p.bottom - 2);
+        let ex = self.ai_console_extra();
+        let strip = rect(p.left + 2, p.bottom - 2 - ex, p.right - 2, p.bottom - 2);
         if lines.is_empty() {
             // тихая зелёная полоска — место под превью работает даже без ошибок
             if webview2::active_visible() {
@@ -11655,12 +11676,14 @@ unsafe fn folder_icon(hdc: HDC, r: &RECT, c: u32, scale: f32) {
     fill(hdc, &rect(x, y + s(5.0), x + w, y + s(5.0) + t), c);
 }
 
-fn open_url(url: &str) {
+/// Открыть URL/файл в системном браузере. false — Windows отказала (нет браузера, файла и т.п.).
+fn open_url(url: &str) -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     let op = wide("open");
     let u = wide(url);
     unsafe {
-        ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null_mut(), null_mut(), SW_SHOWNORMAL);
+        let h = ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), null_mut(), null_mut(), SW_SHOWNORMAL);
+        h as isize > 32
     }
 }
 
