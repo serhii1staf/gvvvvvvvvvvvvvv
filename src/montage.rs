@@ -406,8 +406,9 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
     }
     live(true, |l| l.shots = bursts.iter().map(|b| off[b.0] + b.1).collect());
 
-    // 2. просмотр ВСЕЙ записи: 3 кадра в секунду (у длинных — реже, но не больше ~600 кадров)
-    let rate = (600.0 / total).min(3.0);
+    // 2. просмотр ВСЕЙ записи: чем гуще кадры, тем точнее поймём начало перестрелки и сам момент убийства.
+    //    ~2000 кадров на любое видео: у часовой записи — 1 кадр в 1,8 с (было 6 с); короткие ролики — до 2 fps
+    let rate = (2000.0 / total).min(2.0);
     let mut shots: Vec<(usize, f64)> = Vec::new();
     for (fi, d) in durs.iter().enumerate() {
         let n = ((d * rate).round() as usize).max(2);
@@ -868,7 +869,7 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
             auto_plan(&moments, &durs)
         }
     };
-    let added = complete_plan(&mut plan, &moments, &durs, want_action, want_effects);
+    let added = complete_plan(&mut plan, &moments, &durs, want_action, want_effects, &scans, &motion);
     if added > 0 {
         note(format!("ИИ пропустил {added} ярких момент(а) — добавил их сам."));
     }
@@ -876,7 +877,7 @@ fn run(cfg: &ai::Cfg, files: &[PathBuf], idea: &str) -> Result<PathBuf, String> 
         let gone = drop_deaths(&mut plan, &moments);
         if plan.segs.is_empty() {
             plan = auto_plan(&moments, &durs);
-            complete_plan(&mut plan, &moments, &durs, want_action, want_effects);
+            complete_plan(&mut plan, &moments, &durs, want_action, want_effects, &scans, &motion);
             drop_deaths(&mut plan, &moments);
         }
         if gone > 0 {
@@ -1213,9 +1214,51 @@ fn no_overlap(segs: &mut Vec<Seg>, moments: &[Moment]) {
     *segs = out;
 }
 
+/// Разворачиваем начало куска назад до начала боя: от `s.a` идём против времени, пока кадр «дышит» (движение
+/// выше тихой линии — 20-й перцентиль всего движения), и останавливаемся на двух «тихих» кадрах подряд или через 7 с.
+/// Так в ролик попадает ВЕСЬ бой — от первой стычки, а не только момент убийства.
+fn extend_to_fight_start(s: &mut Seg, scans: &[Scan], motion: &[f32]) {
+    let mut calm: Vec<f32> = motion.to_vec();
+    if calm.is_empty() {
+        return;
+    }
+    calm.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let calm = calm[calm.len() / 5] * 1.15;
+    let mut start = match (0..scans.len()).filter(|&i| scans[i].file == s.file && scans[i].t < s.a).max() {
+        Some(i) => i + 1,
+        None => return,
+    };
+    let back_limit = (s.a - 7.0).max(0.0);
+    let mut below = 0;
+    while start > 0 {
+        let i = start - 1;
+        if scans[i].file != s.file || scans[i].t < back_limit {
+            break;
+        }
+        if motion[i] <= calm {
+            below += 1;
+            if below >= 2 {
+                break;
+            }
+        } else {
+            below = 0;
+        }
+        start = i;
+    }
+    let a = (scans[start].t - 0.4).max(0.0);
+    if a < s.a - 0.9 {
+        s.a = a;
+    }
+}
+
 /// Дополнить план: если ИИ пропустил больше половины убийств — добавить их (ТОЛЬКО когда идея про моменты);
 /// у каждого куска — главный момент. Возвращает, сколько кусков добавлено.
-fn complete_plan(plan: &mut Plan, moments: &[Moment], durs: &[f64], want_action: bool, want_effects: bool) -> usize {
+fn complete_plan(plan: &mut Plan, moments: &[Moment], durs: &[f64], want_action: bool, want_effects: bool, scans: &[Scan], motion: &[f32]) -> usize {
+    if want_action {
+        for s in plan.segs.iter_mut() {
+            extend_to_fight_start(s, scans, motion);
+        }
+    }
     fn covered(p: &Plan, m: &Moment) -> bool {
         p.segs.iter().any(|s| s.file == m.file && m.t >= s.a - 0.3 && m.t <= s.b + 0.3)
     }
@@ -1226,7 +1269,7 @@ fn complete_plan(plan: &mut Plan, moments: &[Moment], durs: &[f64], want_action:
     if want_action && !missing.is_empty() && (missing.len() * 2 > strong.len() || plan.segs.len() <= 2) && len < 90.0 {
         let chrono = plan.segs.windows(2).all(|w| (w[0].file, w[0].a) <= (w[1].file, w[1].a));
         for m in missing.iter().take(20) {
-            plan.segs.push(Seg {
+            let mut seg = Seg {
                 file: m.file,
                 a: (m.t - 2.5).max(0.0),
                 b: (m.t + 1.3).min(durs[m.file]),
@@ -1235,7 +1278,9 @@ fn complete_plan(plan: &mut Plan, moments: &[Moment], durs: &[f64], want_action:
                 focus: Some(m.t),
                 effect: "zoom".into(),
                 hits: Vec::new(),
-            });
+            };
+            extend_to_fight_start(&mut seg, scans, motion);
+            plan.segs.push(seg);
             added += 1;
         }
         if chrono {

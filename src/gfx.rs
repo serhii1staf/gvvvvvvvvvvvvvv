@@ -267,23 +267,10 @@ pub unsafe fn hline_dotted(hdc: HDC, x1: i32, x2: i32, y: i32, c: u32, step: i32
 
 // ---------------- карточки и текст ----------------
 
-/// Скруглённая карточка плавает над тёплым фоном: мягкая ступенчатая тень, заливка, волосяная рамка.
-pub unsafe fn card(hdc: HDC, r: &RECT, fill_c: u32, border: u32, sh: i32) {
+/// Скруглённая карточка плавает над тёплым фоном: заливка, волосяная рамка и искра сверху (без ступенчатых теней).
+pub unsafe fn card(hdc: HDC, r: &RECT, fill_c: u32, border: u32, _sh: i32) {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     let rad = ((w.min(h) * 3 / 10).clamp(8, 18)) * 2; // диаметр скругления для RoundRect
-    if sh > 0 {
-        // тень-подложка: одна мягкая ступень чуть ниже карточки
-        let sh_col = SHADOW();
-        let b = CreateSolidBrush(sh_col);
-        let p = CreatePen(PS_SOLID, 1, sh_col);
-        let ob = SelectObject(hdc, b);
-        let op = SelectObject(hdc, p);
-        RoundRect(hdc, r.left + sh, r.top + sh, r.right + sh, r.bottom + sh, rad + 4, rad + 4);
-        SelectObject(hdc, ob);
-        SelectObject(hdc, op);
-        DeleteObject(b);
-        DeleteObject(p);
-    }
     let b = CreateSolidBrush(fill_c);
     let p = CreatePen(PS_SOLID, 1, border);
     let ob = SelectObject(hdc, b);
@@ -293,6 +280,13 @@ pub unsafe fn card(hdc: HDC, r: &RECT, fill_c: u32, border: u32, sh: i32) {
     SelectObject(hdc, op);
     DeleteObject(b);
     DeleteObject(p);
+    // искра: тонкая тёплая линия внутри верхней кромки (как глянец на матовом стекле)
+    let inner = if dark() { rgb(88, 72, 59) } else { rgb(255, 255, 252) };
+    let y = r.top + 1;
+    let inset = rad; // плоская часть верхней кромки (скругление занимает rad слева и справа)
+    if r.right - r.left > inset * 2 + 8 {
+        fill(hdc, &rect(r.left + inset, y, r.right - inset, y + 1), inner);
+    }
 }
 
 pub unsafe fn disc(hdc: HDC, cx: i32, cy: i32, rad: i32, c: u32, border: u32) {

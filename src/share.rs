@@ -178,3 +178,46 @@ pub fn start_vertical(p: PathBuf) {
         VBUSY.store(false, Relaxed);
     });
 }
+
+/// Положить текст в буфер обмена (CF_UNICODETEXT) — для «Копировать код» в чате с ИИ.
+pub fn copy_text(owner: isize, s: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let text: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = (text.len() * 2) as usize;
+    unsafe {
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(owner as _) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        if !opened {
+            return false;
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if h.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(h) as *mut u16;
+        if dst.is_null() {
+            GlobalFree(h);
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(text.as_ptr(), dst, text.len());
+        GlobalUnlock(h);
+        let ok = !SetClipboardData(CF_UNICODETEXT, h as _).is_null();
+        if !ok {
+            GlobalFree(h);
+        }
+        CloseClipboard();
+        ok
+    }
+}

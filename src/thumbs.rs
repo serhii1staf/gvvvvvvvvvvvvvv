@@ -88,6 +88,13 @@ pub fn forget(p: &Path) {
     }
 }
 
+/// Картинка из файла (превью из чата ИИ): декодируем как есть, максимум `maxw` по ширине.
+pub fn image_file(p: &Path, maxw: u32) -> Option<Img> {
+    let file = StorageFile::GetFileFromPathAsync(&clipedit::hs(p)).and_then(|a| a.join()).ok()?;
+    let ras: IRandomAccessStream = file.OpenReadAsync().ok()?.join().ok()?;
+    decode(&ras, maxw).ok().filter(|i| i.w > 0 && i.h > 0)
+}
+
 fn decode(ras: &IRandomAccessStream, maxw: u32) -> windows::core::Result<Img> {
     let dec = BitmapDecoder::CreateAsync(ras)?.join()?;
     let (pw, ph) = (dec.PixelWidth()?, dec.PixelHeight()?);

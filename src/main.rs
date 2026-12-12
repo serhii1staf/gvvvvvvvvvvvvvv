@@ -33,6 +33,7 @@ mod share;
 mod disk;
 mod sysinfo;
 mod update;
+mod preview;
 mod thumbs;
 mod fpsmeter;
 mod xhair;
@@ -84,7 +85,7 @@ const SB_C: i32 = 64;
 /// левый край содержимого вкладки
 const CX: i32 = SB + 26;
 const TAB_Y: i32 = 90;
-const TAB_H: i32 = 33;
+const TAB_H: i32 = 36;
 const TAB_GAP: i32 = 2;
 const WIN_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
@@ -187,6 +188,8 @@ const RBXOPENP: u32 = 282;
 const RBXOPENG: u32 = 283;
 const AI_SEND: u32 = 284;
 const AI_Q0: u32 = 285; // 285..=287
+const AI_COPY: u32 = 558; // «Копировать код» в чате (только когда ИИ прислал код)
+const AI_FULL: u32 = 559; // чат ИИ на весь экран / свернуть
 const AI_CLEAR: u32 = 288;
 const AI_MIC: u32 = 289;
 const AI_AUTO: u32 = 291;
@@ -434,6 +437,7 @@ struct Fonts {
     big: HFONT,
     stamp: HFONT,
     icon: HFONT,
+    code: HFONT,
 }
 
 impl Fonts {
@@ -452,6 +456,7 @@ impl Fonts {
             stamp: font(p(12.0), FW_BOLD as i32, false, "Consolas"),
             // значки Windows (микрофон, отправить, стоп) — гладкие, как текст
             icon: font(p(17.0), FW_NORMAL as i32, false, "Segoe MDL2 Assets"),
+            code: font(p(12.0), FW_NORMAL as i32, false, "Consolas"),
         }
     }
     unsafe fn delete(&self) {
@@ -598,6 +603,10 @@ struct App {
     restart_armed: u32,
     /// «Обновить?» ждём второго нажатия (до какого тика)
     upd_armed: u32,
+    /// кнопка, зажатая прямо сейчас (id) — «эффект нажатия»; 0 — нет
+    pressed: u32,
+    /// чат ИИ на весь экран (боковая панель скрыта)
+    ai_full: bool,
     /// когда сам перезапустить Roblox после смены его файлов (тик таймера; 0 — не надо)
     auto_rs: u32,
     restart_msg: String,
@@ -615,6 +624,8 @@ struct App {
     glows: RefCell<Vec<(RECT, i32, u32, f32)>>,
     /// иконки, которые нужно наложить на пиксельную фазу (x, y, имя, «выбрано», размер)
     icon_reqs: std::cell::RefCell<Vec<(i32, i32, &'static str, bool, i32)>>,
+    /// картинки-превью из ответов ИИ: (url, x, y, w, h) — рисуются в draw_images
+    chat_imgs: std::cell::RefCell<Vec<(String, i32, i32, i32, i32)>>,
     /// свой прицел поверх игры
     xhair: xhair::Crosshair,
     xh_img: Option<Img>,
@@ -775,6 +786,24 @@ fn level_label(v: f32) -> String {
     }
 }
 
+/// Плитка кода: всегда тёмный тёплый графит (как редактор), и в тёмной, и в светлой теме.
+#[inline]
+fn code_bg() -> u32 { rgb(34, 30, 27) }
+#[inline]
+fn code_line() -> u32 { rgb(84, 72, 60) }
+#[inline]
+fn code_fg() -> u32 { rgb(238, 229, 212) }
+#[inline]
+fn code_lang() -> u32 { rgb(243, 196, 106) }
+
+#[inline]
+fn push_run(out: &mut Vec<(bool, String, String)>, code: bool, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    out.push((code, text.to_string(), String::new()));
+}
+
 impl App {
     fn s(&self, v: i32) -> i32 {
         (v as f32 * self.scale).round() as i32
@@ -798,8 +827,13 @@ impl App {
         self.r(self.lw - WBTN_W * 3 - 14 - 70, 6, 70, 28)
     }
     /// ширина боковой панели сейчас
+    fn side_hidden(&self) -> bool {
+        self.ai_full && self.tab == TAB_AI
+    }
     fn sb(&self) -> i32 {
-        if self.side_compact { SB_C } else { SB }
+        if self.side_hidden() {
+            0
+        } else if self.side_compact { SB_C } else { SB }
     }
     /// насколько содержимое сдвинуто влево (панель свёрнута)
     fn dx(&self) -> i32 {
@@ -1018,13 +1052,12 @@ impl App {
     fn setbtn_rect(&self) -> RECT {
         self.r(self.lw - WBTN_W * 3 - 14 - 70 - 10 - 104 - 8 - 116, 6, 116, 28)
     }
-    /// оранжевая стрелка «обновление есть» — на правом верхнем углу кнопки «Настройки»
+    /// «↑» — скруглённая янтарная таблетка на правом верхнем углу кнопки «Настройки»
     fn upd_badge_rect(&self) -> RECT {
         let g = self.setbtn_rect();
-        let r = self.s(11);
-        let cx = g.right - self.s(2);
-        let cy = g.top + self.s(1);
-        rect(cx - r, cy - r, cx + r, cy + r)
+        let w = self.s(44);
+        let h = self.s(21);
+        rect(g.right - w - self.s(2), g.top - self.s(8), g.right - self.s(2), g.top - self.s(8) + h)
     }
     /// кнопка «Обновить до vX» на странице «Настройки»
     fn upd_btn_rect(&self) -> RECT {
@@ -1311,7 +1344,15 @@ impl App {
         self.r(CX + self.cw() - 46, 540 + self.ai_dy(), 46, 44)
     }
     fn ai_clear_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 370, 598 + self.ai_dy(), 112, 26)
+        self.r(CX + self.cw() - 382, 598 + self.ai_dy(), 120, 26)
+    }
+    /// «Копировать код» — слева от «На весь экран» (видна только когда ИИ прислал блок кода)
+    fn ai_copy_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 654, 598 + self.ai_dy(), 134, 26)
+    }
+    /// Чат ИИ на весь экран (скрывает боковое меню) / обратно
+    fn ai_full_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 508, 598 + self.ai_dy(), 116, 26)
     }
     fn ai_settings_rect(&self) -> RECT {
         self.r(CX + self.cw() - 250, 598 + self.ai_dy(), 250, 26)
@@ -1320,7 +1361,7 @@ impl App {
         if self.ai_view == 1 {
             self.row(476, 22)
         } else {
-            self.r(CX, 600 + self.ai_dy(), self.cw() - 390, 22)
+            self.r(CX, 600 + self.ai_dy(), self.cw() - 664, 22)
         }
     }
     // «Ключ и модель»
@@ -1448,9 +1489,11 @@ impl App {
 
     fn items(&self) -> Vec<(u32, RECT)> {
         let mut v = Vec::with_capacity(32);
-        for i in 0..TAB_NAMES.len() {
-            if !self.tab_hidden(i) {
-                v.push((Self::tab_id(i), self.tab_rect(i)));
+        if !self.side_hidden() {
+            for i in 0..TAB_NAMES.len() {
+                if !self.tab_hidden(i) {
+                    v.push((Self::tab_id(i), self.tab_rect(i)));
+                }
             }
         }
         match self.tab {
@@ -1786,6 +1829,10 @@ impl App {
                         v.push((AI_Q0 + i as u32, self.ai_q_rect(i)));
                     }
                 }
+                if self.ai_last_code().is_some() {
+                    v.push((AI_COPY, self.ai_copy_rect()));
+                }
+                v.push((AI_FULL, self.ai_full_rect()));
                 v.push((AI_CLEAR, self.ai_clear_rect()));
                 v.push((AI_MIC, self.ai_mic_rect()));
                 v.push((AI_SEND, self.ai_send_rect()));
@@ -1825,7 +1872,9 @@ impl App {
             }
         }
         v.push((STAMP, self.stamp_rect()));
-        v.push((SIDETAB, self.side_collapse_rect()));
+        if !self.side_hidden() {
+            v.push((SIDETAB, self.side_collapse_rect()));
+        }
         v.push((THEME, self.theme_rect()));
         if update::available().is_some() {
             v.push((SET_UPDATE, self.upd_badge_rect()));
@@ -1834,7 +1883,7 @@ impl App {
         for i in 0..3 {
             v.push((WBTN0 + i as u32, self.wbtn_rect(i)));
         }
-        if self.rbx_card() {
+        if self.rbx_card() && !self.side_hidden() {
             v.push((RBXPROF, self.rbx_prof_rect()));
             if self.rbx.in_game && self.rbx.place_id != 0 && !self.side_compact {
                 v.push((RBXGAME, self.rbx_game_rect()));
@@ -2628,6 +2677,21 @@ impl App {
                 let q = AI_QUESTIONS[(id - AI_Q0) as usize].1;
                 self.ai_send(Some(q));
                 return;
+            }
+            AI_COPY => {
+                if let Some(code) = self.ai_last_code() {
+                    let ok = share::copy_text(self.hwnd as isize, &code);
+                    if let Ok(mut c) = ai::CHAT.lock() {
+                        c.push(ai::Msg {
+                            role: ai::Role::Note,
+                            text: if ok { "✓ Код скопирован в буфер обмена".to_string() } else { "Не вышло скопировать — буфер обмена занят".into() },
+                        });
+                    }
+                }
+            }
+            AI_FULL => {
+                self.ai_full = !self.ai_full;
+                self.place_edit(); // нативное поле ввода ИИ едет вместе с каркасом
             }
             AI_CLEAR => {
                 ai::clear();
@@ -5183,6 +5247,7 @@ impl App {
 
         self.glows.borrow_mut().clear();
         self.icon_reqs.borrow_mut().clear();
+        self.chat_imgs.borrow_mut().clear();
         let boot_ms = self.boot.elapsed().as_secs_f32() * 1000.0;
         if boot_ms < SPLASH_MS {
             // экран загрузки; запоминаем его, чтобы потом плавно перейти к содержимому
@@ -5210,11 +5275,21 @@ impl App {
                         px.image(&im, x - im.w / 2, y - im.h / 2, false);
                     }
                 }
+                for (url, x, y, w, h) in self.chat_imgs.borrow_mut().drain(..) {
+                    if let Some(im) = preview::get(&url) {
+                        // вписать с сохранением пропорций
+                        let (iw, ih) = (im.w as f32, im.h as f32);
+                        let k = ((w as f32 / iw).min(h as f32 / ih)).min(1.0);
+                        let (dw, dh) = ((iw * k).round() as i32, (ih * k).round() as i32);
+                        let im = if dw != im.w || dh != im.h { im.fit(dw, dh) } else { im };
+                        px.image(&im, x + (w - im.w) / 2, y + (h - im.h) / 2, false);
+                    }
+                }
                 self.draw_images(&mut px);
             }
             // перетекание с пустого тёплого фона к странице
             if let Some(t0) = self.page_fade {
-                let t = (t0.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+                let t = (t0.elapsed().as_secs_f32() / 0.13).clamp(0.0, 1.0);
                 if t >= 1.0 {
                     self.page_fade = None;
                     KillTimer(self.hwnd, TIMER_PGF);
@@ -5263,16 +5338,22 @@ impl App {
 
     unsafe fn option(&self, hdc: HDC, id: u32, r: &RECT, txt: &str, selected: bool, f: HFONT) {
         let hov = self.hover == id;
-        let (bg, fg, sh) = if selected {
+        let prs = self.pressed == id;
+        let (bg, fg, sh) = if prs {
+            (if dark() { rgb(30, 25, 21) } else { rgb(224, 212, 193) }, INK(), 0)
+        } else if selected {
             (SEL(), SEL_TEXT(), self.s(2))
         } else if hov {
             (CARD_HOVER(), INK(), self.s(2))
         } else {
             (CARD(), INK(), self.s(2))
         };
-        card(hdc, r, bg, if selected { SEL() } else { INK3() }, sh);
+        card(hdc, r, bg, if selected && !prs { SEL() } else { LINE() }, sh);
+        if prs {
+            frame(hdc, &rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1), INK3(), 1);
+        }
         text(hdc, txt, r, f, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if selected {
+        if selected && !prs {
             self.glow(r, 8, GLOW(), if dark() { 0.22 } else { 0.12 });
         }
     }
@@ -5403,7 +5484,14 @@ impl App {
         let bs = self.s(18);
         let by = r.top + (r.bottom - r.top - bs) / 2;
         let bx = rect(r.left, by, r.left + bs, by + bs);
-        card(hdc, &bx, if self.hover == id { CARD_HOVER() } else { CARD() }, INK(), 0);
+        let bgc = if self.pressed == id {
+            if dark() { rgb(30, 25, 21) } else { rgb(224, 212, 193) }
+        } else if self.hover == id {
+            CARD_HOVER()
+        } else {
+            CARD()
+        };
+        card(hdc, &bx, bgc, INK(), 0);
         if on {
             check_mark(hdc, &bx, INK(), self.s(2).max(2));
         }
@@ -5435,27 +5523,30 @@ impl App {
             if sel {
                 card(hdc, &r, SEL(), SEL(), 0);
                 self.glow(&r, 14, GLOW(), if dark() { 0.42 } else { 0.3 });
+            } else if self.pressed == id {
+                card(hdc, &r, if dark() { rgb(30, 25, 21) } else { rgb(224, 212, 193) }, LINE(), 0);
             } else if hov {
                 card(hdc, &r, CARD_HOVER(), INK2(), self.s(2));
             } else {
                 card(hdc, &r, CARD(), LINE(), self.s(2));
             }
             let (icx, icy, isize_) = if compact {
-                ((r.left + r.right) / 2, (r.top + r.bottom) / 2, self.s(17))
+                ((r.left + r.right) / 2, (r.top + r.bottom) / 2, self.s(18))
             } else {
-                let cy0 = (r.top + r.bottom) / 2;
-                let tile = rect(r.left + self.s(5), cy0 - self.s(11), r.left + self.s(27), cy0 + self.s(11));
-                let ib = if sel { SEL_HOVER() } else { CARD_OFF() };
-                card(hdc, &tile, ib, ib, 0);
-                (r.left + self.s(16), (r.top + r.bottom) / 2, self.s(15))
+                (r.left + self.s(19), (r.top + r.bottom) / 2, self.s(19))
             };
+            if sel {
+                let cy0 = (r.top + r.bottom) / 2;
+                let bar = rect(r.left + self.s(1), cy0 - self.s(11), r.left + self.s(5), cy0 + self.s(11));
+                card(hdc, &bar, SEL_HOVER(), SEL_HOVER(), 0);
+            }
             if let Some(name) = icons::tab_name(i) {
                 self.icon_reqs.borrow_mut().push((icx, icy, name, sel, isize_));
             }
-            let pad = self.s(38);
-            let t1 = rect(r.left + pad, r.top + self.s(2), r.right - self.s(8), r.top + self.s(19));
+            let pad = self.s(42);
+            let t1 = rect(r.left + pad, r.top + self.s(3), r.right - self.s(8), r.top + self.s(21));
             text(hdc, name, &t1, f.body_b, fg, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            let t2 = rect(r.left + pad, r.top + self.s(18), r.right - self.s(8), r.bottom - self.s(2));
+            let t2 = rect(r.left + pad, r.top + self.s(19), r.right - self.s(8), r.bottom - self.s(2));
             text(hdc, cap, &t2, f.small, fg2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
 
@@ -5528,16 +5619,19 @@ impl App {
         }
         let open = self.tab == TAB_RBX;
         self.glow(gr, if open { 16 } else { 12 }, if i.in_game { GREEN } else { GLOW() }, if open { 0.45 } else if dark() { 0.30 } else { 0.16 });
-        // аватарка: кружок-подложка (картинка рисуется потом поверх)
-        let ax = gr.left + self.s(9);
+        // аватарка: круг-подложка + статус-точка в углу (картинка рисуется потом поверх)
+        let ax = gr.left + self.s(10);
         let ay = gr.top + self.s(6);
-        let ad = self.s(38);
+        let ad = self.s(40);
         disc(hdc, ax + ad / 2, ay + ad / 2, ad / 2 + self.s(1), CARD_HOVER(), if i.in_game { GREEN } else { LINE() });
         if self.avatar_px.is_none() {
             let r = rect(ax, ay, ax + ad, ay + ad);
             let ch: String = i.display.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "R".into());
             text(hdc, &ch, &r, f.body_b, INK2(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
+        // статус «в игре / в меню» — точка на самом аватаре, как в Discord
+        let sd = self.s(6);
+        disc(hdc, ax + ad - self.s(2), ay + ad - self.s(2), sd, if i.in_game { GREEN } else { AMBER }, CARD());
         let tx = ax + ad + self.s(9);
         let name = if !i.display.is_empty() {
             i.display.clone()
@@ -5546,7 +5640,7 @@ impl App {
         } else {
             "Roblox".to_string()
         };
-        text(hdc, &name, &rect(tx, gr.top + self.s(5), gr.right - self.s(6), gr.top + self.s(25)), f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(hdc, &name, &rect(tx, gr.top + self.s(5), gr.right - self.s(6), gr.top + self.s(24)), f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         let sub = if i.user_id == 0 {
             "профиль не найден".to_string()
         } else if i.user_name.is_empty() {
@@ -5554,29 +5648,32 @@ impl App {
         } else {
             format!("@{} · профиль ›", i.user_name)
         };
-        text(hdc, &sub, &rect(tx, gr.top + self.s(25), gr.right - self.s(6), gr.top + self.s(43)), f.small, if hp { INK() } else { INK2() }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        hline_dotted(hdc, gr.left + self.s(8), gr.right - self.s(8), gr.top + self.s(50), LINE(), self.s(3));
+        text(hdc, &sub, &rect(tx, gr.top + self.s(24), gr.right - self.s(6), gr.top + self.s(41)), f.small, if hp { INK() } else { INK2() }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        // тонкая линия-разделитель (без пунктира)
+        fill(hdc, &rect(gr.left + self.s(10), gr.top + self.s(51), gr.right - self.s(10), gr.top + self.s(52)), LINE());
         // игра
         let gx = gr.left + self.s(10);
-        let gy = gr.top + self.s(56);
-        let gd = self.s(30);
+        let gy = gr.top + self.s(57);
+        let gd = self.s(28);
         if i.in_game {
+            // чип игры: скруглённая плитка с иконкой + «N играют»
             if self.icon_px.is_none() {
                 card(hdc, &rect(gx, gy, gx + gd, gy + gd), CARD_HOVER(), LINE(), 0);
                 text(hdc, "▶", &rect(gx, gy, gx + gd, gy + gd), f.small, INK2(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
             let tx = gx + gd + self.s(8);
             let gname = if i.game_name.is_empty() { "Загружаю игру…".to_string() } else { i.game_name.clone() };
-            text(hdc, &gname, &rect(tx, gy - self.s(3), gr.right - self.s(6), gy + self.s(15)), f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(hdc, &gname, &rect(tx, gy - self.s(2), gr.right - self.s(16), gy + self.s(15)), f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             let online = if i.playing > 0 {
                 format!("{} {} · открыть ›", group(i.playing), plural(i.playing, "играет", "играют", "играют"))
             } else {
                 "открыть игру ›".to_string()
             };
-            text(hdc, &online, &rect(tx, gy + self.s(15), gr.right - self.s(6), gy + self.s(32)), f.small, if hg { INK() } else { INK2() }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(hdc, &online, &rect(tx, gy + self.s(14), gr.right - self.s(16), gy + self.s(30)), f.small, if hg { INK() } else { INK2() }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else {
-            disc(hdc, gx + self.s(6), gy + gd / 2, self.s(5), GREEN, rgb(25, 80, 40));
-            text(hdc, "Roblox открыт · в меню", &rect(gx + self.s(18), gy, gr.right - self.s(6), gy + gd), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            // не в игре: янтарная точка + «в лобби» — спокойное состояние
+            disc(hdc, gx + self.s(5), gy + gd / 2, self.s(4), AMBER, rgb(150, 106, 8));
+            text(hdc, "Roblox открыт · в лобби", &rect(gx + self.s(17), gy, gr.right - self.s(6), gy + gd), f.small, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
     }
 
@@ -6153,14 +6250,20 @@ impl App {
     /// Кнопка-действие (тёмная, как «Выбрать…»).
     unsafe fn action_btn(&self, hdc: HDC, id: u32, r: &RECT, txt: &str, accent: bool) {
         let hov = self.hover == id;
-        let bg = match (accent, hov) {
-            (true, false) => RED,
-            (true, true) => RED_HOVER,
-            (false, false) => SEL(),
-            (false, true) => SEL_HOVER(),
+        let prs = self.pressed == id;
+        let bg = match (accent, hov, prs) {
+            (true, _, true) => RED_HOVER,
+            (true, false, _) => RED,
+            (true, true, _) => RED_HOVER,
+            (false, false, false) => SEL(),
+            (false, true, false) => SEL_HOVER(),
+            (false, _, true) => SEL_HOVER(),
         };
         card(hdc, r, bg, bg, self.s(2));
-        if accent {
+        if prs {
+            frame(hdc, &rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1), SEL_SUB(), 1);
+        }
+        if accent && !prs {
             self.glow(r, 10, RED, if dark() { 0.3 } else { 0.16 });
         }
         let fg = if accent { rgb(250, 244, 232) } else { SEL_TEXT() };
@@ -8410,6 +8513,11 @@ impl App {
                 (m.role == ai::Role::Note, m.role == ai::Role::User).hash(&mut h);
                 m.text.hash(&mut h);
             }
+            for m in &msgs {
+                for u in preview::image_urls(&m.text) {
+                    preview::slot_state(&u).hash(&mut h);
+                }
+            }
             h.finish()
         };
         let cached = {
@@ -8421,13 +8529,59 @@ impl App {
             None => {
                 let mut blocks: Vec<(i32, i32)> = Vec::with_capacity(msgs.len()); // (ширина, высота)
                 let mut total = 0;
+                // картинки-ссылки в ответе: место под изображение (или плитку «Загружаю…»)
+                let img_extra = |m: &ai::Msg| -> i32 {
+                    let mut add = 0;
+                    for url in preview::image_urls(&m.text) {
+                        match preview::slot_state(&url) {
+                            1 => {
+                                if let Some(im) = preview::get(&url) {
+                                    let iw = bw - ip * 2 - self.s(2);
+                                    let ih = ((iw as f32) * im.h.max(1) as f32 / im.w.max(1) as f32).round() as i32;
+                                    add += self.s(2) + ih.min(self.s(240)) + self.s(4);
+                                }
+                            }
+                            2 => {}
+                            _ => add += self.s(2) + self.s(74) + self.s(4),
+                        }
+                    }
+                    add
+                };
                 for m in &msgs {
+                    if m.role == ai::Role::Ai && m.text.contains("```") {
+                        // пузырь с кодом: плитки во всю ширину — считаем по тем же правилам, что и рисуем
+                        let tile_w = bw - ip * 2 - self.s(4);
+                        let mut h = 0;
+                        for (is_code, body, lang) in Self::chat_runs(&m.text) {
+                            if is_code {
+                                let mut th = self.text_h(hdc, &body, f.code, tile_w - self.s(18)) + self.s(14);
+                                if !lang.is_empty() {
+                                    th += self.s(15);
+                                }
+                                h += th + self.s(6);
+                            } else {
+                                h += self.text_h(hdc, body.trim_end(), f.body, bw - ip * 2 - self.s(4)) + self.s(6);
+                            }
+                        }
+                        h = (h - self.s(6)).max(self.s(10));
+                        let h = h + img_extra(m);
+                        blocks.push((bw, h + ip * 2 - self.s(2)));
+                        total += blocks.last().unwrap().1 + gap;
+                        continue;
+                    }
                     let font = if m.role == ai::Role::Note { f.small } else { f.body };
                     let maxw = if m.role == ai::Role::Note { inner } else { bw - ip * 2 };
                     let one = text_width(hdc, &m.text, font);
                     let w = if m.text.contains('\n') { maxw } else { one.min(maxw) + self.s(2) };
                     let h = self.text_h(hdc, &m.text, font, w);
-                    let (bwid, bh) = if m.role == ai::Role::Note { (w, h + self.s(4)) } else { (w + ip * 2, h + ip * 2 - self.s(2)) };
+                    let (mut bwid, mut bh) = if m.role == ai::Role::Note { (w, h + self.s(4)) } else { (w + ip * 2, h + ip * 2 - self.s(2)) };
+                    if m.role == ai::Role::Ai {
+                        let extra = img_extra(m);
+                        if extra > 0 {
+                            bwid = bw;
+                            bh += extra;
+                        }
+                    }
                     blocks.push((bwid, bh));
                     total += bh + gap;
                 }
@@ -8460,8 +8614,65 @@ impl App {
                     ai::Role::Ai => {
                         let r = rect(cr.left + pad, y, cr.left + pad + w, y + h);
                         card(hdc, &r, CARD_HOVER(), LINE(), 0);
-                        let tr = rect(r.left + ip, r.top + ip - self.s(1), r.right - ip + self.s(2), r.bottom);
-                        text(hdc, &m.text, &tr, f.body, INK(), DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                        let imgs = preview::image_urls(&m.text);
+                        let mut yy = r.top + ip - self.s(1);
+                        if m.text.contains("```") {
+                            let tile_w = bw - ip * 2 - self.s(4);
+                            for (is_code, body, lang) in Self::chat_runs(&m.text) {
+                                if is_code {
+                                    let pad_code = self.s(8);
+                                    let mut th = self.text_h(hdc, &body, f.code, tile_w - self.s(18)) + self.s(14);
+                                    let has_lang = !lang.is_empty();
+                                    if has_lang {
+                                        th += self.s(15);
+                                    }
+                                    let tile = rect(r.left + ip, yy, r.left + ip + tile_w, yy + th);
+                                    card(hdc, &tile, code_bg(), code_line(), 0);
+                                    fill(hdc, &rect(tile.left, tile.top + self.s(7), tile.left + self.s(3), tile.bottom - self.s(7)), SEL_HOVER());
+                                    let mut ty = tile.top + pad_code - self.s(2);
+                                    if has_lang {
+                                        let lr = rect(tile.left + pad_code + self.s(3), ty, tile.right - pad_code, ty + self.s(14));
+                                        text(hdc, &lang.to_uppercase(), &lr, f.label, code_lang(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                                        ty += self.s(15);
+                                    }
+                                    let cr2 = rect(tile.left + pad_code + self.s(3), ty, tile.right - self.s(2), tile.bottom - pad_code + self.s(2));
+                                    text(hdc, &body, &cr2, f.code, code_fg(), DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                                    yy += th + self.s(6);
+                                } else {
+                                    let th = self.text_h(hdc, body.trim_end(), f.body, bw - ip * 2 - self.s(4));
+                                    let tr = rect(r.left + ip, yy, r.right - ip, yy + th + self.s(2));
+                                    text(hdc, body.trim_end(), &tr, f.body, INK(), DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                                    yy += th + self.s(6);
+                                }
+                            }
+                        } else {
+                            let tr = rect(r.left + ip, yy, r.right - ip + self.s(2), r.bottom);
+                            text(hdc, &m.text, &tr, f.body, INK(), DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                            yy += self.text_h(hdc, &m.text, f.body, bw - ip * 2 - self.s(4)) + self.s(6);
+                        }
+                        // картинки-превью (если есть)
+                        for url in &imgs {
+                            let iw = bw - ip * 2 - self.s(2);
+                            match preview::slot_state(url) {
+                                1 => {
+                                    if let Some(im) = preview::get(url) {
+                                        let ih = ((iw as f32) * im.h.max(1) as f32 / im.w.max(1) as f32).round() as i32;
+                                        let ih = ih.min(self.s(240));
+                                        let ir = rect(r.left + ip + self.s(1), yy + self.s(2), r.left + ip + self.s(1) + iw, yy + self.s(2) + ih);
+                                        card(hdc, &ir, code_bg(), code_line(), 0);
+                                        self.chat_imgs.borrow_mut().push((url.clone(), ir.left + self.s(2), ir.top + self.s(2), ir.right - ir.left - self.s(4), ir.bottom - ir.top - self.s(4)));
+                                        yy += self.s(2) + ih + self.s(4);
+                                    }
+                                }
+                                2 => {}
+                                _ => {
+                                    let ir = rect(r.left + ip + self.s(1), yy + self.s(2), r.left + ip + self.s(1) + iw, yy + self.s(2) + self.s(74));
+                                    card(hdc, &ir, CARD_OFF(), LINE(), 0);
+                                    text(hdc, "Загружаю картинку…", &ir, f.small, INK3(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                                    yy += self.s(2) + self.s(74) + self.s(4);
+                                }
+                            }
+                        }
                     }
                     ai::Role::Note => {
                         let c = if m.text.starts_with('✓') {
@@ -8525,9 +8736,103 @@ impl App {
         } else {
             format!("⚠ {}: вставь ключ", ai::PROVIDERS[pi].name)
         };
+        if self.ai_last_code().is_some() {
+            self.option(hdc, AI_COPY, &self.ai_copy_rect(), "Копировать код", false, f.small);
+        }
+        self.option(hdc, AI_FULL, &self.ai_full_rect(), if self.ai_full { "Свернуть" } else { "На весь экран" }, false, f.small);
         self.option(hdc, AI_SETTINGS, &self.ai_settings_rect(), &st, false, f.small);
         self.option(hdc, AI_CLEAR, &self.ai_clear_rect(), "Очистить", false, f.small);
         self.checkbox(hdc, AI_AUTO, &self.ai_auto_rect(), "ИИ сам включает функции программы", self.settings.ai_auto);
+    }
+
+    /// Разбить текст на куски: обычный текст и блоки кода (``` … ```).
+    /// Возвращает (это_код, текст, метка_языка). Новая модель — один простой проход, без переразбора.
+    fn chat_runs(text: &str) -> Vec<(bool, String, String)> {
+        let mut out: Vec<(bool, String, String)> = Vec::new();
+        let mut rest = text;
+        let mut code = false;
+        loop {
+            match rest.find("```") {
+                None => {
+                    push_run(&mut out, code, rest);
+                    break;
+                }
+                Some(a) => {
+                    push_run(&mut out, code, &rest[..a]);
+                    let after = &rest[a + 3..];
+                    if code {
+                        code = false;
+                        rest = after;
+                    } else {
+                        code = true;
+                        // метка языка первой строкой («rust») — короткое слово до перевода строки
+                        let (lang, body) = match after.find('\n') {
+                            Some(nl) => {
+                                let first = after[..nl].trim();
+                                let looks_lang = !first.is_empty()
+                                    && first.chars().count() <= 16
+                                    && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '#' || c == '+' || c == '-' || c == '_');
+                                if looks_lang { (first.to_string(), &after[nl + 1..]) } else { (String::new(), after) }
+                            }
+                            None => (String::new(), after),
+                        };
+                        // тело кода — до закрывающих ``` или до конца текста
+                        match body.find("```") {
+                            Some(b) => {
+                                out.push((true, body[..b].trim_end().to_string(), lang));
+                                code = false;
+                                rest = &body[b + 3..];
+                            }
+                            None => {
+                                out.push((true, body.trim_end().to_string(), lang));
+                                code = false;
+                                rest = "";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // пустые куски выкидываем, но метки кода схлопываются выше
+        out.into_iter().filter(|(c, t, _)| *c || !t.trim().is_empty()).collect()
+    }
+
+    /// Последний ответ ИИ, в котором был блок кода (``` … ```) — склеенные блоки или None.
+    fn ai_last_code(&self) -> Option<String> {
+        let msgs = ai::CHAT.lock().ok()?;
+        let m = msgs.iter().rev().find(|m| m.role == ai::Role::Ai)?;
+        let mut out: Vec<String> = Vec::new();
+        let mut rest = m.text.as_str();
+        loop {
+            let Some(a) = rest.find("```") else { break };
+            let after = &rest[a + 3..];
+            let (body, next) = match after.find("```") {
+                Some(b) => (&after[..b], &after[b + 3..]),
+                None => (after, ""),
+            };
+            // убрать метку языка в первой строке («rust», «python», …), если она короткая
+            let body = match body.find('\n') {
+                Some(nl) => {
+                    let first = body[..nl].trim();
+                    let looks_lang = first.chars().count() <= 16
+                        && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '#' || c == '+' || c == '-' || c == '_');
+                    if looks_lang { body[nl + 1..].trim() } else { body.trim() }
+                }
+                None => body.trim(),
+            };
+            if !body.is_empty() {
+                out.push(body.to_string());
+            }
+            if next.is_empty() {
+                break;
+            }
+            rest = next;
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out.join("\n\n"))
+        }
     }
 
     /// Панель ИИ-монтажа (GDI-часть; кадры рисуются в draw_images). Возвращает, где начинается чат.
@@ -9322,17 +9627,19 @@ impl App {
             let tt = rect(sr.left + self.s(32), sr.top, sr.right - self.s(6), sr.bottom);
             text(hdc, "Настройки", &tt, f.body_b, ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
-        // оранжевая стрелка: на GitHub вышла версия посвежее — нажми, поставлю сама
+        // янтарная таблетка «↑»: на GitHub вышла версия посвежее — нажми, поставлю сама
         if update::available().is_some() {
             let br = self.upd_badge_rect();
-            let bcx = (br.left + br.right) / 2;
-            let bcy = (br.top + br.bottom) / 2;
-            disc(hdc, bcx, bcy, (br.right - br.left) / 2, rgb(217, 119, 6), rgb(160, 84, 0));
+            let hov = self.hover == SET_UPDATE;
+            card(hdc, &br, if hov { rgb(234, 138, 24) } else { rgb(217, 119, 6) }, rgb(160, 84, 0), 0);
+            self.glow(&br, 9, rgb(217, 119, 6), 0.3);
             let ar = rect(br.left, br.top, br.right, br.bottom);
             text(hdc, "↑", &ar, f.body_b, rgb(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
 
-        self.draw_tabs(hdc);
+        if !self.side_hidden() {
+            self.draw_tabs(hdc);
+        }
         match self.tab {
             TAB_SET => self.draw_settings(hdc),
             TAB_CLICKER => self.draw_clicker(hdc, &hk),
@@ -9565,6 +9872,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_LBUTTONUP => {
+            if a.pressed != 0 {
+                a.pressed = 0;
+                a.invalidate();
+            }
             if a.ed_drag {
                 a.ed_drag = false;
                 ReleaseCapture();
@@ -9745,9 +10056,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetCapture(hwnd);
                 a.ed_drag_to(x_of(lp));
             }
+            a.pressed = id;
             if id != 0 {
                 a.on_click(id);
             }
+            a.invalidate();
             0
         }
         WM_COMMAND => {
@@ -10504,6 +10817,8 @@ fn main() {
             restarting: false,
             restart_armed: 0,
             upd_armed: 0,
+            pressed: 0,
+            ai_full: false,
             auto_rs: 0,
             restart_msg: String::new(),
             msg_until: 0,
@@ -10515,6 +10830,7 @@ fn main() {
             icon_px: None,
             glows: RefCell::new(Vec::new()),
             icon_reqs: std::cell::RefCell::new(Vec::new()),
+            chat_imgs: std::cell::RefCell::new(Vec::new()),
             xhair: xhair::Crosshair::new(hinst),
             xh_img: None,
             gpu_n: 0,
@@ -10614,6 +10930,7 @@ fn main() {
         rec::set_notify(hwnd as isize);
         clipedit::set_notify(hwnd as isize);
         thumbs::set_notify(hwnd as isize);
+        preview::set_notify(hwnd as isize);
         player::set_notify(hwnd as isize);
         overlay::init(hinst);
         if let Some(a) = app() {
