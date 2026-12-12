@@ -2,7 +2,6 @@
 //! Всё тихо: если не скачалось — просто не показываем (чат без заглушек).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
@@ -37,7 +36,7 @@ pub fn set_notify(hwnd: isize) {
 pub fn image_urls(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0usize;
-    while i < bytes.len() && out.len() < 2 {
+    while i < text.len() && out.len() < 2 {
         let rest = &text[i..];
         let Some(a) = rest.find("https://").or_else(|| rest.find("http://")) else { break };
         let start = i + a;
@@ -122,6 +121,3 @@ fn download(url: &str) -> Option<Img> {
     crate::thumbs::image_file(&p, 640)
 }
 
-pub fn cache_dir() -> PathBuf {
-    std::env::temp_dir().join("ac_ai_prev")
-}

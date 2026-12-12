@@ -1218,6 +1218,9 @@ fn no_overlap(segs: &mut Vec<Seg>, moments: &[Moment]) {
 /// выше тихой линии — 20-й перцентиль всего движения), и останавливаемся на двух «тихих» кадрах подряд или через 7 с.
 /// Так в ролик попадает ВЕСЬ бой — от первой стычки, а не только момент убийства.
 fn extend_to_fight_start(s: &mut Seg, scans: &[Scan], motion: &[f32]) {
+    if s.b - s.a >= 12.0 {
+        return; // и так длинный кусок — не растягиваем дальше
+    }
     let mut calm: Vec<f32> = motion.to_vec();
     if calm.is_empty() {
         return;
