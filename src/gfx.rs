@@ -91,6 +91,42 @@ fn blend(dst: u32, r: f32, g: f32, b: f32, a: f32) -> u32 {
 }
 
 impl Px<'_> {
+    /// Еле заметный «далёкий свет» чёрной дыры, пробивающийся сквозь тёмные панели в разделе «ИИ»:
+    /// широкое холодное гало + тонкое тёплое кольцо аккреции. Очень тихо — панели не спорят с текстом.
+    pub fn deep_leak(&mut self, cx: i32, cy: i32, r: i32) {
+        if r <= 0 {
+            return;
+        }
+        let x0 = (cx - r * 4).max(0);
+        let x1 = (cx + r * 4).min(self.w);
+        let y0 = (cy - r * 4).max(0);
+        let y1 = (cy + r * 4).min(self.h);
+        let rf = r as f32;
+        for y in y0..y1 {
+            let row = (y * self.w) as usize;
+            let dy = y as f32 + 0.5 - cy as f32;
+            for x in x0..x1 {
+                let dx = x as f32 + 0.5 - cx as f32;
+                let d = (dx * dx + dy * dy).sqrt();
+                let dr = d / rf;
+                // широкое холодно-фиолетовое гало вокруг (как у фотона удерживаемого света)
+                let halo = (-((dr - 1.1).max(0.0)) * 1.35).exp() * 0.055;
+                // тёплое кольцо аккреции: Гаусс по радиусу r
+                let ring = (-((d - rf) / (rf * 0.09)).powi(2)).exp();
+                let dop = 1.0 + 0.5 * ((-dx).max(0.0) / rf).min(1.0); // левое крыло ярче
+                let warm = ring * 0.11 * dop;
+                let a = halo + warm;
+                if a < 0.004 {
+                    continue;
+                }
+                let i = row + x as usize;
+                let p = self.p[i];
+                let p = blend(p, 120.0, 108.0, 190.0, halo.min(1.0));
+                self.p[i] = blend(p, 255.0, 214.0, 148.0, warm.min(1.0));
+            }
+        }
+    }
+
     /// Мягкое свечение вокруг прямоугольника (внутрь не рисуем — там карточка).
     /// `bg` — чистый фон: если задан, свечение ложится только на него (текст и карточки рядом не трогает).
     pub fn glow(&mut self, r: &RECT, rad: i32, color: u32, strength: f32, bg: Option<&[u32]>) {

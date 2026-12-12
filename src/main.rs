@@ -5774,6 +5774,11 @@ impl App {
                     }
                 }
                 self.draw_images(&mut px);
+                if bg_space {
+                    // еле заметный «пробив» света дыры сквозь тёмные панели — дыра далеко, но тень чувствуется
+                    let r = (cw.min(ch) as f32 * 0.155) as i32;
+                    px.deep_leak(cw / 2, (ch as f32 * 0.40) as i32, r);
+                }
             }
             // перетекание с пустого тёплого фона к странице
             if let Some(t0) = self.page_fade {
