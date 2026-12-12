@@ -91,7 +91,7 @@ pub fn forget(p: &Path) {
 /// Картинка из файла (превью из чата ИИ): декодируем как есть, максимум `maxw` по ширине.
 pub fn image_file(p: &Path, maxw: u32) -> Option<Img> {
     let file = StorageFile::GetFileFromPathAsync(&clipedit::hs(p)).and_then(|a| a.join()).ok()?;
-    let ras: IRandomAccessStream = file.OpenReadAsync().ok()?.join().ok()?;
+    let ras: IRandomAccessStream = file.OpenReadAsync().ok()?.join().ok()?.cast().ok()?;
     decode(&ras, maxw).ok().filter(|i| i.w > 0 && i.h > 0)
 }
 

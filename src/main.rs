@@ -6925,13 +6925,13 @@ impl App {
     fn rec_shot_rect(&self) -> RECT {
         self.cols(2, 1, 118, 52)
     }
-    /// «Настройки записи…» — справа от заголовка
+    /// «Настройки записи…» — справа от заголовка (строго в пределах строки заголовка)
     fn rec_sets_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 190, 90, 190, 28)
+        self.r(CX + self.cw() - 190, 88, 190, 24)
     }
     /// «Знак: вкл/выкл» слева от «Настройки записи…» — чтобы не искать галочку в глубине страницы
     fn rec_wm_quick_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 190 - 6 - 150, 90, 150, 28)
+        self.r(CX + self.cw() - 190 - 6 - 150, 88, 150, 24)
     }
     // страница «Настройки записи»
     /// 0 — без курсора, 1 — звук, 2 — срезать панель, 3 — рамка и всплывашка
@@ -7735,7 +7735,14 @@ impl App {
         self.label(hdc, "ЗАПИСЬ ИГРЫ И СКРИНШОТЫ", 96);
         self.option(hdc, REC_SETS, &self.rec_sets_rect(), "Настройки записи…", false, f.small);
         let wm_on = self.rec_wm();
-        self.option(hdc, REC_WM_Q, &self.rec_wm_quick_rect(), if wm_on { "Знак: вкл" } else { "Знак: выкл" }, wm_on, f.small);
+        {
+            let wr = self.rec_wm_quick_rect();
+            let hov = self.hover == REC_WM_Q;
+            let prs = self.pressed == REC_WM_Q;
+            let bg = if prs { if dark() { rgb(30, 25, 21) } else { rgb(224, 212, 193) } } else if hov { CARD_HOVER() } else { CARD() };
+            card(hdc, &wr, bg, if wm_on { GREEN } else { LINE() }, 0);
+            text(hdc, if wm_on { "Знак: вкл" } else { "Знак: выкл" }, &wr, f.small, if wm_on { GREEN } else { INK2() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
         let go = if rec::starting() {
             "Запускаю запись…".to_string()
         } else if rec::recording() {
