@@ -85,7 +85,7 @@ const SB_C: i32 = 64;
 /// левый край содержимого вкладки
 const CX: i32 = SB + 26;
 const TAB_Y: i32 = 90;
-const TAB_H: i32 = 36;
+const TAB_H: i32 = 33;
 const TAB_GAP: i32 = 2;
 const WIN_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
