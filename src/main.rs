@@ -26,6 +26,7 @@ mod ffmpeg;
 mod voice;
 mod web;
 mod github;
+mod webview2;
 mod overlay;
 mod player;
 mod settings;
@@ -46,7 +47,7 @@ mod weapons;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::*;
@@ -720,6 +721,7 @@ struct App {
 }
 
 static APP: AtomicPtr<App> = AtomicPtr::new(null_mut());
+static WEBVIEW2_NOTE: AtomicBool = AtomicBool::new(false);
 
 fn app() -> Option<&'static mut App> {
     let p = APP.load(Relaxed);
@@ -920,6 +922,113 @@ fn push_run(out: &mut Vec<(bool, String, String)>, code: bool, text: &str) {
         return;
     }
     out.push((code, text.to_string(), String::new()));
+}
+
+/// Разбить текст на блоки кода из ```-ограждений: (метка_языка, код).
+fn code_blocks_of(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut rest = text;
+    while let Some(a) = rest.find("```") {
+        let after = &rest[a + 3..];
+        let (body, next) = match after.find("```") {
+            Some(b) => (&after[..b], &after[b + 3..]),
+            None => (after, ""),
+        };
+        // убрать метку языка в первой строке («rust», «python», …), если она короткая
+        let (tag, body) = match body.find('\n') {
+            Some(nl) => {
+                let first = body[..nl].trim();
+                let looks_lang = !first.is_empty()
+                    && first.chars().count() <= 16
+                    && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '#' || c == '+' || c == '-' || c == '_');
+                if looks_lang { (first.to_lowercase(), body[nl + 1..].trim_end().to_string()) } else { (String::new(), body.trim_end().to_string()) }
+            }
+            None => (String::new(), body.trim_end().to_string()),
+        };
+        if !body.is_empty() {
+            out.push((tag, body));
+        }
+        if next.is_empty() {
+            break;
+        }
+        rest = next;
+    }
+    out
+}
+
+/// Похоже ли на веб-разметку (даже без метки языка)
+fn looks_markup(s: &str) -> bool {
+    let l = s.to_lowercase();
+    l.contains("<!doctype") || l.contains("<html") || l.contains("<head") || l.contains("<body")
+        || l.contains("<svg") || l.contains("<div") || l.contains("<canvas") || l.contains("<style")
+        || l.contains("<script") || l.contains("<button") || l.contains("<input") || l.contains("<a ")
+}
+
+/// Собрать полный HTML-документ из веб-блоков последнего ответа ИИ.
+/// html — как есть; css — в <style>; js — в <script>. Не-веб блоки игнорируются.
+fn assemble_web_doc(blocks: &[(String, String)]) -> Option<String> {
+    let mut html = String::new();
+    let mut css = String::new();
+    let mut js = String::new();
+    for (lang, code) in blocks {
+        let l = lang.trim().to_lowercase();
+        if matches!(l.as_str(), "html" | "htm" | "xhtml" | "svg") {
+            html.push_str(code.trim());
+            html.push('\n');
+        } else if matches!(l.as_str(), "css" | "scss" | "less") {
+            css.push_str(code);
+            css.push('\n');
+        } else if matches!(l.as_str(), "js" | "javascript" | "mjs") {
+            js.push_str(code);
+            js.push('\n');
+        } else if looks_markup(code) {
+            // блок без (или с неизвестной) метки, но с разметкой — считаем веб-фрагментом
+            html.push_str(code.trim());
+            html.push('\n');
+        }
+    }
+    if html.trim().is_empty() && css.trim().is_empty() && js.trim().is_empty() {
+        return None; // не веб — панель покажет подсвеченный код
+    }
+    const BASE: &str = "html,body{margin:0;padding:0}body{background:#f7f4ec;color:#26241f;font-family:'Segoe UI',system-ui,sans-serif}";
+    let low = html.to_lowercase();
+    if low.contains("<!doctype") || low.contains("<html") {
+        // ИИ дал целый документ — вставляем css/js внутрь него
+        let mut doc = html.trim().to_string();
+        if !css.trim().is_empty() {
+            let tag = format!("<style>\n{css}</style>\n");
+            if let Some(i) = doc.to_lowercase().find("</head>") {
+                doc.insert_str(i, &tag);
+            } else {
+                doc = format!("{tag}{doc}");
+            }
+        }
+        if !js.trim().is_empty() {
+            let tag = format!("\n<script>\n{js}</script>");
+            if let Some(i) = doc.to_lowercase().rfind("</body>") {
+                doc.insert_str(i, &tag);
+            } else {
+                doc.push_str(&tag);
+            }
+        }
+        Some(doc)
+    } else {
+        // фрагмент — оборачиваем в аккуратную «бумажную» оболочку
+        let mut doc = String::with_capacity(html.len() + css.len() + js.len() + 512);
+        doc.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
+        doc.push_str(&format!("<style>\n{BASE}\n{css}</style>"));
+        doc.push_str("</head><body>\n");
+        if html.trim().is_empty() {
+            doc.push_str("<div style=\"padding:26px;font-size:13px;opacity:.55\">ИИ выдал только стили/скрипт без разметки. Попроси его добавить HTML — или нажми «Открыть в браузере».</div>");
+        } else {
+            doc.push_str(&html);
+        }
+        if !js.trim().is_empty() {
+            doc.push_str(&format!("\n<script>\n{js}</script>\n"));
+        }
+        doc.push_str("</body></html>");
+        Some(doc)
+    }
 }
 
 impl App {
@@ -9023,7 +9132,7 @@ impl App {
         if let Some(r) = copy {
             self.option(hdc, AI_COPY, &r, "Копировать код", false, f.small);
         }
-        self.option(hdc, AI_FULL, &full_r, if self.ai_full { "Свернуть" } else { if narrow { "Свернуть" } else { "На весь экран" } }, false, f.small);
+        self.option(hdc, AI_FULL, &full_r, if self.ai_full { "Свернуть" } else { if narrow { "Во весь" } else { "На весь экран" } }, false, f.small);
         self.option(hdc, AI_SETTINGS, &settings_r, if narrow { "\u{2699}" } else { st.as_str() }, false, f.small);
         self.option(hdc, AI_CLEAR, &clear_r, "Очистить", false, f.small);
         if auto_r.right - auto_r.left >= self.s(60) {
@@ -9070,45 +9179,51 @@ impl App {
                         self.option(hdc, AI_OPENB, &o, "Открыть в браузере", false, f.small);
                     }
                 }
-                let body = rect(p.left + 2, p.top + hh + 1, p.right - 2, p.bottom - 2);
-                let line_h = self.text_h(hdc, "Ag", f.code, self.s(200)) + self.s(3);
-                let total_h = code.lines().count() as i32 * line_h + self.s(18);
-                let area_h = body.bottom - body.top;
-                let max_scroll = (total_h - area_h).max(0);
-                self.ai_code_max.set(max_scroll);
-                let scroll = self.ai_code_scroll.min(max_scroll).max(0);
-                let gutter_r = body.left + self.s(36);
-                let code_l = gutter_r + self.s(8);
-                SaveDC(hdc);
-                IntersectClipRect(hdc, body.left, body.top, body.right, body.bottom);
-                fill(hdc, &body, code_bg());
-                let kws = kws_for(&lang.to_lowercase());
-                for (i, line) in code.lines().enumerate() {
-                    let ly = body.top + self.s(9) + i as i32 * line_h - scroll;
-                    if ly + line_h < body.top {
-                        continue;
-                    }
-                    if ly > body.bottom {
-                        break;
-                    }
-                    let nr = rect(body.left, ly, gutter_r - self.s(6), ly + line_h);
-                    text(hdc, &(i + 1).to_string(), &nr, f.code, INK3(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-                    let mut tx = code_l;
-                    for (tok, t) in hl(line, kws) {
-                        let w = text_width(hdc, &tok, f.code);
-                        if tx < body.right && w > 0 {
-                            let tr = rect(tx, ly, body.right, ly + line_h);
-                            text(hdc, &tok, &tr, f.code, tok_color(t), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                let web_live = webview2::active_visible() && Self::ai_code_web(&lang, code);
+                if web_live {
+                    // тело панели закрывает дочернее окно WebView2 — код с подсветкой не нужен
+                    self.ai_code_max.set(0);
+                } else {
+                    let body = rect(p.left + 2, p.top + hh + 1, p.right - 2, p.bottom - 2);
+                    let line_h = self.text_h(hdc, "Ag", f.code, self.s(200)) + self.s(3);
+                    let total_h = code.lines().count() as i32 * line_h + self.s(18);
+                    let area_h = body.bottom - body.top;
+                    let max_scroll = (total_h - area_h).max(0);
+                    self.ai_code_max.set(max_scroll);
+                    let scroll = self.ai_code_scroll.min(max_scroll).max(0);
+                    let gutter_r = body.left + self.s(36);
+                    let code_l = gutter_r + self.s(8);
+                    SaveDC(hdc);
+                    IntersectClipRect(hdc, body.left, body.top, body.right, body.bottom);
+                    fill(hdc, &body, code_bg());
+                    let kws = kws_for(&lang.to_lowercase());
+                    for (i, line) in code.lines().enumerate() {
+                        let ly = body.top + self.s(9) + i as i32 * line_h - scroll;
+                        if ly + line_h < body.top {
+                            continue;
                         }
-                        tx += w;
+                        if ly > body.bottom {
+                            break;
+                        }
+                        let nr = rect(body.left, ly, gutter_r - self.s(6), ly + line_h);
+                        text(hdc, &(i + 1).to_string(), &nr, f.code, INK3(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                        let mut tx = code_l;
+                        for (tok, t) in hl(line, kws) {
+                            let w = text_width(hdc, &tok, f.code);
+                            if tx < body.right && w > 0 {
+                                let tr = rect(tx, ly, body.right, ly + line_h);
+                                text(hdc, &tok, &tr, f.code, tok_color(t), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                            }
+                            tx += w;
+                        }
                     }
-                }
-                RestoreDC(hdc, -1);
-                if max_scroll > 0 {
-                    let track_h = (body.bottom - body.top) as i64;
-                    let thumb_h = ((track_h * area_h as i64 / total_h.max(1) as i64) as i32).max(self.s(24));
-                    let thumb_y = body.top + ((track_h - thumb_h as i64) * scroll as i64 / max_scroll.max(1) as i64) as i32;
-                    fill(hdc, &rect(p.right - self.s(5), thumb_y, p.right - self.s(3), thumb_y + thumb_h), code_line());
+                    RestoreDC(hdc, -1);
+                    if max_scroll > 0 {
+                        let track_h = (body.bottom - body.top) as i64;
+                        let thumb_h = ((track_h * area_h as i64 / total_h.max(1) as i64) as i32).max(self.s(24));
+                        let thumb_y = body.top + ((track_h - thumb_h as i64) * scroll as i64 / max_scroll.max(1) as i64) as i32;
+                        fill(hdc, &rect(p.right - self.s(5), thumb_y, p.right - self.s(3), thumb_y + thumb_h), code_line());
+                    }
                 }
             }
             None => {
@@ -9188,34 +9303,7 @@ impl App {
     fn ai_last_code_full(&self) -> Option<(String, String)> {
         let msgs = ai::CHAT.lock().ok()?;
         let m = msgs.iter().rev().find(|m| m.role == ai::Role::Ai)?;
-        let mut out: Vec<(String, String)> = Vec::new();
-        let mut rest = m.text.as_str();
-        while let Some(a) = rest.find("```") {
-            let after = &rest[a + 3..];
-            let (lang, body, next) = match after.find("```") {
-                Some(b) => ("", &after[..b], &after[b + 3..]),
-                None => ("", after, ""),
-            };
-            let _ = lang;
-            // убрать метку языка в первой строке («rust», «python», …), если она короткая
-            let (tag, body) = match body.find('\n') {
-                Some(nl) => {
-                    let first = body[..nl].trim();
-                    let looks_lang = !first.is_empty()
-                        && first.chars().count() <= 16
-                        && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '#' || c == '+' || c == '-' || c == '_');
-                    if looks_lang { (first.to_lowercase(), body[nl + 1..].trim_end().to_string()) } else { (String::new(), body.trim_end().to_string()) }
-                }
-                None => (String::new(), body.trim_end().to_string()),
-            };
-            if !body.is_empty() {
-                out.push((tag, body));
-            }
-            if next.is_empty() {
-                break;
-            }
-            rest = next;
-        }
+        let out = code_blocks_of(&m.text);
         // язык берём от первого блока; склеиваем все
         if out.is_empty() {
             return None;
@@ -9223,6 +9311,15 @@ impl App {
         let lang = out.iter().find(|(l, _)| !l.is_empty()).map(|(l, _)| l.clone()).unwrap_or_default();
         let code = out.into_iter().map(|(_, c)| c).collect::<Vec<_>>().join("\n\n");
         Some((lang, code))
+    }
+
+    /// Полный HTML-документ из веб-кода последнего ответа ИИ (для живого WebView2-превью).
+    /// Склеивает html/css/js блоки; если не веб — None (тогда панель показывает подсвеченный код).
+    fn ai_web_document(&self) -> Option<String> {
+        let msgs = ai::CHAT.lock().ok()?;
+        let m = msgs.iter().rev().find(|m| m.role == ai::Role::Ai)?;
+        let blocks = code_blocks_of(&m.text);
+        assemble_web_doc(&blocks)
     }
 
     /// Последний ответ ИИ, в котором был блок кода (``` … ```) — склеенные блоки или None.
@@ -10170,6 +10267,11 @@ unsafe fn adjust_rect(r: &mut RECT, dpi: u32) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // WebView2 создаётся лениво, внутри вложенного опроса COM-сообщений:
+    // в это время наши обработчики не вызываем (кроме закрытия окна)
+    if webview2::in_init() && msg != WM_CLOSE && msg != WM_DESTROY && msg != WM_QUIT {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     if msg == WM_NCCALCSIZE && wp != 0 {
         // убираем заголовок Windows: верх окна — сразу наша шапка, остальные рамки (растягивание) — как были
         let p = &mut *(lp as *mut NCCALCSIZE_PARAMS);
@@ -10572,6 +10674,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 TIMER_PGF => a.invalidate(),
                 TIMER_UI => {
                     a.ticks = a.ticks.wrapping_add(1);
+                    // живое веб-превью ответа ИИ (WebView2) — только в чистом полноэкранном режиме
+                    if a.side_hidden() {
+                        let p = a.ai_prev_rect();
+                        let body = [p.left + 2, p.top + a.s(46) + 1, p.right - 2, p.bottom - 2];
+                        let doc = a.ai_web_document();
+                        webview2::sync(hwnd as isize, Some(body), doc.as_deref());
+                        if webview2::last_error().is_some() && !WEBVIEW2_NOTE.swap(true, Relaxed) {
+                            if let Some(e) = webview2::last_error() {
+                                ai::push(ai::Role::Note, format!("⚠ Живое превью не запустилось (WebView2): {e}. Показываю код как раньше."));
+                            }
+                        }
+                    } else {
+                        webview2::hide();
+                    }
                     // круг оружия: показывать, только когда игра на переднем плане; раз в секунду — снова поверх всех
                     if weapons::ENABLED.load(Relaxed) || a.hud.hwnd_shown() {
                         let was = weapons::GAME_ACTIVE.load(Relaxed);

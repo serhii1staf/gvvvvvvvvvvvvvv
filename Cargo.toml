@@ -73,6 +73,8 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Variant",
 ] }
 windows-future = "0.3.2"
+# живое веб-превью в полноэкранном чате ИИ (Edge Chromium внутри программы)
+webview2-com = "0.39.1"
 # #[implement] (обратный вызов плеера) ссылается на windows_core напрямую
 windows-core = "0.62.2"
 
