@@ -256,6 +256,7 @@ const REC_NMAX: usize = 6;
 const TIMER_FADE: usize = 4;
 /// плавная смена масштаба окна
 const TIMER_SCALE: usize = 7;
+const TIMER_PGF: usize = 8;
 const SPLASH_MS: f32 = 800.0;
 const FADE_MS: f32 = 360.0;
 /// горячие клавиши записи (RegisterHotKey)
@@ -509,6 +510,10 @@ struct App {
     deferred: Cell<bool>,
     /// плавная смена масштаба (развернул окно): (с какого, до какого, когда начали)
     scale_anim: Option<(f32, f32, std::time::Instant)>,
+    /// перетекание на новую страницу (с пустого тёплого фона)
+    page_fade: Option<std::time::Instant>,
+    /// какая страница нарисована в кадре
+    last_tab: u8,
     dpi_seen: f32,
     /// раскладка чата ИИ (высоты сообщений) — пересчитывается только когда чат или ширина поменялись
     ai_layout: RefCell<(u64, Vec<(i32, i32)>, i32)>,
@@ -5186,6 +5191,13 @@ impl App {
             self.splash.clear();
             self.splash.extend_from_slice(buf);
         } else {
+            if self.last_tab != self.tab {
+                self.last_tab = self.tab;
+                if boot_ms > SPLASH_MS {
+                    self.page_fade = Some(std::time::Instant::now());
+                    SetTimer(self.hwnd, TIMER_PGF, 15, None);
+                }
+            }
             self.draw(mem, cw);
             GdiFlush();
             {
@@ -5199,6 +5211,24 @@ impl App {
                     }
                 }
                 self.draw_images(&mut px);
+            }
+            // перетекание с пустого тёплого фона к странице
+            if let Some(t0) = self.page_fade {
+                let t = (t0.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+                if t >= 1.0 {
+                    self.page_fade = None;
+                    KillTimer(self.hwnd, TIMER_PGF);
+                } else {
+                    let e = t * t * (3.0 - 2.0 * t);
+                    let ai = (e * 256.0) as u32;
+                    for (d, s2) in buf.iter_mut().zip(self.texture.iter()) {
+                        let (dv, sv) = (*d, *s2);
+                        // ai — сколько «новой» страницы показать (текстура = пусто)
+                        let rb = (((dv & 0xFF00FF) * ai + (sv & 0xFF00FF) * (256 - ai)) >> 8) & 0xFF00FF;
+                        let g = (((dv & 0xFF00) * ai + (sv & 0xFF00) * (256 - ai)) >> 8) & 0xFF00;
+                        *d = rb | g;
+                    }
+                }
             }
             if boot_ms < SPLASH_MS + FADE_MS && self.splash.len() == n {
                 let t = ((boot_ms - SPLASH_MS) / FADE_MS).clamp(0.0, 1.0);
@@ -9782,6 +9812,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 TIMER_FADE => a.fade_tick(),
                 TIMER_SCALE => a.scale_tick(),
+                TIMER_PGF => a.invalidate(),
                 TIMER_UI => {
                     a.ticks = a.ticks.wrapping_add(1);
                     // круг оружия: показывать, только когда игра на переднем плане; раз в секунду — снова поверх всех
@@ -10410,6 +10441,8 @@ fn main() {
             sized: Cell::new(false),
             deferred: Cell::new(false),
             scale_anim: None,
+            page_fade: None,
+            last_tab: 255,
             dpi_seen: 0.0,
             ai_layout: RefCell::new((0, Vec::new(), 0)),
             lw: W0,
