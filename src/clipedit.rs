@@ -332,8 +332,9 @@ fn worker(rx: Receiver<Cmd>) {
     }
 }
 
-/// «1:05.3»
+/// «1:05»
 pub fn fmt_time(t: i64) -> String {
+    // 0:05 — целые секунды, без десятых долей
     let ds = (t.max(0) / (TICKS / 10)) as u64;
-    format!("{}:{:02}.{}", ds / 600, (ds / 10) % 60, ds % 10)
+    format!("{}:{:02}", ds / 600, (ds / 10) % 60)
 }

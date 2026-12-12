@@ -32,6 +32,7 @@ mod player;
 mod settings;
 mod icons;
 mod share;
+mod space;
 mod disk;
 mod sysinfo;
 mod update;
@@ -267,6 +268,7 @@ const TIMER_FADE: usize = 4;
 /// плавная смена масштаба окна
 const TIMER_SCALE: usize = 7;
 const TIMER_PGF: usize = 8;
+const TIMER_SPACE: usize = 9;
 const SPLASH_MS: f32 = 800.0;
 const FADE_MS: f32 = 360.0;
 /// горячие клавиши записи (RegisterHotKey)
@@ -512,6 +514,8 @@ struct App {
     edit_brush: HBRUSH,
     texture: Vec<u32>,
     tex_size: (i32, i32),
+    bg_space: bool,
+    space_fx: space::Space,
     /// буфер кадра окна (DIB) — один на всё время, пересоздаётся только при смене размера
     back_bmp: HBITMAP,
     back_bits: *mut core::ffi::c_void,
@@ -1031,6 +1035,29 @@ fn assemble_web_doc(blocks: &[(String, String)]) -> Option<String> {
         }
         doc.push_str("</body></html>");
         Some(doc)
+    }
+}
+
+
+/// HTML прямо в тексте ответа без тройных кавычек (часть моделей отдаёт документ «как есть»).
+/// Вырезаем от <!doctype>/<html>/<head>/<body> до </html> (или до конца сообщения — при стриминге).
+fn unfenced_web_doc(text: &str) -> Option<String> {
+    let low = text.to_lowercase();
+    let start = low
+        .find("<!doctype")
+        .or_else(|| low.find("<html"))
+        .or_else(|| low.find("<head"))
+        .or_else(|| low.find("<body"))?;
+    let end = low.rfind("</html>").map(|i| i + "</html>".len()).unwrap_or(text.len());
+    let frag = text[start..end].trim();
+    if frag.len() < 24 || !looks_markup(frag) {
+        return None;
+    }
+    if frag.to_lowercase().contains("<html") {
+        Some(frag.to_string())
+    } else {
+        // кусок без обёртки (<head>/<body> отдают не все модели аккуратно) — достраиваем каркас
+        Some(format!("<!doctype html><html>\n{frag}\n</html>"))
     }
 }
 
@@ -5661,9 +5688,12 @@ impl App {
         GetClientRect(self.hwnd, &mut cr);
         let (cw, ch) = (cr.right.max(1), cr.bottom.max(1));
 
-        if self.texture.is_empty() || self.tex_size != (cw, ch) {
-            self.texture = background_texture(cw, ch, self.s(HEADER), self.scale);
+        // в разделе «ИИ» — глубокий космос вместо тёплой бумаги (дыра + летящие звёзды)
+        let bg_space = self.tab == TAB_AI;
+        if self.texture.is_empty() || self.tex_size != (cw, ch) || self.bg_space != bg_space {
+            self.texture = if bg_space { space::Space::base(cw, ch) } else { background_texture(cw, ch, self.s(HEADER), self.scale) };
             self.tex_size = (cw, ch);
+            self.bg_space = bg_space;
         }
 
         // буфер — DIB, чтобы поверх GDI рисовать свечения и картинки прямо в пикселях; один на всё время
@@ -5699,6 +5729,9 @@ impl App {
         let n = (cw * ch) as usize;
         let buf = std::slice::from_raw_parts_mut(bits as *mut u32, n);
         buf.copy_from_slice(&self.texture[..n]);
+        if bg_space {
+            self.space_fx.draw_flying(buf, cw, ch);
+        }
 
         self.glows.borrow_mut().clear();
         self.icon_reqs.borrow_mut().clear();
@@ -9511,7 +9544,8 @@ impl App {
         let out = code_blocks_of(&m.text);
         // язык берём от первого блока; склеиваем все
         if out.is_empty() {
-            return None;
+            // фоллбэк: «сырой» HTML без кавычек — всё равно покажем как код на случай, если WebView2 недоступен
+            return unfenced_web_doc(&m.text).map(|doc| ("html".to_string(), doc));
         }
         let lang = out.iter().find(|(l, _)| !l.is_empty()).map(|(l, _)| l.clone()).unwrap_or_default();
         let code = out.into_iter().map(|(_, c)| c).collect::<Vec<_>>().join("\n\n");
@@ -9524,7 +9558,12 @@ impl App {
         let msgs = ai::CHAT.lock().ok()?;
         let m = msgs.iter().rev().find(|m| m.role == ai::Role::Ai)?;
         let blocks = code_blocks_of(&m.text);
-        assemble_web_doc(&blocks)
+        if blocks.is_empty() {
+            // модель не огородила код кавычками — хотя бы попробуем показать его вместо пустой панели
+            unfenced_web_doc(&m.text)
+        } else {
+            assemble_web_doc(&blocks)
+        }
     }
 
     /// Последний ответ ИИ, в котором был блок кода (``` … ```) — склеенные блоки или None.
@@ -11046,6 +11085,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 TIMER_FADE => a.fade_tick(),
                 TIMER_SCALE => a.scale_tick(),
                 TIMER_PGF => a.invalidate(),
+                TIMER_SPACE => {
+                    if a.tab == TAB_AI {
+                        a.invalidate();
+                    }
+                }
                 TIMER_UI => {
                     a.ticks = a.ticks.wrapping_add(1);
                     // живое веб-превью ответа ИИ (WebView2) — только в чистом полноэкранном режиме
@@ -11690,6 +11734,8 @@ fn main() {
             edit_brush: CreateSolidBrush(CARD()),
             texture: Vec::new(),
             tex_size: (0, 0),
+            bg_space: false,
+            space_fx: space::Space::new(),
             back_bmp: null_mut(),
             back_bits: null_mut(),
             back_size: (0, 0),
@@ -11874,6 +11920,7 @@ fn main() {
         keyclick::spawn();
 
         SetTimer(hwnd, TIMER_UI, 100, None);
+        SetTimer(hwnd, TIMER_SPACE, 50, None);
         // запись: события и горячие клавиши F7 (запись) / F8 (скриншот)
         rec::set_notify(hwnd as isize);
         clipedit::set_notify(hwnd as isize);
