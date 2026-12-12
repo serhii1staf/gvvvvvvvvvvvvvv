@@ -11,6 +11,49 @@ pub const YOUTUBE_UPLOAD: &str = "https://www.youtube.com/upload";
 pub const TIKTOK_UPLOAD: &str = "https://www.tiktok.com/tiktokstudio/upload";
 pub const MEDAL_DOWNLOAD: &str = "https://medal.tv/download";
 
+/// Прочитать текст из буфера обмена (CF_UNICODETEXT), если он там есть.
+pub fn clipboard_text(owner: isize) -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(owner as _) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !opened {
+            return None;
+        }
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+            CloseClipboard();
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        if h.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let p = GlobalLock(h) as *const u16;
+        if p.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let max = (GlobalSize(h) / 2).min(100_000);
+        let mut len = 0usize;
+        while len < max && *p.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+        GlobalUnlock(h);
+        CloseClipboard();
+        Some(s)
+    }
+}
+
 /// Положить файл в буфер обмена как файл (как «Копировать» в Проводнике): Ctrl+V в Discord,
 /// Telegram, WhatsApp, в папку — вставит сам ролик.
 pub fn copy_file(owner: isize, p: &Path) -> bool {

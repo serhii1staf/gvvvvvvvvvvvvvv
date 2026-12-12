@@ -48,6 +48,8 @@ pub struct Settings {
     /// модель ("" — авто) и подробные ответы
     pub ai_provider: usize,
     pub ai_keys: [String; 5],
+    /// токен GitHub для ИИ-инструментов (пусто — не подключён)
+    pub ai_github: String,
     pub ai_model: String,
     pub ai_long: bool,
     /// ИИ сам включает безопасные функции программы
@@ -103,6 +105,7 @@ pub fn load() -> Settings {
         gm_prev: String::new(),
         ai_provider: 0,
         ai_keys: Default::default(),
+        ai_github: String::new(),
         ai_model: String::new(),
         ai_long: false,
         ai_auto: true,
@@ -138,6 +141,10 @@ pub fn load() -> Settings {
                 s.ai_keys[i] = v.to_string();
                 s.ai_provider = i;
             }
+            continue;
+        }
+        if k == "ai_gh_token" {
+            s.ai_github = v.to_string();
             continue;
         }
         if let Some(i) = k.strip_prefix("ai_key").and_then(|n| n.parse::<usize>().ok()) {
@@ -292,6 +299,9 @@ pub fn save(s: &Settings) {
         if !k.trim().is_empty() {
             text += &format!("ai_key{i}={}\r\n", k.trim());
         }
+    }
+    if !s.ai_github.trim().is_empty() {
+        text += &format!("ai_gh_token={}\r\n", s.ai_github.trim());
     }
     for (m, src) in &s.tex {
         text += &format!("tex_{m}={src}\r\n");

@@ -25,6 +25,7 @@ mod music;
 mod ffmpeg;
 mod voice;
 mod web;
+mod github;
 mod overlay;
 mod player;
 mod settings;
@@ -192,6 +193,8 @@ const AI_COPY: u32 = 558; // «Копировать код» в чате (тол
 const AI_FULL: u32 = 559; // чат ИИ на весь экран / свернуть
 const AI_OPENB: u32 = 560; // «Открыть в браузере» — предпросмотр кода (HTML/CSS/JS)
 const AI_PCOPY: u32 = 562; // «Копировать» в шапке превью
+const AI_GHPASTE: u32 = 563; // «Вставить токен» GitHub на странице «Ключ и модель»
+const AI_GHCLEAR: u32 = 564; // «Убрать» токен GitHub
 const AI_SPLIT: u32 = 561; // разделитель «чат | превью» в полноэкранном режиме
 const AI_CLEAR: u32 = 288;
 const AI_MIC: u32 = 289;
@@ -890,6 +893,12 @@ fn hl(line: &str, kws: &[&str]) -> Vec<(String, Tok)> {
     out
 }
 
+/// вставили в чат токен GitHub? (ghp_…, github_pat_… …)
+fn looks_github_token(q: &str) -> bool {
+    let q = q.trim();
+    (q.starts_with("ghp_") || q.starts_with("github_pat_") || q.starts_with("gho_") || q.starts_with("ghu_") || q.starts_with("ghs_") || q.starts_with("ghr_")) && q.len() >= 20
+}
+
 /// Плитка кода: всегда тёмный тёплый графит (как редактор), и в тёмной, и в светлой теме.
 #[inline]
 fn code_bg() -> u32 { rgb(34, 30, 27) }
@@ -899,6 +908,11 @@ fn code_line() -> u32 { rgb(84, 72, 60) }
 fn code_fg() -> u32 { rgb(238, 229, 212) }
 #[inline]
 fn code_lang() -> u32 { rgb(243, 196, 106) }
+/// акценты чистого полноэкранного ИИ: синие (остальная программа — янтарная)
+#[inline]
+fn ai_accent() -> u32 { rgb(93, 141, 240) }
+#[inline]
+fn ai_accent_soft() -> u32 { rgb(150, 186, 250) }
 
 #[inline]
 fn push_run(out: &mut Vec<(bool, String, String)>, code: bool, text: &str) {
@@ -1578,6 +1592,14 @@ impl App {
     fn ai_back_rect(&self) -> RECT {
         self.r(CX, 524, 250, 46)
     }
+    fn ai_gh_paste_rect(&self) -> RECT {
+        let l = self.ai_back_rect().right + self.s(14);
+        rect(l, self.y(548), l + self.s(150), self.y(570))
+    }
+    fn ai_gh_clear_rect(&self) -> RECT {
+        let l = self.ai_back_rect().right + self.s(14) + self.s(162);
+        rect(l, self.y(548), l + self.s(110), self.y(570))
+    }
     // вкладка «Прицел»
     fn xstyle_rect(&self, i: usize) -> RECT {
         self.cols(5, i, 116, 38)
@@ -1994,6 +2016,10 @@ impl App {
                 if self.settings.ai_provider != 0 {
                     v.push((AI_PASTE, self.ai_paste_rect()));
                     v.push((AI_GETKEY, self.ai_getkey_rect()));
+                }
+                v.push((AI_GHPASTE, self.ai_gh_paste_rect()));
+                if !self.settings.ai_github.trim().is_empty() {
+                    v.push((AI_GHCLEAR, self.ai_gh_clear_rect()));
                 }
                 v.push((AI_MPREV, self.ai_mprev_rect()));
                 v.push((AI_MNEXT, self.ai_mnext_rect()));
@@ -2902,6 +2928,23 @@ impl App {
                 }
             }
             AI_SPLIT => {} // тянется по WM_LBUTTONDOWN/WM_MOUSEMOVE/WM_LBUTTONUP
+            AI_GHPASTE => {
+                match share::clipboard_text(self.hwnd as isize) {
+                    Some(t) if looks_github_token(&t) => {
+                        self.settings.ai_github = t.trim().to_string();
+                        self.save();
+                        ai::push(ai::Role::Note, "✓ GitHub-токен сохранён (только на этом ПК). ИИ сможет читать репозитории, issues и PR.".into());
+                    }
+                    _ => {
+                        ai::push(ai::Role::Note, "⚠ В буфере не похоже на GitHub-токен. Скопируй его (github.com → Settings → Developer settings → Personal access tokens) и нажми «Вставить токен» ещё раз.".into());
+                    }
+                }
+            }
+            AI_GHCLEAR => {
+                self.settings.ai_github.clear();
+                self.save();
+                ai::push(ai::Role::Note, "GitHub отключён — ИИ больше не ходит в репозитории.".into());
+            }
             AI_COPY => {
                 if let Some(code) = self.ai_last_code() {
                     let ok = share::copy_text(self.hwnd as isize, &code);
@@ -3750,6 +3793,14 @@ impl App {
         if q.is_empty() {
             return;
         }
+        if looks_github_token(&q) {
+            self.settings.ai_github = q.clone();
+            self.save();
+            SetWindowTextW(self.ai_edit, wide("").as_ptr());
+            ai::push(ai::Role::Note, "✓ GitHub-токен сохранён (только на этом ПК). Теперь ИИ сможет читать репозитории, issues и PR.".into());
+            self.invalidate();
+            return;
+        }
         if let Some(pi) = ai::key_provider(&q) {
             // ключ вставили прямо в чат — тоже понимаем
             self.settings.ai_keys[pi] = q.clone();
@@ -3793,6 +3844,7 @@ impl App {
         ai::Cfg {
             provider: pi,
             key: self.settings.ai_keys[pi].trim().to_string(),
+            github_token: self.settings.ai_github.trim().to_string(),
             model: self.settings.ai_model.clone(),
             long: self.settings.ai_long,
         }
@@ -8718,7 +8770,9 @@ impl App {
 
         let mut msgs: Vec<ai::Msg> = ai::CHAT.lock().map(|c| c.clone()).unwrap_or_default();
         if busy {
-            msgs.push(ai::Msg { role: ai::Role::Note, text: "ИИ думает…".into() });
+            let secs = ai::busy_secs();
+            let t = if secs >= 2 { format!("ИИ думает… ({secs} с)") } else { "ИИ думает…".to_string() };
+            msgs.push(ai::Msg { role: ai::Role::Note, text: t });
         }
         match voice::STATE.load(Relaxed) {
             1 => msgs.push(ai::Msg { role: ai::Role::Note, text: "Слушаю… говори, я сам остановлюсь, когда замолчишь (или нажми микрофон ещё раз)".into() }),
@@ -8857,7 +8911,7 @@ impl App {
                                     }
                                     let tile = rect(r.left + ip, yy, r.left + ip + tile_w, yy + th);
                                     card(hdc, &tile, code_bg(), code_line(), 0);
-                                    fill(hdc, &rect(tile.left, tile.top + self.s(7), tile.left + self.s(3), tile.bottom - self.s(7)), SEL_HOVER());
+                                    fill(hdc, &rect(tile.left, tile.top + self.s(7), tile.left + self.s(3), tile.bottom - self.s(7)), if self.side_hidden() { ai_accent() } else { SEL_HOVER() });
                                     let mut ty = tile.top + pad_code - self.s(2);
                                     if has_lang {
                                         let lr = rect(tile.left + pad_code + self.s(3), ty, tile.right - pad_code, ty + self.s(14));
@@ -8992,9 +9046,9 @@ impl App {
         }
         card(hdc, &p, CARD(), LINE(), self.s(1));
         let hh = self.s(46);
-        fill(hdc, &rect(p.left + 1, p.top + 1, p.right - 1, p.top + self.s(3)), AMBER);
+        fill(hdc, &rect(p.left + 1, p.top + 1, p.right - 1, p.top + self.s(3)), ai_accent());
         let cy = p.top + hh / 2;
-        disc(hdc, p.left + self.s(19), cy, self.s(5), AMBER, AMBER);
+        disc(hdc, p.left + self.s(19), cy, self.s(5), ai_accent(), ai_accent());
         let lbl = rect(p.left + self.s(32), p.top, p.left + self.s(32) + self.s(62), p.top + hh);
         text(hdc, "ПРЕВЬЮ", &lbl, f.label, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         let data = self.ai_last_code_full();
@@ -9005,7 +9059,7 @@ impl App {
                     let chip_l = p.left + self.s(96);
                     let lr = rect(chip_l, cy - self.s(10), chip_l + lw + self.s(14), cy + self.s(10));
                     card(hdc, &lr, CARD_HOVER(), LINE(), 0);
-                    text(hdc, &lang.to_uppercase(), &lr, f.label, code_lang(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    text(hdc, &lang.to_uppercase(), &lr, f.label, ai_accent_soft(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
                 // кнопки шапки рисуем и активируем, только если панель достаточно широкая
                 if p.right - p.left >= self.s(300) {
@@ -9069,11 +9123,11 @@ impl App {
         let sp = self.ai_split_rect();
         let hov = self.hover == AI_SPLIT || self.ai_split_drag;
         let cx = (sp.left + sp.right) / 2;
-        fill(hdc, &rect(cx - self.s(1), sp.top + self.s(8), cx + self.s(1), sp.bottom - self.s(8)), if hov { AMBER } else { LINE() });
+        fill(hdc, &rect(cx - self.s(1), sp.top + self.s(8), cx + self.s(1), sp.bottom - self.s(8)), if hov { ai_accent() } else { LINE() });
         if hov {
             let gy = (sp.top + sp.bottom) / 2;
             for dy in [-self.s(9), 0, self.s(9)] {
-                disc(hdc, cx, gy + dy, self.s(2), AMBER, AMBER);
+                disc(hdc, cx, gy + dy, self.s(2), ai_accent(), ai_accent());
             }
         }
     }
@@ -9482,15 +9536,19 @@ impl App {
             self.settings.ai_auto,
         );
         self.action_btn(hdc, AI_BACK, &self.ai_back_rect(), "← Готово, к чату", true);
-        let nr = rect(self.ai_back_rect().right + self.s(14), self.y(524), self.cr(), self.y(570));
-        text(
-            hdc,
-            "Ключ хранится только на этом ПК (в настройках программы) и уходит только выбранному сервису. Можно вставить ключ и прямо в чат — я сам пойму, чей он.",
-            &nr,
-            f.small,
-            INK3(),
-            DT_LEFT | DT_VCENTER | DT_WORDBREAK,
-        );
+        let gh_l = self.ai_back_rect().right + self.s(14);
+        let gh_r = rect(gh_l, self.y(502), self.cr(), self.y(544));
+        let has_gh = !self.settings.ai_github.trim().is_empty();
+        let gh_t = if has_gh {
+            "✓ GitHub подключён: ИИ читает репозитории, issues и PR. Ключ хранится только на этом ПК и уходит только в api.github.com."
+        } else {
+            "GitHub (необязательно): вставь токен — и ИИ сможет читать репозитории, issues и PR. Ключ хранится только на этом ПК. Вставить можно и прямо в чат (ghp_…)."
+        };
+        text(hdc, gh_t, &gh_r, f.small, if has_gh { GREEN } else { INK3() }, DT_LEFT | DT_VCENTER | DT_WORDBREAK);
+        self.option(hdc, AI_GHPASTE, &self.ai_gh_paste_rect(), "Вставить токен", false, f.small);
+        if has_gh {
+            self.option(hdc, AI_GHCLEAR, &self.ai_gh_clear_rect(), "Убрать", false, f.small);
+        }
     }
 
     unsafe fn draw_xhair(&self, hdc: HDC) {
@@ -9843,7 +9901,7 @@ impl App {
             // чистый полноэкранный режим, как у современных ИИ-интерфейсов: одна тонкая строка
             let my = self.s(HEADER / 2);
             let (mx, r0) = (self.s(M + 8), self.s(5));
-            disc(hdc, mx, my, r0, AMBER, AMBER);
+            disc(hdc, mx, my, r0, ai_accent(), ai_accent());
             text(hdc, "ИИ-ПОМОЩНИК", &rect(self.s(M + 22), 0, self.s(220), self.s(HEADER - 4)), f.label, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         } else {
         // ----- шапка (прозрачная поверх тёплого фона) = заголовок окна -----

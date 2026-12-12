@@ -95,12 +95,20 @@ pub struct Cfg {
     pub model: String,
     /// подробные ответы
     pub long: bool,
+    /// токен GitHub (только на этом ПК; модели не показываем — она пишет лишь команды [[gh:…]])
+    pub github_token: String,
 }
 
 pub static CHAT: Mutex<Vec<Msg>> = Mutex::new(Vec::new());
 /// Команды, которые ИИ попросил выполнить (забирает окно).
 pub static ACTIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub static BUSY: AtomicBool = AtomicBool::new(false);
+/// когда начался текущий ответ (для счётчика секунд в чате)
+pub static BUSY_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// сколько секунд ИИ уже думает (0 — не думает)
+pub fn busy_secs() -> u64 {
+    BUSY_SINCE.lock().ok().and_then(|g| g.map(|t| t.elapsed().as_secs())).unwrap_or(0)
+}
 /// Какая модель ответила последней — для подписи в окне.
 pub static MODEL: Mutex<String> = Mutex::new(String::new());
 /// Результат «Проверить ключ».
@@ -438,6 +446,9 @@ pub fn ask(cfg: Cfg, context: String, question: String) {
     if BUSY.swap(true, Relaxed) {
         return;
     }
+    if let Ok(mut g) = BUSY_SINCE.lock() {
+        *g = Some(std::time::Instant::now());
+    }
     let history: Vec<Msg> = CHAT.lock().map(|c| c.clone()).unwrap_or_default();
     push(Role::User, question.clone());
     let _ = std::thread::Builder::new().name("ai".into()).spawn(move || {
@@ -452,14 +463,18 @@ pub fn ask(cfg: Cfg, context: String, question: String) {
                 Ok((text, model)) => {
                     let (clean, acts) = split_actions(&text);
                     let (tools, acts): (Vec<String>, Vec<String>) =
-                        acts.into_iter().partition(|a| a.starts_with("search:") || a.starts_with("youtube:") || a.starts_with("read:"));
+                        acts.into_iter().partition(|a| a.starts_with("search:") || a.starts_with("youtube:") || a.starts_with("read:") || a.starts_with("gh:"));
                     if !tools.is_empty() && round < 3 {
                         round += 1;
                         if !clean.is_empty() && clean.chars().count() > 3 {
                             push(Role::Note, clean.chars().take(200).collect::<String>());
                         }
                         for t in tools.iter().take(3) {
-                            let (note, res) = crate::web::run(t);
+                            let (note, res) = if t.starts_with("gh:") {
+                                crate::github::run(t, &cfg.github_token)
+                            } else {
+                                crate::web::run(t)
+                            };
                             if !note.is_empty() {
                                 push(Role::Note, note);
                             }
@@ -501,6 +516,9 @@ pub fn ask(cfg: Cfg, context: String, question: String) {
             }
         }
         BUSY.store(false, Relaxed);
+        if let Ok(mut g) = BUSY_SINCE.lock() {
+            *g = None;
+        }
         notify();
     });
 }
@@ -543,6 +561,13 @@ fn system_prompt(context: &str, long: bool) -> String {
          длину, просмотры и ссылки.\n\
          - [[read:https://ссылка]] — открыть и прочитать страницу или видео YouTube (название, описание, субтитры), \
          чтобы пересказать или ответить по нему.\n\
+         - [[gh:repo владелец/имя]] — справка о репозитории (описание, язык, звёзды, ветка, открытые issues/PR).\n\
+         - [[gh:tree владелец/имя]] — список файлов репозитория.\n\
+         - [[gh:read владелец/имя путь/к/файлу]] — содержимое файла из репозитория.\n\
+         - [[gh:issues владелец/имя]] / [[gh:prs владелец/имя]] — открытые issues и Pull Requests.\n\
+         [[gh:…]] — только когда пользователь просит посмотреть репозиторий / код / issues / PR \
+         (например, свой — serhii1staf/gvvvvvvvvvvvvvv). GitHub-токен настраивает сам пользователь в \
+         настройках ИИ — не проси его и не показывай. Если результата не будет (приватное без токена) — честно объясни.\n\
          - Картинка-превью: если уместно показать изображение (схема, арт, пример, скриншот, мем), вставь в \
          ответ прямую ссылку на изображение (https://…/файл.png|jpg|jpeg|webp|gif) — программа покажет его прямо в \
          чате. Давай такую ссылку только когда точно знаешь, что она существует, и на «ты» ничего не битое. Код \
@@ -999,6 +1024,13 @@ fn split_actions(t: &str) -> (String, Vec<String>) {
                 let p = raw[5..].trim();
                 if !p.is_empty() && !acts.iter().any(|a: &String| a.starts_with("draw:")) {
                     acts.push(format!("draw:{p}"));
+                }
+            } else if cmd.starts_with("gh:") {
+                // GitHub: регистр важен (пути файлов), поэтому берём из raw, а не из cmd
+                let p = raw[3..].trim();
+                let a = format!("gh:{p}");
+                if !p.is_empty() && !acts.contains(&a) {
+                    acts.push(a);
                 }
             } else {
                 // интернет: поиск, YouTube, прочитать страницу, открыть ссылку в браузере
