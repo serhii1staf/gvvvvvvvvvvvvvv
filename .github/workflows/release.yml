@@ -737,7 +737,7 @@ jobs:
             Write-Host "::notice::Файлы материалов от 2.9.3 убраны, чужой файл цел"
             ClickApp 302 141                               # обратно «Пластик» — для скриншота
             ClickApp 443 378                               # «Смерть» → «Тишина»
-            Start-Sleep -Seconds 2
+            for ($k = 0; $k -lt 30 -and (Get-FileHash $oof).Hash -eq $oofHash; $k++) { Start-Sleep -Milliseconds 500 }
             $ob = [IO.File]::ReadAllBytes($oof)
             if ([Text.Encoding]::ASCII.GetString($ob, 0, 4) -ne 'OggS' -or (Get-FileHash $oof).Hash -eq $oofHash -or -not (Test-Path "$oof.autoclicker-orig")) {
               Write-Host "::error::Звук смерти не заменён тишиной в формате OGG: $([Text.Encoding]::ASCII.GetString($ob, 0, 4))"; exit 1
@@ -745,7 +745,10 @@ jobs:
             $uuh = Join-Path $sndd 'uuhhh.mp3'
             if (-not (Test-Path $uuh) -or [IO.File]::ReadAllBytes($uuh)[0] -ne 0xFF) { Write-Host "::error::Тишина в uuhhh.mp3 — не MP3"; exit 1 }
             ClickApp 502 378                               # «Смерть» → «Oof!» (классический звук из папки Roblox)
-            Start-Sleep -Seconds 2
+            for ($k = 0; $k -lt 30; $k++) {
+              if ((Test-Path $uuh) -and (Get-FileHash $uuh).Hash -eq $oofHash -and (Get-FileHash $oof).Hash -eq $oofHash) { break }
+              Start-Sleep -Milliseconds 500
+            }
             if (-not (Test-Path $uuh) -or (Get-FileHash $uuh).Hash -ne $oofHash -or (Get-FileHash $oof).Hash -ne $oofHash) {
               Write-Host "::error::«Oof!» не поставился в uuhhh.mp3"; exit 1
             }

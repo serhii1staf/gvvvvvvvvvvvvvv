@@ -2669,6 +2669,11 @@ impl App {
     // ---------- действия ----------
     unsafe fn on_click(&mut self, id: u32) {
         trace(&format!("click {id}"));
+        // если фоновая задача (текстура/звук) уже доделалась, но WM_APP_TEX ещё не обработан, —
+        // забираем результат сейчас: иначе клик по «Тишина»/«Oof!» молча проглотился бы
+        if self.tex_busy && TEX_DONE.lock().map(|d| d.is_some()).unwrap_or(false) {
+            self.on_tex_done();
+        }
         match id {
             TAB0..=9 | TAB_DISK_ID | TAB_WPN_ID | TAB_SEC_ID => {
                 self.tab = Self::tab_of(id).unwrap_or(TAB_CLICKER);
