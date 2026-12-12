@@ -190,6 +190,9 @@ const AI_SEND: u32 = 284;
 const AI_Q0: u32 = 285; // 285..=287
 const AI_COPY: u32 = 558; // «Копировать код» в чате (только когда ИИ прислал код)
 const AI_FULL: u32 = 559; // чат ИИ на весь экран / свернуть
+const AI_OPENB: u32 = 560; // «Открыть в браузере» — предпросмотр кода (HTML/CSS/JS)
+const AI_PCOPY: u32 = 562; // «Копировать» в шапке превью
+const AI_SPLIT: u32 = 561; // разделитель «чат | превью» в полноэкранном режиме
 const AI_CLEAR: u32 = 288;
 const AI_MIC: u32 = 289;
 const AI_AUTO: u32 = 291;
@@ -607,6 +610,13 @@ struct App {
     pressed: u32,
     /// чат ИИ на весь экран (боковая панель скрыта)
     ai_full: bool,
+    /// доля ширины, занятая превью справа в чистом полноэкранном режиме (0.3..0.7)
+    ai_split: f32,
+    /// тянем разделитель «чат | превью»
+    ai_split_drag: bool,
+    /// прокрутка кода в превью (в строках)
+    ai_code_scroll: i32,
+    ai_code_max: Cell<i32>,
     /// когда сам перезапустить Roblox после смены его файлов (тик таймера; 0 — не надо)
     auto_rs: u32,
     restart_msg: String,
@@ -615,6 +625,7 @@ struct App {
     ticks: u32,
     hand: HCURSOR,
     arrow: HCURSOR,
+    sizewe: HCURSOR,
     /// профиль Roblox и текущая игра (из логов + roblox.com)
     rbx: rbxinfo::Info,
     /// аватарка и иконка игры, уже под размер экрана
@@ -784,6 +795,99 @@ fn level_label(v: f32) -> String {
     } else {
         format!("{v:.1}×").replace('.', ",")
     }
+}
+
+/// ---- Подсветка синтаксиса для превью кода (простая, без сети и библиотек) ----
+#[derive(Clone, Copy, PartialEq)]
+enum Tok { Kw, Str, Com, Num, Plain }
+fn tok_color(t: Tok) -> u32 {
+    match t {
+        Tok::Kw => rgb(243, 196, 106),   // янтарные ключевые слова
+        Tok::Str => rgb(163, 211, 156),  // мягкий зелёный — строки
+        Tok::Com => rgb(140, 134, 124),  // тёплый серый — комментарии
+        Tok::Num => rgb(127, 184, 240),  // мягкий синий — числа
+        Tok::Plain => rgb(238, 229, 212),
+    }
+}
+fn kws_for(lang: &str) -> &'static [&'static str] {
+    const RUST: &[&str] = &["fn","let","mut","pub","struct","enum","impl","trait","for","in","while","if","else","match","return","use","mod","crate","where","async","await","move","ref","self","Self","const","static","unsafe","dyn","loop","break","continue","type","as","Box","Vec","Option","Result"];
+    const LUA: &[&str] = &["local","function","end","then","else","elseif","if","for","while","do","return","in","not","and","or","nil","true","false","break","continue","require","local"];
+    const PY: &[&str] = &["def","return","if","elif","else","for","while","in","not","and","or","import","from","as","with","lambda","pass","break","continue","class","try","except","finally","raise","None","True","False","async","await","yield","is","print","self"];
+    const JS: &[&str] = &["function","const","let","var","return","if","else","for","while","do","switch","case","break","continue","new","typeof","instanceof","in","of","class","extends","super","import","from","export","default","async","await","try","catch","finally","throw","this","null","undefined","true","false","yield","static","get","set"];
+    const JAVA: &[&str] = &["public","private","protected","class","interface","enum","extends","implements","static","final","void","int","long","double","float","boolean","char","byte","short","if","else","for","while","do","switch","case","break","continue","return","new","try","catch","finally","throw","throws","import","package","this","super","null","true","false"];
+    const CPP: &[&str] = &["include","define","int","void","float","double","char","bool","if","else","for","while","do","switch","case","break","continue","return","struct","class","namespace","using","template","const","static","auto","new","delete","try","catch","throw","nullptr","true","false"];
+    const SH: &[&str] = &["if","then","else","fi","for","while","do","done","function","return","in","echo","local","exit"];
+    const SQL: &[&str] = &["SELECT","FROM","WHERE","INSERT","UPDATE","DELETE","JOIN","ON","GROUP","ORDER","BY","LIMIT","CREATE","TABLE","VALUES","SET","INTO","AS","AND","OR","NOT","NULL"];
+    match lang {
+        "rust" | "rs" => RUST,
+        "lua" | "luau" | "roblox" => LUA,
+        "python" | "py" => PY,
+        "js" | "javascript" | "mjs" | "ts" | "typescript" | "jsx" | "tsx" => JS,
+        "java" => JAVA,
+        "cpp" | "c" | "cc" | "h" | "hpp" | "c++" => CPP,
+        "sh" | "bash" | "shell" | "ps1" | "powershell" => SH,
+        "sql" => SQL,
+        _ => &[],
+    }
+}
+fn hl(line: &str, kws: &[&str]) -> Vec<(String, Tok)> {
+    let ch: Vec<char> = line.chars().collect();
+    let mut out: Vec<(String, Tok)> = Vec::new();
+    let t = line.trim_start();
+    if t.starts_with("//") || t.starts_with("--") || t.starts_with('#') {
+        return vec![(line.to_string(), Tok::Com)];
+    }
+    let mut i = 0usize;
+    while i < ch.len() {
+        let c = ch[i];
+        if c == '"' || c == '\'' || c == '`' {
+            let q = c;
+            let start = i;
+            i += 1;
+            while i < ch.len() {
+                if ch[i] == '\\' {
+                    i = (i + 2).min(ch.len());
+                    continue;
+                }
+                if ch[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push((ch[start..i].iter().collect(), Tok::Str));
+        } else if c == '/' && i + 1 < ch.len() && ch[i + 1] == '*' {
+            let start = i;
+            i += 2;
+            while i + 1 < ch.len() && !(ch[i] == '*' && ch[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(ch.len());
+            out.push((ch[start..i].iter().collect(), Tok::Com));
+        } else if c.is_ascii_digit() {
+            let start = i;
+            while i < ch.len() && (ch[i].is_ascii_alphanumeric() || ch[i] == '.' || ch[i] == '_') {
+                i += 1;
+            }
+            out.push((ch[start..i].iter().collect(), Tok::Num));
+        } else if c == '_' || c.is_alphabetic() {
+            let start = i;
+            while i < ch.len() && (ch[i] == '_' || ch[i].is_alphanumeric()) {
+                i += 1;
+            }
+            let w: String = ch[start..i].iter().collect();
+            let t = if kws.iter().any(|k| *k == w) { Tok::Kw } else { Tok::Plain };
+            out.push((w, t));
+        } else {
+            let start = i;
+            i += 1;
+            while i < ch.len() && !(ch[i] == '"' || ch[i] == '\'' || ch[i] == '`' || ch[i] == '_' || ch[i].is_alphanumeric()) {
+                i += 1;
+            }
+            out.push((ch[start..i].iter().collect(), Tok::Plain));
+        }
+    }
+    out
 }
 
 /// Плитка кода: всегда тёмный тёплый графит (как редактор), и в тёмной, и в светлой теме.
@@ -1299,8 +1403,21 @@ impl App {
     fn ai_dy(&self) -> i32 {
         (self.lh - H0).max(0)
     }
+    /// колонка чата: в обычном режиме — всё содержимое; в чистом полноэкранном — левая часть двойного окна
+    fn achat(&self) -> (i32, i32) {
+        let full = self.cw();
+        if self.side_hidden() {
+            // слева чат, справа живое превью — между ними разделитель (тянется мышкой)
+            let split = self.ai_split.clamp(0.28, 0.72);
+            let chat_w = (((full - 10) as f32) * (1.0 - split)).round().max(420.0) as i32;
+            (CX, chat_w)
+        } else {
+            (CX, full)
+        }
+    }
     fn ai_chat_rect(&self) -> RECT {
-        self.row(114, 414 + self.ai_dy())
+        let (al, aw) = self.achat();
+        self.r(al, 114, aw, 414 + self.ai_dy())
     }
     /// подсказки-«чипы» внутри пустого чата (пропадают, как только начался разговор)
     fn ai_chips(&self) -> bool {
@@ -1326,6 +1443,40 @@ impl App {
         let t = p.top + r * (ch + g);
         rect(l, t, l + cw, t + ch)
     }
+    /// прямоуугольник превью-панели в чистом полноэкранном режиме (справа от чата)
+    fn ai_prev_rect(&self) -> RECT {
+        let (al, aw) = self.achat();
+        let (l, w) = (al + aw + 10, self.cw() - aw - 10);
+        self.r(l, 114, w.max(120), 414 + self.ai_dy())
+    }
+    /// тонкая полоса-разделитель между чатом и превью (зона захвата мышкой)
+    fn ai_split_rect(&self) -> RECT {
+        let (al, aw) = self.achat();
+        self.r(al + aw + 1, 114, 8, 414 + self.ai_dy())
+    }
+    /// кнопки в шапке превью: «Копировать» слева, (для HTML) «Открыть в браузере» справа;
+    /// если открывать в браузере нечего — «Копировать» одна, прижата к правому краю
+    fn ai_prev_btns(&self, web: bool) -> (RECT, Option<RECT>) {
+        let p = self.ai_prev_rect();
+        let (t, b) = (p.top + self.s(9), p.top + self.s(9 + 27));
+        if web {
+            let open = rect(p.right - self.s(10 + 170), t, p.right - self.s(10), b);
+            let copy = rect(open.left - self.s(8 + 118), t, open.left - self.s(8), b);
+            (copy, Some(open))
+        } else {
+            (rect(p.right - self.s(10 + 118), t, p.right - self.s(10), b), None)
+        }
+    }
+    /// можно ли открыть код в браузере как страницу (HTML/SVG)
+    fn ai_code_web(lang: &str, code: &str) -> bool {
+        match lang {
+            "html" | "htm" | "svg" | "xhtml" => return true,
+            _ => {}
+        }
+        let l = code.to_lowercase();
+        l.contains("<!doctype") || l.contains("<html") || l.contains("<svg") || l.contains("<body")
+    }
+
     fn ai_q_rect(&self, i: usize) -> RECT {
         let cr = self.ai_chat_rect();
         let (pad, g) = (self.s(14), self.s(8));
@@ -1335,33 +1486,62 @@ impl App {
         rect(l, cr.bottom - pad - self.s(32), l + w, cr.bottom - pad)
     }
     fn ai_input_rect(&self) -> RECT {
-        self.r(CX, 540 + self.ai_dy(), self.cw() - 108, 44)
+        let (al, aw) = self.achat();
+        self.r(al, 540 + self.ai_dy(), aw - 108, 44)
     }
     fn ai_mic_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 100, 540 + self.ai_dy(), 46, 44)
+        let (al, aw) = self.achat();
+        self.r(al + aw - 100, 540 + self.ai_dy(), 46, 44)
     }
+    /// нижняя строка чата: справа налево настройки → очистить → на весь экран → копировать код;
+    /// слева остаётся флажок авто-режима. Возвращает (копировать?, на весь экран, очистить, настройки, иконка?, авто)
+    fn ai_bottom_row(&self) -> (Option<RECT>, RECT, RECT, RECT, bool, RECT) {
+        let (al, aw) = self.achat();
+        let y = 598 + self.ai_dy();
+        let h = 26;
+        let narrow = aw < 560;
+        let set_w = if narrow { 46 } else { 250 };
+        let clr_w = if narrow { 96 } else { 120 };
+        let full_w = if narrow { 100 } else { 116 };
+        let mut x = al + aw;
+        // справа налево
+        x -= set_w;
+        let settings_l = x;
+        x -= 8;
+        x -= clr_w;
+        let clear_l = x;
+        x -= 8;
+        x -= full_w;
+        let full_l = x;
+        x -= 8;
+        let has_copy = self.ai_last_code().is_some();
+        let copy_l = if has_copy {
+            x -= 134;
+            let l = x;
+            x -= 8;
+            Some(l)
+        } else {
+            None
+        };
+        let copy = copy_l.map(|l| self.r(l, y, 134, h));
+        let full = self.r(full_l, y, full_w, h);
+        let clear = self.r(clear_l, y, clr_w, h);
+        let settings = self.r(settings_l, y, set_w, h);
+        // флажок слева: от левого края до первого элемента (или края, если места нет)
+        let auto_right = (x + 8).clamp(al, al + aw);
+        let auto = self.r(al, 600 + self.ai_dy(), (auto_right - al).max(0), 22);
+        (copy, full, clear, settings, narrow, auto)
+    }
+
     fn ai_send_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 46, 540 + self.ai_dy(), 46, 44)
-    }
-    fn ai_clear_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 382, 598 + self.ai_dy(), 120, 26)
-    }
-    /// «Копировать код» — слева от «На весь экран» (видна только когда ИИ прислал блок кода)
-    fn ai_copy_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 654, 598 + self.ai_dy(), 134, 26)
-    }
-    /// Чат ИИ на весь экран (скрывает боковое меню) / обратно
-    fn ai_full_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 508, 598 + self.ai_dy(), 116, 26)
-    }
-    fn ai_settings_rect(&self) -> RECT {
-        self.r(CX + self.cw() - 250, 598 + self.ai_dy(), 250, 26)
+        let (al, aw) = self.achat();
+        self.r(al + aw - 46, 540 + self.ai_dy(), 46, 44)
     }
     fn ai_auto_rect(&self) -> RECT {
         if self.ai_view == 1 {
             self.row(476, 22)
         } else {
-            self.r(CX, 600 + self.ai_dy(), self.cw() - 664, 22)
+            self.ai_bottom_row().5
         }
     }
     // «Ключ и модель»
@@ -1829,15 +2009,33 @@ impl App {
                         v.push((AI_Q0 + i as u32, self.ai_q_rect(i)));
                     }
                 }
-                if self.ai_last_code().is_some() {
-                    v.push((AI_COPY, self.ai_copy_rect()));
+                {
+                    let (copy, full, clear, settings, _icon, auto) = self.ai_bottom_row();
+                    if let Some(r) = copy {
+                        v.push((AI_COPY, r));
+                    }
+                    v.push((AI_FULL, full));
+                    v.push((AI_CLEAR, clear));
+                    v.push((AI_MIC, self.ai_mic_rect()));
+                    v.push((AI_SEND, self.ai_send_rect()));
+                    v.push((AI_SETTINGS, settings));
+                    if auto.right - auto.left >= self.s(60) {
+                        v.push((AI_AUTO, auto));
+                    }
                 }
-                v.push((AI_FULL, self.ai_full_rect()));
-                v.push((AI_CLEAR, self.ai_clear_rect()));
-                v.push((AI_MIC, self.ai_mic_rect()));
-                v.push((AI_SEND, self.ai_send_rect()));
-                v.push((AI_SETTINGS, self.ai_settings_rect()));
-                v.push((AI_AUTO, self.ai_auto_rect()));
+                if self.side_hidden() {
+                    if self.ai_prev_rect().right - self.ai_prev_rect().left >= self.s(300) {
+                        if let Some((lang, code)) = self.ai_last_code_full() {
+                            let web = Self::ai_code_web(&lang, &code);
+                            let (copy, open) = self.ai_prev_btns(web);
+                            v.push((AI_PCOPY, copy));
+                            if let Some(o) = open {
+                                v.push((AI_OPENB, o));
+                            }
+                        }
+                    }
+                    v.push((AI_SPLIT, self.ai_split_rect()));
+                }
             }
             TAB_BOOST => {
                 v.push((UNDO, self.undo_rect()));
@@ -2678,6 +2876,32 @@ impl App {
                 self.ai_send(Some(q));
                 return;
             }
+            AI_PCOPY => {
+                if let Some((_, code)) = self.ai_last_code_full() {
+                    let ok = share::copy_text(self.hwnd as isize, &code);
+                    if let Ok(mut c) = ai::CHAT.lock() {
+                        c.push(ai::Msg {
+                            role: ai::Role::Note,
+                            text: if ok { "✓ Код скопирован в буфер обмена".to_string() } else { "Не вышло скопировать — буфер обмена занят".into() },
+                        });
+                    }
+                }
+            }
+            AI_OPENB => {
+                if let Some((lang, code)) = self.ai_last_code_full() {
+                    let ext = if lang == "svg" || code.trim_start().to_lowercase().starts_with("<svg") { "svg" } else { "html" };
+                    let p = std::env::temp_dir().join(format!("autoclicker-preview.{ext}"));
+                    match std::fs::write(&p, &code) {
+                        Ok(_) => open_url(&p.to_string_lossy()),
+                        Err(e) => {
+                            if let Ok(mut c) = ai::CHAT.lock() {
+                                c.push(ai::Msg { role: ai::Role::Note, text: format!("Не вышло открыть в браузере: {e}") });
+                            }
+                        }
+                    }
+                }
+            }
+            AI_SPLIT => {} // тянется по WM_LBUTTONDOWN/WM_MOUSEMOVE/WM_LBUTTONUP
             AI_COPY => {
                 if let Some(code) = self.ai_last_code() {
                     let ok = share::copy_text(self.hwnd as isize, &code);
@@ -5365,12 +5589,12 @@ impl App {
 
     /// Картинки поверх GDI: аватарка, иконка игры, пример прицела.
     unsafe fn draw_images(&self, px: &mut Px) {
-        if self.rbx_card() && self.side_compact {
+        if self.rbx_card() && self.side_compact && !self.side_hidden() {
             let g = self.side_game_rect();
             if let Some(a) = &self.avatar_px {
                 px.image(a, (g.left + g.right - a.w) / 2, (g.top + g.bottom - a.h) / 2, true);
             }
-        } else if self.rbx_card() {
+        } else if self.rbx_card() && !self.side_hidden() {
             let g = self.side_game_rect();
             if let Some(a) = &self.avatar_px {
                 px.image(a, g.left + self.s(9), g.top + self.s(6), true);
@@ -5566,16 +5790,20 @@ impl App {
             self.draw_game_line(hdc, &gr);
         }
 
-        // круглая кнопка «‹ / ›» на правом краю меню
+        // круглая кнопка «‹ / ›» на правом краю меню (диск, всегда круглая)
         let cr = self.side_collapse_rect();
         let hov = self.hover == SIDETAB;
-        if hov {
-            card(hdc, &cr, SEL(), SEL(), 0);
+        let prs = self.pressed == SIDETAB;
+        let (ccx, ccy) = ((cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2);
+        let rad = (cr.right - cr.left) / 2;
+        if prs {
+            disc(hdc, ccx, ccy, rad, if dark() { rgb(30, 25, 21) } else { rgb(224, 212, 193) }, LINE());
+        } else if hov {
+            disc(hdc, ccx, ccy, rad, SEL(), SEL());
             self.glow(&cr, 10, GLOW(), 0.45);
         } else {
-            card(hdc, &cr, CARD(), LINE(), 0);
+            disc(hdc, ccx, ccy, rad, CARD(), LINE());
         }
-        let (ccx, ccy) = ((cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2);
         let d = self.s(4);
         let dir: i32 = if compact { -1 } else { 1 };
         let pen = CreatePen(PS_SOLID, self.s(2).max(2), if hov { SEL_TEXT() } else { INK() });
@@ -5610,13 +5838,7 @@ impl App {
         let i = &self.rbx;
         let hp = self.hover == RBXPROF;
         let hg = self.hover == RBXGAME;
-        card(hdc, gr, CARD(), if hp || hg { INK3() } else { LINE() }, self.s(2));
-        if hp {
-            fill(hdc, &rect(gr.left + 1, gr.top + 1, gr.right - 1, gr.top + self.s(50)), CARD_HOVER());
-        }
-        if hg {
-            fill(hdc, &rect(gr.left + 1, gr.top + self.s(51), gr.right - 1, gr.bottom - 1), CARD_HOVER());
-        }
+        card(hdc, gr, if hp || hg { CARD_HOVER() } else { CARD() }, if hp || hg { INK3() } else { LINE() }, self.s(2));
         let open = self.tab == TAB_RBX;
         self.glow(gr, if open { 16 } else { 12 }, if i.in_game { GREEN } else { GLOW() }, if open { 0.45 } else if dark() { 0.30 } else { 0.16 });
         // аватарка: круг-подложка + статус-точка в углу (картинка рисуется потом поверх)
@@ -8743,13 +8965,117 @@ impl App {
         } else {
             format!("⚠ {}: вставь ключ", ai::PROVIDERS[pi].name)
         };
-        if self.ai_last_code().is_some() {
-            self.option(hdc, AI_COPY, &self.ai_copy_rect(), "Копировать код", false, f.small);
+        let (copy, full_r, clear_r, settings_r, narrow, auto_r) = self.ai_bottom_row();
+        if let Some(r) = copy {
+            self.option(hdc, AI_COPY, &r, "Копировать код", false, f.small);
         }
-        self.option(hdc, AI_FULL, &self.ai_full_rect(), if self.ai_full { "Свернуть" } else { "На весь экран" }, false, f.small);
-        self.option(hdc, AI_SETTINGS, &self.ai_settings_rect(), &st, false, f.small);
-        self.option(hdc, AI_CLEAR, &self.ai_clear_rect(), "Очистить", false, f.small);
-        self.checkbox(hdc, AI_AUTO, &self.ai_auto_rect(), "ИИ сам включает функции программы", self.settings.ai_auto);
+        self.option(hdc, AI_FULL, &full_r, if self.ai_full { "Свернуть" } else { if narrow { "Свернуть" } else { "На весь экран" } }, false, f.small);
+        self.option(hdc, AI_SETTINGS, &settings_r, if narrow { "\u{2699}" } else { st.as_str() }, false, f.small);
+        self.option(hdc, AI_CLEAR, &clear_r, "Очистить", false, f.small);
+        if auto_r.right - auto_r.left >= self.s(60) {
+            self.checkbox(hdc, AI_AUTO, &auto_r, "ИИ сам включает функции программы", self.settings.ai_auto);
+        }
+        self.draw_ai_preview(hdc);
+    }
+
+    /// Правая панель полноэкранного чата: живое превью последнего блока кода от ИИ.
+    /// Шапка (точка-индикатор, «ПРЕВЬЮ», язык, кнопки), подсвеченный код с номерами строк,
+    /// прокрутка колесом мыши; пустое состояние, пока кода нет. Разделитель тянется мышкой.
+    unsafe fn draw_ai_preview(&self, hdc: HDC) {
+        if !self.side_hidden() {
+            return;
+        }
+        let f = &self.fonts;
+        let p = self.ai_prev_rect();
+        if p.right - p.left < self.s(140) {
+            return;
+        }
+        card(hdc, &p, CARD(), LINE(), self.s(1));
+        let hh = self.s(46);
+        fill(hdc, &rect(p.left + 1, p.top + 1, p.right - 1, p.top + self.s(3)), AMBER);
+        let cy = p.top + hh / 2;
+        disc(hdc, p.left + self.s(19), cy, self.s(5), AMBER, AMBER);
+        let lbl = rect(p.left + self.s(32), p.top, p.left + self.s(32) + self.s(62), p.top + hh);
+        text(hdc, "ПРЕВЬЮ", &lbl, f.label, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let data = self.ai_last_code_full();
+        match &data {
+            Some((lang, code)) => {
+                if !lang.is_empty() {
+                    let lw = text_width(hdc, &lang.to_uppercase(), f.label);
+                    let chip_l = p.left + self.s(96);
+                    let lr = rect(chip_l, cy - self.s(10), chip_l + lw + self.s(14), cy + self.s(10));
+                    card(hdc, &lr, CARD_HOVER(), LINE(), 0);
+                    text(hdc, &lang.to_uppercase(), &lr, f.label, code_lang(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+                // кнопки шапки рисуем и активируем, только если панель достаточно широкая
+                if p.right - p.left >= self.s(300) {
+                    let web = Self::ai_code_web(lang, code);
+                    let (copy, open) = self.ai_prev_btns(web);
+                    self.option(hdc, AI_PCOPY, &copy, "Копировать", false, f.small);
+                    if let Some(o) = open {
+                        self.option(hdc, AI_OPENB, &o, "Открыть в браузере", false, f.small);
+                    }
+                }
+                let body = rect(p.left + 2, p.top + hh + 1, p.right - 2, p.bottom - 2);
+                let line_h = self.text_h(hdc, "Ag", f.code, self.s(200)) + self.s(3);
+                let total_h = code.lines().count() as i32 * line_h + self.s(18);
+                let area_h = body.bottom - body.top;
+                let max_scroll = (total_h - area_h).max(0);
+                self.ai_code_max.set(max_scroll);
+                let scroll = self.ai_code_scroll.min(max_scroll).max(0);
+                let gutter_r = body.left + self.s(36);
+                let code_l = gutter_r + self.s(8);
+                SaveDC(hdc);
+                IntersectClipRect(hdc, body.left, body.top, body.right, body.bottom);
+                fill(hdc, &body, code_bg());
+                let kws = kws_for(&lang.to_lowercase());
+                for (i, line) in code.lines().enumerate() {
+                    let ly = body.top + self.s(9) + i as i32 * line_h - scroll;
+                    if ly + line_h < body.top {
+                        continue;
+                    }
+                    if ly > body.bottom {
+                        break;
+                    }
+                    let nr = rect(body.left, ly, gutter_r - self.s(6), ly + line_h);
+                    text(hdc, &(i + 1).to_string(), &nr, f.code, INK3(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    let mut tx = code_l;
+                    for (tok, t) in hl(line, kws) {
+                        let w = text_width(hdc, &tok, f.code);
+                        if tx < body.right && w > 0 {
+                            let tr = rect(tx, ly, body.right, ly + line_h);
+                            text(hdc, &tok, &tr, f.code, tok_color(t), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        }
+                        tx += w;
+                    }
+                }
+                RestoreDC(hdc, -1);
+                if max_scroll > 0 {
+                    let track_h = (body.bottom - body.top) as i64;
+                    let thumb_h = ((track_h * area_h as i64 / total_h.max(1) as i64) as i32).max(self.s(24));
+                    let thumb_y = body.top + ((track_h - thumb_h as i64) * scroll as i64 / max_scroll.max(1) as i64) as i32;
+                    fill(hdc, &rect(p.right - self.s(5), thumb_y, p.right - self.s(3), thumb_y + thumb_h), code_line());
+                }
+            }
+            None => {
+                self.ai_code_max.set(0);
+                let mid = rect(p.left, p.top + hh, p.right, p.bottom);
+                text(hdc, "</>", &rect(mid.left, mid.top + self.s(64), mid.right, mid.top + self.s(128)), f.big, LINE(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                let hint = rect(mid.left + self.s(26), mid.top + self.s(132), mid.right - self.s(26), mid.top + self.s(220));
+                text(hdc, "Здесь появится живое превью того, что напишет ИИ: код с подсветкой, а веб-страницы — одной кнопкой «Открыть в браузере». Разделитель тянется мышкой.", &hint, f.small, INK3(), DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+            }
+        }
+        // разделитель: линия во всю высоту + «захват» при наведении/перетаскивании
+        let sp = self.ai_split_rect();
+        let hov = self.hover == AI_SPLIT || self.ai_split_drag;
+        let cx = (sp.left + sp.right) / 2;
+        fill(hdc, &rect(cx - self.s(1), sp.top + self.s(8), cx + self.s(1), sp.bottom - self.s(8)), if hov { AMBER } else { LINE() });
+        if hov {
+            let gy = (sp.top + sp.bottom) / 2;
+            for dy in [-self.s(9), 0, self.s(9)] {
+                disc(hdc, cx, gy + dy, self.s(2), AMBER, AMBER);
+            }
+        }
     }
 
     /// Разбить текст на куски: обычный текст и блоки кода (``` … ```).
@@ -8804,42 +9130,50 @@ impl App {
         out.into_iter().filter(|(c, t, _)| *c || !t.trim().is_empty()).collect()
     }
 
-    /// Последний ответ ИИ, в котором был блок кода (``` … ```) — склеенные блоки или None.
-    fn ai_last_code(&self) -> Option<String> {
+    /// (язык, код) последнего блока кода от ИИ. Язык — метка после ``` (или "").
+    fn ai_last_code_full(&self) -> Option<(String, String)> {
         let msgs = ai::CHAT.lock().ok()?;
         let m = msgs.iter().rev().find(|m| m.role == ai::Role::Ai)?;
-        let mut out: Vec<String> = Vec::new();
+        let mut out: Vec<(String, String)> = Vec::new();
         let mut rest = m.text.as_str();
-        loop {
-            let Some(a) = rest.find("```") else { break };
+        while let Some(a) = rest.find("```") {
             let after = &rest[a + 3..];
-            let (body, next) = match after.find("```") {
-                Some(b) => (&after[..b], &after[b + 3..]),
-                None => (after, ""),
+            let (lang, body, next) = match after.find("```") {
+                Some(b) => ("", &after[..b], &after[b + 3..]),
+                None => ("", after, ""),
             };
+            let _ = lang;
             // убрать метку языка в первой строке («rust», «python», …), если она короткая
-            let body = match body.find('\n') {
+            let (tag, body) = match body.find('\n') {
                 Some(nl) => {
                     let first = body[..nl].trim();
-                    let looks_lang = first.chars().count() <= 16
+                    let looks_lang = !first.is_empty()
+                        && first.chars().count() <= 16
                         && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '#' || c == '+' || c == '-' || c == '_');
-                    if looks_lang { body[nl + 1..].trim() } else { body.trim() }
+                    if looks_lang { (first.to_lowercase(), body[nl + 1..].trim_end().to_string()) } else { (String::new(), body.trim_end().to_string()) }
                 }
-                None => body.trim(),
+                None => (String::new(), body.trim_end().to_string()),
             };
             if !body.is_empty() {
-                out.push(body.to_string());
+                out.push((tag, body));
             }
             if next.is_empty() {
                 break;
             }
             rest = next;
         }
+        // язык берём от первого блока; склеиваем все
         if out.is_empty() {
-            None
-        } else {
-            Some(out.join("\n\n"))
+            return None;
         }
+        let lang = out.iter().find(|(l, _)| !l.is_empty()).map(|(l, _)| l.clone()).unwrap_or_default();
+        let code = out.into_iter().map(|(_, c)| c).collect::<Vec<_>>().join("\n\n");
+        Some((lang, code))
+    }
+
+    /// Последний ответ ИИ, в котором был блок кода (``` … ```) — склеенные блоки или None.
+    fn ai_last_code(&self) -> Option<String> {
+        self.ai_last_code_full().map(|(_, c)| c)
     }
 
     /// Панель ИИ-монтажа (GDI-часть; кадры рисуются в draw_images). Возвращает, где начинается чат.
@@ -9504,47 +9838,56 @@ impl App {
         let trig = SHARED.trigger.load(Relaxed);
         let lmb = trig == TRIGGER_LMB;
 
-        // ----- шапка (прозрачная поверх тёплого фона) = заголовок окна -----
-        // фирменный знак: янтарное солнце
-        {
-            let (mx, my) = (self.s(M + 9), self.s(HEADER / 2));
-            let r0 = self.s(6);
+        let clean = self.side_hidden();
+        if clean {
+            // чистый полноэкранный режим, как у современных ИИ-интерфейсов: одна тонкая строка
+            let my = self.s(HEADER / 2);
+            let (mx, r0) = (self.s(M + 8), self.s(5));
             disc(hdc, mx, my, r0, AMBER, AMBER);
-            let pen = CreatePen(PS_SOLID, self.s(1).max(1), AMBER);
-            let op = SelectObject(hdc, pen);
-            for k in 0..8 {
-                let a = k as f32 * std::f32::consts::FRAC_PI_4 + 0.4;
-                let (s0, s1) = ((r0 + self.s(3)) as f32, (r0 + self.s(7)) as f32);
-                let (x0, y0) = ((mx as f32 + a.cos() * s0) as i32, (my as f32 + a.sin() * s0) as i32);
-                let (x1, y1) = ((mx as f32 + a.cos() * s1) as i32, (my as f32 + a.sin() * s1) as i32);
-                MoveToEx(hdc, x0, y0, null_mut());
-                LineTo(hdc, x1, y1);
-            }
-            SelectObject(hdc, op);
-            DeleteObject(pen);
-        }
-        text(hdc, "АВТОКЛИКЕР", &rect(self.s(M + 24), 0, self.s(M + 160), self.s(HEADER - 4)), f.label, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let status_x = self.s(M + 170);
-        if self.game.name.is_empty() {
-            disc(hdc, status_x + self.s(5), self.s(HEADER / 2 - 2), self.s(4), INK3(), INK3());
-            self.text_photo(hdc, "игра не запущена", &rect(status_x + self.s(16), 0, self.theme_rect().left - self.s(12), self.s(HEADER - 4)), f.sub, INK2(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            text(hdc, "ИИ-ПОМОЩНИК", &rect(self.s(M + 22), 0, self.s(220), self.s(HEADER - 4)), f.label, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         } else {
-            // индикатор запущенной игры
-            disc(hdc, status_x + self.s(5), self.s(HEADER / 2 - 2), self.s(4), GREEN, rgb(25, 80, 40));
-            let gname = if self.game.is_roblox() && self.rbx.in_game && !self.rbx.game_name.is_empty() {
-                format!("запущена игра: Roblox · {}", self.rbx.game_name)
+        // ----- шапка (прозрачная поверх тёплого фона) = заголовок окна -----
+            // фирменный знак: янтарное солнце
+            {
+                let (mx, my) = (self.s(M + 9), self.s(HEADER / 2));
+                let r0 = self.s(6);
+                disc(hdc, mx, my, r0, AMBER, AMBER);
+                let pen = CreatePen(PS_SOLID, self.s(1).max(1), AMBER);
+                let op = SelectObject(hdc, pen);
+                for k in 0..8 {
+                    let a = k as f32 * std::f32::consts::FRAC_PI_4 + 0.4;
+                    let (s0, s1) = ((r0 + self.s(3)) as f32, (r0 + self.s(7)) as f32);
+                    let (x0, y0) = ((mx as f32 + a.cos() * s0) as i32, (my as f32 + a.sin() * s0) as i32);
+                    let (x1, y1) = ((mx as f32 + a.cos() * s1) as i32, (my as f32 + a.sin() * s1) as i32);
+                    MoveToEx(hdc, x0, y0, null_mut());
+                    LineTo(hdc, x1, y1);
+                }
+                SelectObject(hdc, op);
+                DeleteObject(pen);
+            }
+            text(hdc, "АВТОКЛИКЕР", &rect(self.s(M + 24), 0, self.s(M + 160), self.s(HEADER - 4)), f.label, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let status_x = self.s(M + 170);
+            if self.game.name.is_empty() {
+                disc(hdc, status_x + self.s(5), self.s(HEADER / 2 - 2), self.s(4), INK3(), INK3());
+                self.text_photo(hdc, "игра не запущена", &rect(status_x + self.s(16), 0, self.theme_rect().left - self.s(12), self.s(HEADER - 4)), f.sub, INK2(), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             } else {
-                format!("запущена игра: {}", self.game.name)
-            };
-            let right = self.theme_rect().left - self.s(12);
-            self.text_photo(
-                hdc,
-                &gname,
-                &rect(status_x + self.s(16), 0, right, self.s(HEADER - 4)),
-                f.sub,
-                INK(),
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-            );
+                // индикатор запущенной игры
+                disc(hdc, status_x + self.s(5), self.s(HEADER / 2 - 2), self.s(4), GREEN, rgb(25, 80, 40));
+                let gname = if self.game.is_roblox() && self.rbx.in_game && !self.rbx.game_name.is_empty() {
+                    format!("запущена игра: Roblox · {}", self.rbx.game_name)
+                } else {
+                    format!("запущена игра: {}", self.game.name)
+                };
+                let right = self.theme_rect().left - self.s(12);
+                self.text_photo(
+                    hdc,
+                    &gname,
+                    &rect(status_x + self.s(16), 0, right, self.s(HEADER - 4)),
+                    f.sub,
+                    INK(),
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+            }
         }
         // кнопки окна
         for i in 0..3 {
@@ -9576,74 +9919,75 @@ impl App {
                 }
             }
         }
+        if !clean {
         // штамп — это и кнопка вкл/выкл (большой пилл справа в шапке)
-        let st = self.stamp_rect();
-        let hov = self.hover == STAMP;
-        let (fill_c, edge, txt_c) = if on {
-            if hov { (RED_HOVER, RED_HOVER, rgb(255, 252, 246)) } else { (RED, RED_HOVER, rgb(255, 252, 246)) }
-        } else if hov {
-            (CARD_HOVER(), GREEN, GREEN)
-        } else {
-            (CARD(), GREEN, GREEN)
-        };
-        card(hdc, &st, fill_c, edge, self.s(2));
-        text_caps(hdc, if on { "ВКЛ" } else { "ВЫКЛ" }, &st, f.stamp, txt_c, self.s(2));
-        if on {
-            self.glow(&st, 12, RED, 0.4);
-        }
+            let st = self.stamp_rect();
+            let hov = self.hover == STAMP;
+            let (fill_c, edge, txt_c) = if on {
+                if hov { (RED_HOVER, RED_HOVER, rgb(255, 252, 246)) } else { (RED, RED_HOVER, rgb(255, 252, 246)) }
+            } else if hov {
+                (CARD_HOVER(), GREEN, GREEN)
+            } else {
+                (CARD(), GREEN, GREEN)
+            };
+            card(hdc, &st, fill_c, edge, self.s(2));
+            text_caps(hdc, if on { "ВКЛ" } else { "ВЫКЛ" }, &st, f.stamp, txt_c, self.s(2));
+            if on {
+                self.glow(&st, 12, RED, 0.4);
+            }
 
-        // тонкая акцентная линия во всю ширину под шапкой (затухает к краям)
-        {
-            let y = self.s(HEADER - 2);
-            let steps = 24;
-            let seg = cw / steps;
-            for i in 0..steps {
-                let t = (i as f32 + 0.5) / steps as f32; // 0..1 от левого к правому
-                let k = (1.0 - (t - 0.5).abs() * 2.0).powf(1.6); // колокол
-                let (br, bg, bb) = if dark() { (229, 136, 76) } else { (201, 106, 47) };
-                let dim = 0.22 + 0.78 * k;
-                let c = rgb((br as f32 * dim) as u8, (bg as f32 * dim) as u8, (bb as f32 * dim) as u8);
-                fill(hdc, &rect(i * seg, y, (i + 1) * seg + 1, y + 2), c);
+            // тонкая акцентная линия во всю ширину под шапкой (затухает к краям)
+            {
+                let y = self.s(HEADER - 2);
+                let steps = 24;
+                let seg = cw / steps;
+                for i in 0..steps {
+                    let t = (i as f32 + 0.5) / steps as f32; // 0..1 от левого к правому
+                    let k = (1.0 - (t - 0.5).abs() * 2.0).powf(1.6); // колокол
+                    let (br, bg, bb) = if dark() { (229, 136, 76) } else { (201, 106, 47) };
+                    let dim = 0.22 + 0.78 * k;
+                    let c = rgb((br as f32 * dim) as u8, (bg as f32 * dim) as u8, (bb as f32 * dim) as u8);
+                    fill(hdc, &rect(i * seg, y, (i + 1) * seg + 1, y + 2), c);
+                }
+            }
+
+            // переключатель темы: луна / солнце
+            let tr = self.theme_rect();
+            let th = self.hover == THEME;
+            let dk = dark();
+            card(hdc, &tr, if th { CARD_HOVER() } else { CARD() }, if th { INK2() } else { LINE() }, self.s(2));
+            if dk {
+                self.glow(&tr, 10, GLOW(), 0.25);
+            }
+            let icx = tr.left + self.s(17);
+            let icy = (tr.top + tr.bottom) / 2;
+            self.icon_reqs.borrow_mut().push((icx, icy, if dk { "sun" } else { "moon" }, false, self.s(17)));
+            let tt = rect(tr.left + self.s(32), tr.top, tr.right - self.s(6), tr.bottom);
+            text(hdc, if dk { "Светлая" } else { "Тёмная" }, &tt, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            // «Настройки»: шестерёнка (рисуется — эмодзи GDI не умеет) и надпись
+            {
+                let sr = self.setbtn_rect();
+                let on = self.tab == TAB_SET;
+                let hv = self.hover == SETBTN;
+                let bg = if on { SEL() } else if hv { CARD_HOVER() } else { CARD() };
+                card(hdc, &sr, bg, if on { SEL() } else if hv { INK2() } else { LINE() }, self.s(2));
+                let ink = if on { SEL_TEXT() } else { INK() };
+                let (gx, gy) = (sr.left + self.s(17), (sr.top + sr.bottom) / 2);
+                self.icon_reqs.borrow_mut().push((gx, gy, "gear", on, self.s(19)));
+                let tt = rect(sr.left + self.s(32), sr.top, sr.right - self.s(6), sr.bottom);
+                text(hdc, "Настройки", &tt, f.body_b, ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+            // янтарная таблетка «↑»: на GitHub вышла версия посвежее — нажми, поставлю сама
+            if update::available().is_some() {
+                let br = self.upd_badge_rect();
+                let hov = self.hover == SET_UPDATE;
+                card(hdc, &br, if hov { rgb(234, 138, 24) } else { rgb(217, 119, 6) }, rgb(160, 84, 0), 0);
+                self.glow(&br, 9, rgb(217, 119, 6), 0.3);
+                let ar = rect(br.left, br.top, br.right, br.bottom);
+                text(hdc, "↑", &ar, f.body_b, rgb(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
         }
-
-        // переключатель темы: луна / солнце
-        let tr = self.theme_rect();
-        let th = self.hover == THEME;
-        let dk = dark();
-        card(hdc, &tr, if th { CARD_HOVER() } else { CARD() }, if th { INK2() } else { LINE() }, self.s(2));
-        if dk {
-            self.glow(&tr, 10, GLOW(), 0.25);
-        }
-        let icx = tr.left + self.s(17);
-        let icy = (tr.top + tr.bottom) / 2;
-        self.icon_reqs.borrow_mut().push((icx, icy, if dk { "sun" } else { "moon" }, false, self.s(17)));
-        let tt = rect(tr.left + self.s(32), tr.top, tr.right - self.s(6), tr.bottom);
-        text(hdc, if dk { "Светлая" } else { "Тёмная" }, &tt, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        // «Настройки»: шестерёнка (рисуется — эмодзи GDI не умеет) и надпись
-        {
-            let sr = self.setbtn_rect();
-            let on = self.tab == TAB_SET;
-            let hv = self.hover == SETBTN;
-            let bg = if on { SEL() } else if hv { CARD_HOVER() } else { CARD() };
-            card(hdc, &sr, bg, if on { SEL() } else if hv { INK2() } else { LINE() }, self.s(2));
-            let ink = if on { SEL_TEXT() } else { INK() };
-            let (gx, gy) = (sr.left + self.s(17), (sr.top + sr.bottom) / 2);
-            self.icon_reqs.borrow_mut().push((gx, gy, "gear", on, self.s(19)));
-            let tt = rect(sr.left + self.s(32), sr.top, sr.right - self.s(6), sr.bottom);
-            text(hdc, "Настройки", &tt, f.body_b, ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        }
-        // янтарная таблетка «↑»: на GitHub вышла версия посвежее — нажми, поставлю сама
-        if update::available().is_some() {
-            let br = self.upd_badge_rect();
-            let hov = self.hover == SET_UPDATE;
-            card(hdc, &br, if hov { rgb(234, 138, 24) } else { rgb(217, 119, 6) }, rgb(160, 84, 0), 0);
-            self.glow(&br, 9, rgb(217, 119, 6), 0.3);
-            let ar = rect(br.left, br.top, br.right, br.bottom);
-            text(hdc, "↑", &ar, f.body_b, rgb(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-
         if !self.side_hidden() {
             self.draw_tabs(hdc);
         }
@@ -9690,49 +10034,51 @@ impl App {
             }
         }
 
+        if !clean {
         // ----- подвал -----
-        let ly = self.s(self.lh - 40);
-        fill(hdc, &rect(self.s(M), ly, cw - self.s(M), ly + 1), LINE());
-        let fy = self.s(self.lh - 36);
-        let fh = self.s(26);
-        disc(hdc, self.s(M) + self.s(6), fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2());
-        let only = filter::ONLY_TARGET.load(Relaxed) && !filter::target().is_empty();
-        let status = if on && !clicking() {
-            match filter::check() {
-                filter::Why::Other(n) if !n.is_empty() => format!("Пауза · сейчас {n}, а не игра"),
-                filter::Why::Other(_) => "Пауза · игра не выбрана".to_string(),
-                filter::Why::Cursor => "Пауза · виден курсор (меню)".to_string(),
-                _ if only => format!("Включено · работает в {}", filter::target_label()),
-                _ if lmb => "Включено · зажми ЛКМ".to_string(),
-                _ => "Включено · пауза".to_string(),
-            }
-        } else if on {
-            if !lmb && SHARED.action.load(Relaxed) == 1 {
-                let sec = (clicker::now_ms().saturating_sub(SHARED.started_ms.load(Relaxed))) as f64 / 1000.0;
-                format!("Работает · кнопка зажата {:.1} с", sec).replace('.', ",")
+            let ly = self.s(self.lh - 40);
+            fill(hdc, &rect(self.s(M), ly, cw - self.s(M), ly + 1), LINE());
+            let fy = self.s(self.lh - 36);
+            let fh = self.s(26);
+            disc(hdc, self.s(M) + self.s(6), fy + fh / 2, self.s(6), if on { RED } else { GREEN }, INK2());
+            let only = filter::ONLY_TARGET.load(Relaxed) && !filter::target().is_empty();
+            let status = if on && !clicking() {
+                match filter::check() {
+                    filter::Why::Other(n) if !n.is_empty() => format!("Пауза · сейчас {n}, а не игра"),
+                    filter::Why::Other(_) => "Пауза · игра не выбрана".to_string(),
+                    filter::Why::Cursor => "Пауза · виден курсор (меню)".to_string(),
+                    _ if only => format!("Включено · работает в {}", filter::target_label()),
+                    _ if lmb => "Включено · зажми ЛКМ".to_string(),
+                    _ => "Включено · пауза".to_string(),
+                }
+            } else if on {
+                if !lmb && SHARED.action.load(Relaxed) == 1 {
+                    let sec = (clicker::now_ms().saturating_sub(SHARED.started_ms.load(Relaxed))) as f64 / 1000.0;
+                    format!("Работает · кнопка зажата {:.1} с", sec).replace('.', ",")
+                } else {
+                    let n = SHARED.clicks.load(Relaxed);
+                    let ms = clicker::now_ms().saturating_sub(SHARED.started_ms.load(Relaxed)).max(1);
+                    let rate = n as f64 * 1000.0 / ms as f64;
+                    format!(
+                        "Кликает · {} {} · {}/с",
+                        group(n),
+                        plural(n, "клик", "клика", "кликов"),
+                        format!("{:.1}", rate).replace('.', ",")
+                    )
+                }
+            } else if keyclick::ON.load(Relaxed) && self.kb.iter().any(|b| b.vk != 0) {
+                match keyclick::ACTIVE.load(Relaxed) {
+                    0 => "Выключено · клики на клавишах готовы".to_string(),
+                    vk => format!("Клики на клавишах · работает {}", keys::name(vk)),
+                }
             } else {
-                let n = SHARED.clicks.load(Relaxed);
-                let ms = clicker::now_ms().saturating_sub(SHARED.started_ms.load(Relaxed)).max(1);
-                let rate = n as f64 * 1000.0 / ms as f64;
-                format!(
-                    "Кликает · {} {} · {}/с",
-                    group(n),
-                    plural(n, "клик", "клика", "кликов"),
-                    format!("{:.1}", rate).replace('.', ",")
-                )
-            }
-        } else if keyclick::ON.load(Relaxed) && self.kb.iter().any(|b| b.vk != 0) {
-            match keyclick::ACTIVE.load(Relaxed) {
-                0 => "Выключено · клики на клавишах готовы".to_string(),
-                vk => format!("Клики на клавишах · работает {}", keys::name(vk)),
-            }
-        } else {
-            "Выключено".to_string()
-        };
-        let sr2 = rect(self.s(M) + self.s(20), fy, cw - self.s(M) - self.s(80), fy + fh);
-        text(hdc, &status, &sr2, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let vr = rect(cw - self.s(M) - self.s(80), fy, cw - self.s(M), fy + fh);
-        self.text_photo(hdc, &format!("v{VERSION}"), &vr, f.small, INK2(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                "Выключено".to_string()
+            };
+            let sr2 = rect(self.s(M) + self.s(20), fy, cw - self.s(M) - self.s(80), fy + fh);
+            text(hdc, &status, &sr2, f.body_b, INK(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let vr = rect(cw - self.s(M) - self.s(80), fy, cw - self.s(M), fy + fh);
+            self.text_photo(hdc, &format!("v{VERSION}"), &vr, f.small, INK2(), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
     }
 }
 
@@ -9889,6 +10235,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 a.ed_drag_to(x_of(lp));
                 a.ed_grab = 0;
             }
+            if a.ai_split_drag {
+                a.ai_split_drag = false;
+                ReleaseCapture();
+                a.invalidate();
+            }
             0
         }
         WM_APP_UPDATE => {
@@ -9983,6 +10334,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEWHEEL => {
             if a.tab == TAB_AI {
                 let d = (hi(wp) as u16 as i16) as i32;
+                if a.side_hidden() {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    ScreenToClient(hwnd, &mut pt);
+                    if contains(&a.ai_prev_rect(), pt.x, pt.y) {
+                        a.ai_code_scroll = (a.ai_code_scroll + d * a.s(48) / 120).clamp(0, a.ai_code_max.get());
+                        a.invalidate();
+                        return 0;
+                    }
+                }
                 a.ai_scroll = (a.ai_scroll + d * a.s(48) / 120).clamp(0, a.ai_max.get());
                 a.invalidate();
             }
@@ -10016,6 +10377,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if a.ed_drag {
                 a.ed_drag_to(x_of(lp));
             }
+            if a.ai_split_drag {
+                // позиция внутри контента (логические единицы, до масштаба и dx-сдвига)
+                let xl = x_of(lp) as f32 / a.scale - a.dx() as f32;
+                let full = a.cw() as f32;
+                let chat_w = (xl - CX as f32 - 4.0).max(420.0);
+                a.ai_split = (1.0 - chat_w / (full - 10.0)).clamp(0.28, 0.72);
+            }
             let h = a.hit(x_of(lp), y_of(lp));
             if h != a.hover {
                 a.hover = h;
@@ -10032,6 +10400,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_SETCURSOR => {
+            if lo(lp as usize) == HTCLIENT && a.hover == AI_SPLIT && (wp as HWND) == hwnd {
+                SetCursor(a.sizewe);
+                return 1;
+            }
             if lo(lp as usize) == HTCLIENT && a.hover != 0 && (wp as HWND) == hwnd {
                 SetCursor(a.hand);
                 return 1;
@@ -10056,6 +10428,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             if a.capturing && id != KEYBOX && !(REC_HK0..=REC_HK0 + 1).contains(&id) && !(KB_KEY0..=KB_KEY_END).contains(&id) && id != KB_TRIG0 + 2 {
                 a.stop_capture();
+            }
+            if id == AI_SPLIT {
+                a.ai_split_drag = true;
+                a.pressed = AI_SPLIT;
+                SetCapture(hwnd);
+                a.invalidate();
+                return 0;
             }
             if id == ED_BAR {
                 a.ed_drag = true;
@@ -10613,6 +10992,7 @@ fn main() {
         let icon_small = LoadImageW(hinst, 1 as _, IMAGE_ICON, 16, 16, 0) as HICON;
         let arrow = LoadCursorW(null_mut(), IDC_ARROW);
         let hand = LoadCursorW(null_mut(), IDC_HAND);
+        let sizewe = LoadCursorW(null_mut(), IDC_SIZEWE);
 
         let mut wc: WNDCLASSEXW = std::mem::zeroed();
         wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
@@ -10826,12 +11206,17 @@ fn main() {
             upd_armed: 0,
             pressed: 0,
             ai_full: false,
+            ai_split: 0.40,
+            ai_split_drag: false,
+            ai_code_scroll: 0,
+            ai_code_max: Cell::new(0),
             auto_rs: 0,
             restart_msg: String::new(),
             msg_until: 0,
             ticks: 0,
             hand,
             arrow,
+            sizewe,
             rbx: rbxinfo::Info::default(),
             avatar_px: None,
             icon_px: None,
