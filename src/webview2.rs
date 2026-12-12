@@ -262,8 +262,13 @@ pub fn self_test(out_path: &str) {
     use std::time::Duration;
 
     use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::*;
+
+    unsafe extern "system" fn test_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
 
     let done = Arc::new(AtomicBool::new(false));
 
@@ -277,7 +282,7 @@ pub fn self_test(out_path: &str) {
         let cls = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(DefWindowProcW),
+            lpfnWndProc: Some(test_wnd_proc),
             hInstance: hinst_i,
             lpszClassName: w!("AutoClickerWebView2Test"),
             ..Default::default()
