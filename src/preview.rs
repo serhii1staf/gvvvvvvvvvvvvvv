@@ -15,6 +15,13 @@ static HWND: AtomicIsize = AtomicIsize::new(0);
 /// Живой прогресс загрузки картинок: сколько скачано, всего (0 — сервер не сказал), когда начали.
 static PROGRESS: Mutex<Option<HashMap<String, (u64, u64, Instant)>>> = Mutex::new(None);
 
+#[derive(Clone)]
+enum Slot {
+    Loading,
+    /// None — не вышло (сеть/формат), Some — готово
+    Ready(Option<Img>),
+}
+
 /// Прогресс для отрисовки: (скачано байт, всего байт или 0, секунд с начала).
 pub fn progress(url: &str) -> Option<(u64, u64, u64)> {
     let g = PROGRESS.lock().ok()?;
