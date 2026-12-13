@@ -262,8 +262,8 @@ const ASST_EN: u32 = 980; // «Помощник в углу игры» — вк�
 const ASST_SZ0: u32 = 981; // 981..983 — размер С/М/Б
 const ASST_COR0: u32 = 984; // 984..987 — угол (↗ ↖ ↘ ↙)
 const ASST_HIDE: u32 = 988; // прятать помощника при записи и скриншоте
-const ASST_SKIN: u32 = 989; // показывать свой скин из Roblox (один в один)
-const REC_MIC: u32 = 990; // писать голос с микрофона (ты + игра)
+const ASST_SKIN: u32 = 991; // показывать свой скин из Roblox (один в один)
+const REC_MIC: u32 = 992; // писать голос с микрофона (ты + игра)
 const GFXALL: u32 = 989; // развернуть/свернуть все галочки «Графики»
 const GFXSMART: u32 = 990; // переход на «Умный подбор» из свёрнутых галочек
 /// «✨ ИИ-монтаж» в списке записей и в редакторе
@@ -373,9 +373,9 @@ const REC_WM_Q: u32 = 746;
 const REC_DRV0: u32 = 742; // 742..=744 — куда сохранять: диск
 const REC_RESET: u32 = 745; // «Вернуть как было» — отменить случайный выбор диска
 /// новые вкладки (2.23) и шапка
-const TAB_WPN_ID: u32 = 750;
+const TAB_WPN_ID: u32 = 755; // 750 освобождено для REC_XHIDE (раньше была коллизия)
 const TAB_SEC_ID: u32 = 751;
-const TAB_ASST_ID: u32 = 752;
+const TAB_ASST_ID: u32 = 754;
 /// штамп ВКЛ/ВЫКЛ в шапке — теперь это и кнопка (большой «ВКЛЮЧИТЬ» убран)
 const STAMP: u32 = 752;
 /// круглая кнопка «‹ / ›» — свернуть / развернуть боковую панель
@@ -2768,7 +2768,7 @@ impl App {
             self.on_tex_done();
         }
         match id {
-            TAB0..=9 | TAB_DISK_ID | TAB_WPN_ID | TAB_SEC_ID => {
+            TAB0..=9 | TAB_DISK_ID | TAB_WPN_ID | TAB_SEC_ID | TAB_ASST_ID => {
                 self.tab = Self::tab_of(id).unwrap_or(TAB_CLICKER);
                 self.click_view = 0;
                 if self.tab == TAB_SEC {
