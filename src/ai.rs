@@ -157,6 +157,11 @@ pub fn init(hwnd: isize) {
     }
 }
 
+/// Последний ответ ИИ (для облачка помощника) — текст как есть.
+pub fn last_ai_text() -> Option<String> {
+    CHAT.lock().ok().and_then(|c| c.iter().rev().find(|m| m.role == Role::Ai).map(|m| m.text.clone()))
+}
+
 pub fn push(role: Role, text: impl Into<String>) {
     let text = text.into();
     crate::trace(&format!("chat: {}", text.replace('\n', " / ")));

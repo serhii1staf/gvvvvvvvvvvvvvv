@@ -45,6 +45,7 @@ mod ask;
 mod security;
 mod weapons;
 mod assistant;
+mod killwatch;
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -264,6 +265,13 @@ const ASST_COR0: u32 = 984; // 984..987 — угол (↗ ↖ ↘ ↙)
 const ASST_HIDE: u32 = 988; // прятать помощника при записи и скриншоте
 const ASST_SKIN: u32 = 991; // показывать свой скин из Roblox (один в один)
 const REC_MIC: u32 = 992; // писать голос с микрофона (ты + игра)
+const ASST_ARMS: u32 = 993; // руки помощника двигаются отдельно (анимация)
+const ASST_BUBBLE: u32 = 994; // облачко с мыслями/ответами ИИ над головой
+const ASST_FX: u32 = 995; // искры, ноты, конфетти (выключи — меньше движения)
+const ASST_KILL: u32 = 996; // ИИ следит за лентой убийств и хвалит
+const ASST_A0: u32 = 997; // 997..1000 — прозрачность окна помощника (100/85/70/50%)
+const ASST_SAY: u32 = 1001; // «Скажи что-нибудь» — проверить облачко
+const ASST_KRESET: u32 = 1002; // сбросить счётчик замеченных убийств
 const GFXALL: u32 = 989; // развернуть/свернуть все галочки «Графики»
 const GFXSMART: u32 = 990; // переход на «Умный подбор» из свёрнутых галочек
 /// «✨ ИИ-монтаж» в списке записей и в редакторе
@@ -770,6 +778,8 @@ struct App {
     wg_prev: RefCell<Option<((u8, u8, [u8; 9], i32), Img)>>,
     /// предпросмотр помощника: ключ — (w, h, len px) исходного скина
     asst_prev: RefCell<Option<((i32, i32, usize), Img)>>,
+    /// последний ответ ИИ, показанный облачком над помощником (чтобы не повторять)
+    ai_bubble_seen: String,
     /// «Безопасность»: 0 — проверка, 1 — программы; находки, сообщения, список программ
     sec_view: u8,
     sec_threats: Vec<security::Threat>,
@@ -1866,26 +1876,86 @@ impl App {
     fn xcur_rect(&self) -> RECT {
         self.r(CX + 226, 384, self.cw() - 226, 38)
     }
-    /// «Помощник» — своя вкладка: всё на виду, без «Прицела»
+    /// «Помощник» — своя вкладка: всё на виду, без «Прицела». Слева настройки, справа — живой предпросмотр.
+    fn asst_lcw(&self) -> i32 {
+        // левая колонка (параметры); правые ~252 логических пикселя — под предпросмотр
+        (self.cw() - 268).max(300)
+    }
+    fn asst_lc(&self, y: i32, h: i32) -> RECT {
+        self.r(CX, y, self.asst_lcw(), h)
+    }
+    fn asst_rc_x(&self) -> i32 {
+        CX + self.asst_lcw() + 16
+    }
+    fn asst_rcw(&self) -> i32 {
+        self.cw() - self.asst_lcw() - 16
+    }
+    fn asst_rc(&self, y: i32, h: i32) -> RECT {
+        self.r(self.asst_rc_x(), y, self.asst_rcw(), h)
+    }
     fn asst_en_rect(&self) -> RECT {
-        self.row(122, 22)
+        self.asst_lc(112, 22)
     }
     fn asst_skin_rect(&self) -> RECT {
-        self.row(150, 22)
-    }
-    fn asst_size_rect(&self, i: usize) -> RECT {
-        let w = (self.cw() - 2 * 8) / 3;
-        self.r(CX + i as i32 * (w + 8), 226, w, 34)
-    }
-    fn asst_corner_rect(&self, i: usize) -> RECT {
-        let w = (self.cw() - 3 * 8) / 4;
-        self.r(CX + i as i32 * (w + 8), 292, w, 34)
+        self.asst_lc(138, 22)
     }
     fn asst_hide_rect(&self) -> RECT {
-        self.row(348, 22)
+        self.asst_lc(164, 22)
+    }
+    fn asst_arms_rect(&self) -> RECT {
+        self.asst_lc(224, 22)
+    }
+    fn asst_bubble_rect(&self) -> RECT {
+        self.asst_lc(250, 22)
+    }
+    fn asst_fx_rect(&self) -> RECT {
+        self.asst_lc(276, 22)
+    }
+    fn asst_kill_rect(&self) -> RECT {
+        self.asst_lc(334, 22)
+    }
+    fn asst_kreset_rect(&self) -> RECT {
+        self.r(CX + self.asst_lcw() - 120, 334, 120, 22)
+    }
+    fn asst_kill_note_rect(&self) -> RECT {
+        self.asst_lc(360, 40)
+    }
+    fn asst_alpha_rect(&self, i: usize) -> RECT {
+        let w = (self.asst_lcw() - 3 * 6) / 4;
+        self.r(CX + i as i32 * (w + 6), 434, w, 26)
+    }
+    fn asst_size_rect(&self, i: usize) -> RECT {
+        let w = (self.asst_lcw() - 2 * 8) / 3;
+        self.r(CX + i as i32 * (w + 8), 492, w, 30)
+    }
+    fn asst_corner_rect(&self, i: usize) -> RECT {
+        let w = (self.asst_lcw() - 3 * 6) / 4;
+        self.r(CX + i as i32 * (w + 6), 554, w, 30)
     }
     fn asst_prev_rect(&self) -> RECT {
-        self.r(CX, 420, self.cw(), 168)
+        self.asst_rc(112, 210)
+    }
+    fn asst_body_rect(&self) -> RECT {
+        self.asst_rc(330, 148)
+    }
+    fn asst_count_rect(&self) -> RECT {
+        self.asst_rc(486, 22)
+    }
+    fn asst_say_rect(&self) -> RECT {
+        self.asst_rc(516, 32)
+    }
+    /// «Помощник»: «шапка» раздела в колонке (волосяная линия не заезжает на соседнюю колонку)
+    fn label2(&self, hdc: HDC, txt: &str, x: i32, y: i32, w: i32) {
+        let r = self.r(x, y, w, 16);
+        let o = self.s(1).max(1);
+        let halo = if dark() { rgb(44, 33, 26) } else { rgb(251, 246, 237) };
+        for (dx, dy) in [(-o, 0), (o, 0), (0, -o), (0, o)] {
+            let sh = rect(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
+            text_ex(hdc, txt, &sh, self.fonts.label, halo, DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
+        }
+        text_ex(hdc, txt, &r, self.fonts.label, INK2(), DT_LEFT | DT_SINGLELINE | DT_VCENTER, self.s(2).max(1));
+        let tw = text_width(hdc, txt, self.fonts.label) + txt.chars().count() as i32 * self.s(2).max(1);
+        fill(hdc, &rect((r.left + tw + self.s(10)).min(r.right - 1), (r.top + r.bottom) / 2, r.right, (r.top + r.bottom) / 2 + 1), LINE());
     }
     /// кнопка «все галочки Графики» — справа в строке заголовка секции
     fn gfxall_rect(&self) -> RECT {
@@ -2182,13 +2252,22 @@ impl App {
             TAB_ASST => {
                 v.push((ASST_EN, self.asst_en_rect()));
                 v.push((ASST_SKIN, self.asst_skin_rect()));
+                v.push((ASST_HIDE, self.asst_hide_rect()));
+                v.push((ASST_ARMS, self.asst_arms_rect()));
+                v.push((ASST_BUBBLE, self.asst_bubble_rect()));
+                v.push((ASST_FX, self.asst_fx_rect()));
+                v.push((ASST_KILL, self.asst_kill_rect()));
+                v.push((ASST_KRESET, self.asst_kreset_rect()));
+                for i in 0..4 {
+                    v.push((ASST_A0 + i as u32, self.asst_alpha_rect(i)));
+                }
                 for i in 0..3 {
                     v.push((ASST_SZ0 + i as u32, self.asst_size_rect(i)));
                 }
                 for i in 0..4 {
                     v.push((ASST_COR0 + i as u32, self.asst_corner_rect(i)));
                 }
-                v.push((ASST_HIDE, self.asst_hide_rect()));
+                v.push((ASST_SAY, self.asst_say_rect()));
             }
             TAB_DISK => {
                 let ds = disk::drives().len().min(4);
@@ -3421,6 +3500,46 @@ impl App {
                 self.save();
                 self.invalidate();
             }
+            ASST_ARMS => {
+                let cur = self.settings.x("asst_arms") != "0"; // по умолчанию руки живут
+                self.settings.set_x("asst_arms", if cur { "0" } else { "" });
+                self.save();
+                self.invalidate();
+            }
+            ASST_BUBBLE => {
+                let cur = self.settings.x("asst_bubble") != "0"; // по умолчанию облачко включено
+                self.settings.set_x("asst_bubble", if cur { "0" } else { "" });
+                self.save();
+                self.invalidate();
+            }
+            ASST_FX => {
+                let cur = self.settings.x("asst_fx") != "0";
+                self.settings.set_x("asst_fx", if cur { "0" } else { "" });
+                self.save();
+                self.invalidate();
+            }
+            ASST_KILL => {
+                let cur = self.settings.x("asst_kill") == "1";
+                self.settings.set_x("asst_kill", if cur { "" } else { "1" });
+                self.save();
+                self.invalidate();
+            }
+            ASST_KRESET => {
+                self.settings.set_x("asst_kills", "0");
+                self.save();
+                self.invalidate();
+            }
+            ASST_A0..=1000 => {
+                self.settings.set_x("asst_alpha", &(id - ASST_A0).to_string());
+                self.save();
+                self.invalidate();
+            }
+            ASST_SAY => {
+                let phrases = ["Привет! Я на месте.", "Что сегодня стримим?", "Погнали!", "Я тут приглядываю.", "Летим!", "Не мешай, я считаю.", "Готов?"];
+                let p = phrases[(self.ticks as usize) % phrases.len()];
+                self.assistant.set_line(p);
+                self.invalidate();
+            }
             GFXALL => {
                 let on = self.settings.x("gfx_all") == "1";
                 self.settings.set_x("gfx_all", if on { "" } else { "1" });
@@ -4440,6 +4559,13 @@ impl App {
 
     /// Пришёл ответ ИИ: выполнить его команды (если разрешено).
     unsafe fn on_ai(&mut self) {
+        // свежий ответ ИИ — пересказываем помощником облачком над головой
+        if let Some(t) = ai::last_ai_text() {
+            if !t.is_empty() && t != self.ai_bubble_seen {
+                self.ai_bubble_seen = t.clone();
+                self.assistant.set_line(&t);
+            }
+        }
         // ИИ нарисовал картинку — ставим её прицелом
         let drawn = ai::DRAWN.lock().ok().and_then(|mut d| d.take());
         trace(&format!("on_ai drawn={:?} test={:?}", drawn, ai::TEST.lock().map(|t| t.clone()).unwrap_or_default()));
@@ -5424,8 +5550,26 @@ impl App {
         let corner = self.settings.x("asst_corner").parse::<u8>().unwrap_or(0).min(3);
         let use_skin = self.settings.x("asst_skin") != "0"; // по умолчанию — свой скин
         let skin = if use_skin { self.rbx.avatar_full.as_ref() } else { None };
+        let alpha_i = self.settings.x("asst_alpha").parse::<u8>().unwrap_or(0).min(3);
+        let alpha8 = [255u8, 220, 180, 130][alpha_i as usize];
+        let arms = self.settings.x("asst_arms") != "0"; // по умолчанию руки живут отдельно
+        let bubble = self.settings.x("asst_bubble") != "0"; // по умолчанию — облачко
+        let fx = self.settings.x("asst_fx") != "0"; // по умолчанию — искры и ноты
+        let kill = self.settings.x("asst_kill") == "1"; // по умолчанию выключено
+        killwatch::set_enabled(kill);
+        if kill {
+            killwatch::set_target(self.game_hwnd as isize);
+            killwatch::set_cfg(self.ai_cfg());
+        }
+        for phrase in killwatch::take_events() {
+            self.assistant.set_line(&phrase);
+            self.assistant.poke_happy();
+            let n = self.settings.x("asst_kills").parse::<u64>().unwrap_or(0) + 1;
+            self.settings.set_x("asst_kills", &n.to_string());
+            self.save();
+        }
         self.assistant
-            .update(want, fps, hot, ai::BUSY.load(Relaxed), size, corner, self.scale, skin);
+            .update(want, fps, hot, ai::BUSY.load(Relaxed), size, corner, self.scale, skin, alpha8, arms, bubble, fx);
     }
 
     // ---------- FPS: видеокарта ----------
@@ -10662,34 +10806,60 @@ impl App {
     /// Вкладка «Помощник»: живой помощник в углу игры — всё на виду, один экран, ничего не спрятано.
     unsafe fn draw_assistant(&self, hdc: HDC) {
         let f = &self.fonts;
-        self.label(hdc, "ПОМОЩНИК В УГЛУ ИГРЫ", 96);
+        let lcw = self.asst_lcw();
+        self.label(hdc, "ПОМОЩНИК В УГЛУ ИГРЫ", 92);
         let asst_on = self.settings.x("asst_off") != "1";
         self.checkbox(hdc, ASST_EN, &self.asst_en_rect(), "Помощник на экране во время игры", asst_on);
         let has_skin = self.rbx.avatar_full.is_some();
         let use_skin = self.settings.x("asst_skin") != "0"; // по умолчанию включён
         self.checkbox(hdc, ASST_SKIN, &self.asst_skin_rect(), if has_skin {
-            "Мой скин из Roblox — один в один (как мой персонаж в игре)"
+            "Мой скин из Roblox — один в один (как в игре)"
         } else {
             "Мой скин из Roblox (подтянется после загрузки профиля)"
         }, use_skin && has_skin);
+        let asst_hide = self.settings.x("asst_hide") != "0"; // по умолчанию прячем
+        self.checkbox(hdc, ASST_HIDE, &self.asst_hide_rect(), "Прятать при записи и скриншоте", asst_hide);
 
-        self.label(hdc, "РАЗМЕР", 192);
+        self.label2(hdc, "ЖИВОСТЬ", CX, 200, lcw);
+        let arms = self.settings.x("asst_arms") != "0"; // руки двигаются отдельно
+        self.checkbox(hdc, ASST_ARMS, &self.asst_arms_rect(), "Руки двигаются отдельно — живая анимация", arms);
+        let bubble = self.settings.x("asst_bubble") != "0"; // облачко с мыслями
+        self.checkbox(hdc, ASST_BUBBLE, &self.asst_bubble_rect(), "Облачко над головой: мысли и ответы ИИ", bubble);
+        let fx = self.settings.x("asst_fx") != "0"; // искры/ноты/конфетти
+        self.checkbox(hdc, ASST_FX, &self.asst_fx_rect(), "Искры, ноты и конфетти", fx);
+
+        self.label2(hdc, "ИИ И ИГРА", CX, 310, lcw);
+        let kill = self.settings.x("asst_kill") == "1"; // по умолчанию выключено
+        self.checkbox(hdc, ASST_KILL, &self.asst_kill_rect(), "Следить за лентой убийств (ИИ)", kill);
+        self.option(hdc, ASST_KRESET, &self.asst_kreset_rect(), "Сбросить счётчик", false, f.small);
+        let kills = self.settings.x("asst_kills").parse::<u64>().unwrap_or(0);
+        let note = if kill {
+            format!("Раз в пару секунд — маленький снимок игры (только когда окно игры на экране). ИИ читает ленту убийств; при твоём убийстве помощник радуется и говорит фразу. Замечено: {kills}. Данные уходят твоему провайдеру ИИ.")
+        } else {
+            "Помощник заметит твоё убийство в ленте и порадуется. Нужен ключ ИИ или бесплатные модели с картинками; снимок — раз в пару секунд, только когда игра на экране.".to_string()
+        };
+        text(hdc, &note, &self.asst_kill_note_rect(), f.small, INK3(), DT_LEFT | DT_WORDBREAK);
+
+        self.label2(hdc, "ПРОЗРАЧНОСТЬ", CX, 412, lcw);
+        let alpha_i = self.settings.x("asst_alpha").parse::<u8>().unwrap_or(0).min(3) as usize;
+        for (i, n) in ["100%", "85%", "70%", "50%"].iter().enumerate() {
+            self.option(hdc, ASST_A0 + i as u32, &self.asst_alpha_rect(i), n, alpha_i == i, f.small);
+        }
+        self.label2(hdc, "РАЗМЕР", CX, 470, lcw);
         let asst_sz = self.settings.x("asst_size").parse::<u8>().unwrap_or(1).min(2);
         for (i, n) in ["Маленький", "Средний", "Большой"].iter().enumerate() {
             self.option(hdc, ASST_SZ0 + i as u32, &self.asst_size_rect(i), n, asst_sz as usize == i, f.small);
         }
-        self.label(hdc, "КУДА СТАВИТЬ", 262);
+        self.label2(hdc, "КУДА СТАВИТЬ", CX, 532, lcw);
         let asst_cn = self.settings.x("asst_corner").parse::<u8>().unwrap_or(0).min(3);
-        for (i, n) in ["↗ вверху справа", "↖ вверху слева", "↘ внизу справа", "↙ внизу слева"].iter().enumerate() {
-            self.option(hdc, ASST_COR0 + i as u32, &self.asst_corner_rect(i), n, asst_cn as usize == i, f.small);
+        for (i, n) in ["↗", "↖", "↘", "↙"].iter().enumerate() {
+            self.option(hdc, ASST_COR0 + i as u32, &self.asst_corner_rect(i), n, asst_cn as usize == i, f.body_b);
         }
-        let asst_hide = self.settings.x("asst_hide") != "0"; // по умолчанию прячем
-        self.checkbox(hdc, ASST_HIDE, &self.asst_hide_rect(), "Прятать при записи и скриншоте", asst_hide);
 
-        self.label(hdc, "КАК ОН ВЫГЛЯДИТ", 400);
+        // правая колонка: живой предпросмотр + как он живёт
+        self.label2(hdc, "ПРЕДПРОСМОТР", self.asst_rc_x(), 92, self.asst_rcw());
         let pr = self.asst_prev_rect();
         card(hdc, &pr, CARD(), LINE(), 0);
-        // живой предпросмотр: исходник 420×420 уменьшаем один раз и запоминаем
         let mut drew = false;
         if let Some(src_img) = self.rbx.avatar_full.as_ref() {
             let key = (src_img.w, src_img.h, src_img.px.len());
@@ -10700,17 +10870,21 @@ impl App {
                 }
             }
             if let Some((_, img)) = self.asst_prev.borrow().as_ref() {
-                blit_rgba(hdc, pr.left + self.s(14), (pr.top + pr.bottom - img.h) / 2, img);
+                blit_rgba(hdc, pr.left + (pr.right - pr.left - img.w) / 2, pr.top + self.s(8), img);
                 drew = true;
             }
         }
-        let tx = if drew { pr.left + self.s(178) } else { pr.left + self.s(14) };
-        let tw = pr.right - tx - self.s(10);
-        let tr = rect(tx, pr.top + self.s(10), tx + tw, pr.bottom - self.s(8));
+        let cap_r = rect(pr.left + self.s(6), pr.bottom - self.s(26), pr.right - self.s(6), pr.bottom - self.s(4));
         let head = if drew { "Это ты — точь-в-точь как в игре." } else { "Скин подтянется после входа в Roblox." };
-        let body = "Помощник показывается только поверх игры, кликается насквозь и в игру ничего не встраивает — бана нет. Он живёт сам: прыгает на месте, машет, танцует, радуется после записи и скриншота, думает, пока ИИ соображает, волнуется при просадке FPS. Выключи галочку выше — и он исчезнет.";
-        text(hdc, head, &rect(tr.left, tr.top, tr.right, tr.top + self.s(22)), f.body_b, INK(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        text(hdc, body, &rect(tr.left, tr.top + self.s(26), tr.right, tr.bottom), f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        text(hdc, head, &cap_r, f.small, INK2(), DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+        let body = "Помощник показывается только поверх игры, кликается насквозь, в игру ничего не встраивает — бана нет. Он живёт сам: дышит и покачивается, машет рукой, танцует, радуется записям и ответам ИИ, думает, пока ИИ соображает («Думаю…»), волнуется при просадке FPS. Облачко говорит твоими же событиями — от записи до твоих убийств.";
+        text(hdc, body, &self.asst_body_rect(), f.small, INK2(), DT_LEFT | DT_WORDBREAK);
+
+        let kills2 = self.settings.x("asst_kills").parse::<u64>().unwrap_or(0);
+        let cnt = format!("Убийств замечено за всё время: {kills2}");
+        text(hdc, &cnt, &self.asst_count_rect(), f.small, INK3(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        self.option(hdc, ASST_SAY, &self.asst_say_rect(), "Скажи что-нибудь", false, f.small);
     }
 
     unsafe fn draw_xhair(&self, hdc: HDC) {
@@ -12568,6 +12742,7 @@ fn main() {
             wg_icons: RefCell::new(Vec::new()),
             wg_prev: RefCell::new(None),
             asst_prev: RefCell::new(None),
+            ai_bubble_seen: String::new(),
             sec_view: 0,
             sec_threats: Vec::new(),
             sec_scanning: false,
