@@ -254,6 +254,8 @@ const REC_JOIN: u32 = 446;
 const REC_HK0: u32 = 447; // 447..=448 — сменить клавишу записи / скриншота
 const REC_OVL: u32 = 449;
 const REC_WM: u32 = 452; // «Водяной знак игры» в настройках записи
+/// «Скрывать интерфейс Roblox при записи» (Shift+F6) — настройка записи
+const REC_HUD: u32 = 749;
 /// «✨ ИИ-монтаж» в списке записей и в редакторе
 const REC_AIMT: u32 = 450;
 const ED_AIMT: u32 = 428;
@@ -261,8 +263,13 @@ const ED_AIMT: u32 = 428;
 const ED_DIR: u32 = 429;
 /// 451..=456 — «папка» на карточке записи: открыть Проводник с выделенным файлом
 const REC_DIR0: u32 = 451;
+/// на время записи/скриншота прячем свои оверлеи (кружок, прицел, круг) — окно и так их не захватывает (WGC), но так чище
+static CAPTURE_HIDE: AtomicBool = AtomicBool::new(false);
+
 /// сколько последних записей показывать
 const REC_NMAX: usize = 6;
+/// сколько записей держать в памяти списка (листается колесом мыши; все файлы всегда в «Видео\AutoClicker»)
+const REC_MAX: usize = 120;
 /// плавное появление окна и экран загрузки
 const TIMER_FADE: usize = 4;
 /// плавная смена масштаба окна
@@ -554,7 +561,7 @@ struct App {
     deferred: Cell<bool>,
     /// плавная смена масштаба (развернул окно): (с какого, до какого, когда начали)
     scale_anim: Option<(f32, f32, std::time::Instant)>,
-    /// перетекание на новую страницу (с пустого тёплого фона)
+    /// перетекание на новую страницу (с пустого холодного фона)
     page_fade: Option<std::time::Instant>,
     /// какая страница нарисована в кадре
     last_tab: u8,
@@ -586,6 +593,8 @@ struct App {
     /// что последним ушло в водяной знак на видео (ключ «игра|иконка»)
     wm_game: Option<String>,
     rec_files: Vec<std::path::PathBuf>,
+    /// «Запись»: сколько строк списка пролистано вниз (колесо мыши)
+    rec_scroll: usize,
     /// идёт замер FPS (без ускорения → с ускорением)
     fps_test: Option<FpsTest>,
     fps_watch: Option<FpsWatch>,
@@ -604,6 +613,8 @@ struct App {
     mt_files: Vec<std::path::PathBuf>,
     /// окно, которое пишем / снимаем (для рамки и всплывашки)
     rec_win: isize,
+    /// hwnd игры, у которой мы шлёпнули Shift+F6 (интерфейс Roblox спрятан) — вернём после записи
+    cap_hud: isize,
     /// что ждёт нажатия клавиши: 0 — клавиша кликера, 1 — запись, 2 — скриншот, 3 — повтор
     cap_target: u8,
     /// клавиша «Сохранить повтор» занята другой программой
@@ -2065,6 +2076,7 @@ impl App {
                 v.push((REC_CROP, self.rec_chk_rect(2)));
                 v.push((REC_OVL, self.rec_chk_rect(3)));
                 v.push((REC_WM, self.rec_chk_rect(4)));
+                v.push((REC_HUD, self.rec_chk_rect(5)));
                 for i in 0..2 {
                     v.push((REC_FPS0 + i as u32, self.rec_opt_rect(i)));
                 }
@@ -2101,11 +2113,17 @@ impl App {
                 if !self.rec_files.is_empty() {
                 }
                 v.push((REC_AIMT, self.rec_aimt_rect()));
-                for i in 0..self.rec_files.len().min(self.rec_n()) {
-                    v.push((REC_SHARE0 + i as u32, self.rec_share_rect(i)));
-                    v.push((REC_DIR0 + i as u32, self.rec_dir_rect(i)));
-                    v.push((REC_SEL0 + i as u32, self.rec_sel_rect(i)));
-                    v.push((REC_FILE0 + i as u32, self.rec_file_rect(i)));
+                {
+                    let sc = self.rec_scroll_vis();
+                    let mut i = 0usize;
+                    while sc + i < self.rec_files.len() && i < self.rec_n() {
+                        v.push((REC_SHARE0 + i as u32, self.rec_share_rect(i)));
+                        v.push((REC_DIR0 + i as u32, self.rec_dir_rect(i)));
+                        v.push((REC_SEL0 + i as u32, self.rec_sel_rect(i)));
+                        v.push((REC_FILE0 + i as u32, self.rec_file_rect(i)));
+                        i += 1;
+                    }
+                    v.push((REC_FOLDER, self.rec_folder_list_rect()));
                 }
             }
             TAB_DISK => {
@@ -2530,7 +2548,7 @@ impl App {
     }
 
     unsafe fn refresh_indicator(&mut self) {
-        let vis = self.settings.indicator;
+        let vis = self.settings.indicator && !CAPTURE_HIDE.load(Relaxed);
         let sc = self.scale;
         // 🟢 выключено · 🔴 включено и работает · 🟡 включено, но здесь пауза (не та программа / курсор)
         let color = if !running() {
@@ -2697,7 +2715,7 @@ impl App {
                     }
                 }
                 if self.tab == TAB_REC {
-                    self.rec_files = rec::recent(REC_NMAX);
+                    self.rec_refresh(false);
                     self.rec_sel.retain(|p| p.exists());
                 } else if player::playing() {
                     player::send(player::Cmd::Pause);
@@ -2952,7 +2970,7 @@ impl App {
                     self.stop_capture();
                 }
                 self.rec_view = 0;
-                self.rec_files = rec::recent(REC_NMAX);
+                self.rec_refresh(false);
             }
             REC_DRV0..=744 => {
                 if let Some(d) = disk::drives().get((id - REC_DRV0) as usize).cloned() {
@@ -3080,7 +3098,7 @@ impl App {
             }
             REC_RPL_SAVE => self.replay_save_now(),
             REC_SHARE0..=655 => {
-                if let Some(p) = self.rec_files.get((id - REC_SHARE0) as usize).cloned() {
+                if let Some(p) = self.rec_files.get(self.rec_scroll_vis() + (id - REC_SHARE0) as usize).cloned() {
                     self.sh_path = Some(p);
                     self.sh_msg.clear();
                     self.rec_view = 2;
@@ -3088,7 +3106,7 @@ impl App {
             }
             SH_BACK => {
                 self.rec_view = 0;
-                self.rec_files = rec::recent(REC_NMAX);
+                self.rec_refresh(false);
             }
             SH_T0..=666 => {
                 if let Some(p) = self.sh_path.clone() {
@@ -3894,7 +3912,7 @@ impl App {
                 open_url(&d.to_string_lossy());
             }
             REC_DIR0..=456 => {
-                if let Some(p) = self.rec_files.get((id - REC_DIR0) as usize).cloned() {
+                if let Some(p) = self.rec_files.get(self.rec_scroll_vis() + (id - REC_DIR0) as usize).cloned() {
                     show_in_folder(&p);
                 }
             }
@@ -3904,12 +3922,12 @@ impl App {
                 }
             }
             REC_FILE0..=416 => {
-                if let Some(p) = self.rec_files.get((id - REC_FILE0) as usize).cloned() {
+                if let Some(p) = self.rec_files.get(self.rec_scroll_vis() + (id - REC_FILE0) as usize).cloned() {
                     self.open_editor(p);
                 }
             }
             REC_SEL0..=445 => {
-                if let Some(p) = self.rec_files.get((id - REC_SEL0) as usize).cloned() {
+                if let Some(p) = self.rec_files.get(self.rec_scroll_vis() + (id - REC_SEL0) as usize).cloned() {
                     if let Some(i) = self.rec_sel.iter().position(|q| *q == p) {
                         self.rec_sel.remove(i);
                     } else {
@@ -3945,6 +3963,10 @@ impl App {
                 let on = self.settings.x("rec_ovl") == "0";
                 self.settings.set_x("rec_ovl", if on { "" } else { "0" });
             }
+            REC_HUD => {
+                let on = self.settings.x("rec_hud") == "0";
+                self.settings.set_x("rec_hud", if on { "" } else { "0" });
+            }
             REC_WM | REC_WM_Q => {
                 let on = self.settings.x("wm") == "0";
                 self.settings.set_x("wm", if on { "" } else { "0" });
@@ -3954,7 +3976,7 @@ impl App {
                 player::send(player::Cmd::Close);
                 self.rec_view = 0;
                 self.ed_img = None;
-                self.rec_files = rec::recent(REC_NMAX);
+                self.rec_refresh(false);
             }
             REC_AIMT => {
                 let files = if !self.rec_sel.is_empty() {
@@ -4346,7 +4368,7 @@ impl App {
             changed = true;
         }
         if montage::take_done().is_some() {
-            self.rec_files = rec::recent(REC_NMAX);
+            self.rec_refresh(false);
             changed = true;
         }
         let mut acts: Vec<String> = ai::ACTIONS.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
@@ -5264,7 +5286,7 @@ impl App {
         let target = filter::ONLY_TARGET.load(Relaxed)
             && !filter::target().is_empty()
             && matches!(filter::check(), filter::Why::Ok | filter::Why::Cursor);
-        let want = !self.tab_hidden(TAB_XHAIR as usize) && if ours { self.tab == TAB_XHAIR } else { self.game_foreground() || target };
+        let want = !self.tab_hidden(TAB_XHAIR as usize) && !CAPTURE_HIDE.load(Relaxed) && if ours { self.tab == TAB_XHAIR } else { self.game_foreground() || target };
         let look = self.settings.xh.clone();
         let sc = self.scale;
         self.xhair.update(&look, sc, self.xh_img.as_ref(), want);
@@ -5772,7 +5794,7 @@ impl App {
         GetClientRect(self.hwnd, &mut cr);
         let (cw, ch) = (cr.right.max(1), cr.bottom.max(1));
 
-        // в разделе «ИИ» — глубокий космос вместо тёплой бумаги (дыра + летящие звёзды)
+        // в разделе «ИИ» — глубокий космос вместо холодной бумаги (дыра + летящие звёзды)
         let bg_space = self.tab == TAB_AI;
         if self.texture.is_empty() || self.tex_size != (cw, ch) || self.bg_space != bg_space {
             self.texture = if bg_space { space::Space::base(cw, ch) } else { background_texture(cw, ch, self.s(HEADER), self.scale) };
@@ -5872,7 +5894,7 @@ impl App {
                     px.deep_leak(cw / 2, (ch as f32 * 0.40) as i32, r);
                 }
             }
-            // перетекание с пустого тёплого фона к странице
+            // перетекание с пустого холодного фона к странице
             if let Some(t0) = self.page_fade {
                 let t = (t0.elapsed().as_secs_f32() / 0.13).clamp(0.0, 1.0);
                 if t >= 1.0 {
@@ -5925,7 +5947,7 @@ impl App {
         let hov = self.hover == id;
         let prs = self.pressed == id;
         let (bg, fg, sh) = if prs {
-            (if dark() { rgb(30, 25, 21) } else { rgb(224, 212, 193) }, INK(), 0)
+            (if dark() { rgb(24, 29, 39) } else { rgb(232, 238, 247) }, INK(), 0)
         } else if selected {
             (SEL(), SEL_TEXT(), self.s(2))
         } else if hov {
@@ -5943,6 +5965,13 @@ impl App {
         if selected && !prs {
             self.glow(r, 8, GLOW(), if dark() { 0.22 } else { 0.12 });
         }
+    }
+
+    /// Округлённый «нажатый» кадр поверх кнопки (как в option()): тонкая кайма внутри скругления.
+    unsafe fn prs_frame(&self, hdc: HDC, r: &RECT) {
+        let rr = rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1);
+        let crad = (((rr.right - rr.left).min(rr.bottom - rr.top)) * 3 / 10).clamp(8, 18) - 1;
+        frame_round(hdc, &rr, INK3(), 1, crad);
     }
 
     /// Запомнить свечение вокруг прямоугольника (рисуется после всего, только на фоне-бумаге).
@@ -6043,7 +6072,8 @@ impl App {
             }
         }
         if self.tab == TAB_REC && self.rec_view == 0 {
-            for (i, p) in self.rec_files.iter().take(self.rec_n()).enumerate() {
+            let sc = self.rec_scroll_vis();
+            for (i, p) in self.rec_files.iter().skip(sc).take(self.rec_n()).enumerate() {
                 let th = self.rec_thumb_rect(i);
                 if let Some(img) = thumbs::get(p).and_then(|i| i.img) {
                     let im = img.fit(th.right - th.left, th.bottom - th.top);
@@ -6097,7 +6127,7 @@ impl App {
         let by = r.top + (r.bottom - r.top - bs) / 2;
         let bx = rect(r.left, by, r.left + bs, by + bs);
         let bgc = if self.pressed == id {
-            if dark() { rgb(30, 25, 21) } else { rgb(224, 212, 193) }
+            if dark() { rgb(24, 29, 39) } else { rgb(232, 238, 247) }
         } else if self.hover == id {
             CARD_HOVER()
         } else {
@@ -6136,7 +6166,7 @@ impl App {
                 card(hdc, &r, SEL(), SEL(), 0);
                 self.glow(&r, 14, GLOW(), if dark() { 0.42 } else { 0.3 });
             } else if self.pressed == id {
-                card(hdc, &r, if dark() { rgb(30, 25, 21) } else { rgb(224, 212, 193) }, LINE(), 0);
+                card(hdc, &r, if dark() { rgb(24, 29, 39) } else { rgb(232, 238, 247) }, LINE(), 0);
             } else if hov {
                 card(hdc, &r, CARD_HOVER(), INK2(), self.s(2));
             } else {
@@ -6185,7 +6215,7 @@ impl App {
         let (ccx, ccy) = ((cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2);
         let rad = (cr.right - cr.left) / 2;
         if prs {
-            disc(hdc, ccx, ccy, rad, if dark() { rgb(30, 25, 21) } else { rgb(224, 212, 193) }, LINE());
+            disc(hdc, ccx, ccy, rad, if dark() { rgb(24, 29, 39) } else { rgb(232, 238, 247) }, LINE());
         } else if hov {
             disc(hdc, ccx, ccy, rad, SEL(), SEL());
             self.glow(&cr, 10, GLOW(), 0.45);
@@ -6846,7 +6876,7 @@ impl App {
         let cy = (ir.top + ir.bottom) / 2;
         let x0 = ir.left + self.s(28) + tw + self.s(12);
         if x0 + self.s(30) < ir.right {
-            disc(hdc, x0 + self.s(5), cy, self.s(5), RED, rgb(120, 30, 20));
+            disc(hdc, x0 + self.s(5), cy, self.s(5), RED, rgb(48, 72, 128));
             disc(hdc, x0 + self.s(20), cy, self.s(5), GREEN, rgb(25, 80, 40));
         }
         self.note(
@@ -6878,7 +6908,7 @@ impl App {
         if accent && !prs {
             self.glow(r, 10, RED, if dark() { 0.3 } else { 0.16 });
         }
-        let fg = if accent { rgb(250, 244, 232) } else { SEL_TEXT() };
+        let fg = if accent { rgb(248, 250, 255) } else { SEL_TEXT() };
         text(hdc, txt, r, self.fonts.body_b, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
@@ -7592,6 +7622,16 @@ impl App {
     fn rec_file_rect(&self, i: usize) -> RECT {
         self.row(292 + i as i32 * 54, 50)
     }
+    /// «Открыть папку» внизу списка записей — где лежат ВСЕ записи (не только свежие)
+    fn rec_folder_list_rect(&self) -> RECT {
+        let y = 292 + self.rec_n() as i32 * 54 + 6;
+        self.r(CX + self.cw() - 168, y, 168, 22)
+    }
+    /// строка-подсказка слева от кнопки «Открыть папку»
+    fn rec_hint_rect(&self) -> RECT {
+        let y = 292 + self.rec_n() as i32 * 54 + 6;
+        self.r(CX, y, self.cw() - 178, 22)
+    }
     /// «↗ Поделиться» на карточке записи (слева от «В папке»)
     fn rec_share_rect(&self, i: usize) -> RECT {
         let r = self.rec_file_rect(i);
@@ -7629,6 +7669,20 @@ impl App {
     /// сколько записей влезает в окно
     fn rec_n(&self) -> usize {
         ((self.lh + SHIFT - 30 - 292) / 54).clamp(2, REC_NMAX as i32) as usize
+    }
+    /// максимум прокрутки списка записей (в строках)
+    fn rec_scroll_max(&self) -> usize {
+        self.rec_files.len().saturating_sub(self.rec_n())
+    }
+    /// текущий отступ прокрутки с зажимом по границам
+    fn rec_scroll_vis(&self) -> usize {
+        self.rec_scroll.min(self.rec_scroll_max())
+    }
+    /// перечитать папку с записями; top — прокрутить к свежей в начало
+    fn rec_refresh(&mut self, top: bool) {
+        self.rec_files = rec::recent(REC_MAX);
+        let max = self.rec_files.len().saturating_sub(self.rec_n());
+        self.rec_scroll = if top { 0 } else { self.rec_scroll.min(max) };
     }
     fn rec_aimt_rect(&self) -> RECT {
         self.r(CX + self.cw() - 160, 258, 160, 26)
@@ -7886,6 +7940,50 @@ impl App {
 
     /// Окно, которое пишем: по горячей клавише — то, где ты сейчас (если это не автокликер),
     /// с кнопки — окно запущенной игры.
+    /// «Скрывать интерфейс Roblox при записи» (Shift+F6) — по умолчанию включено
+    fn hide_hud(&self) -> bool {
+        self.settings.x("rec_hud") != "0"
+    }
+
+    /// Спрятать на время захвата всё, что не должно попасть в кадр: свои оверлеи и интерфейс Roblox (Shift+F6).
+    /// Игра захватывается через WGC — отдельные окна поверх неё в кадр не попадают; прячем на всякий случай и чтобы не мешали играть.
+    unsafe fn hide_for_capture(&mut self, game: isize) {
+        let already = CAPTURE_HIDE.swap(true, Relaxed);
+        self.refresh_indicator();
+        self.update_xhair();
+        self.hud.update(self.scale);
+        weapons::CAPTURE_HIDE.store(true, Relaxed);
+        if already && self.cap_hud != 0 {
+            return; // интерфейс игры уже спрятан (снимаем кадр во время записи)
+        }
+        self.cap_hud = 0;
+        if self.game.is_roblox() && self.hide_hud() && game != 0 {
+            clicker::hotkey_mute(true); // свой F6 на время глушим, чтобы не переключить кликер
+            hud_toggle_game(game);
+            clicker::hotkey_mute(false);
+            self.cap_hud = game;
+        }
+    }
+
+    /// Вернуть после захвата всё обратно (если запись ещё идёт — ждём её конца).
+    unsafe fn show_after_capture(&mut self) {
+        if rec::recording() || rec::finishing() {
+            return;
+        }
+        CAPTURE_HIDE.store(false, Relaxed);
+        weapons::CAPTURE_HIDE.store(false, Relaxed);
+        self.refresh_indicator();
+        self.update_xhair();
+        self.hud.update(self.scale);
+        let game = self.cap_hud;
+        self.cap_hud = 0;
+        if game != 0 {
+            clicker::hotkey_mute(true);
+            hud_toggle_game(game);
+            clicker::hotkey_mute(false);
+        }
+    }
+
     unsafe fn rec_target(&self, hotkey: bool) -> isize {
         if hotkey {
             let fg = GetForegroundWindow();
@@ -7946,7 +8044,7 @@ impl App {
             rec::set_out_dir(Some(dst.to_path_buf()));
         }
         self.save();
-        self.rec_files = rec::recent(REC_NMAX);
+        self.rec_refresh(false);
         self.rec_sel.clear();
     }
 
@@ -7977,6 +8075,8 @@ impl App {
         if rec::replay_running() {
             rec::replay_stop();
         }
+        // прячем интерфейс игры и свои оверлеи ДО старта захвата — первый же кадр будет чистым
+        self.hide_for_capture(h);
         match rec::start(h, self.rec_opts()) {
             Ok(_) => {
                 self.rec_win = h;
@@ -7986,7 +8086,10 @@ impl App {
                     SetForegroundWindow(h as HWND);
                 }
             }
-            Err(e) => self.rec_msg = format!("Не начал запись: {e}"),
+            Err(e) => {
+                self.rec_msg = format!("Не начал запись: {e}");
+                self.show_after_capture();
+            }
         }
         self.invalidate();
     }
@@ -7994,8 +8097,10 @@ impl App {
     unsafe fn rec_shot(&mut self, hotkey: bool) {
         let h = self.rec_target(hotkey);
         self.rec_win = h;
+        self.hide_for_capture(h);
         if let Err(e) = rec::screenshot(h, self.rec_opts()) {
             self.rec_msg = format!("Не сделал скриншот: {e}");
+            self.show_after_capture();
         }
         self.invalidate();
     }
@@ -8010,7 +8115,8 @@ impl App {
                 }
                 rec::Event::Saved(p, secs) => {
                     overlay::rec_stop();
-                    self.rec_files = rec::recent(REC_NMAX);
+                    self.show_after_capture();
+                    self.rec_refresh(true);
                     let base = format!(
                         "✓ Запись сохранена ({}:{:02}): {}. Нажми на неё ниже — посмотреть и обрезать.",
                         secs / 60,
@@ -8028,6 +8134,7 @@ impl App {
                     }
                 }
                 rec::Event::Shot(p, img) => {
+                    self.show_after_capture();
                     if self.rec_ovl() {
                         overlay::toast(&img, self.rec_win);
                     }
@@ -8040,10 +8147,11 @@ impl App {
                     if !rec::recording() {
                         overlay::rec_stop();
                     }
+                    self.show_after_capture();
                     format!("Не вышло: {m}")
                 }
                 rec::Event::Replay(p, secs) => {
-                    self.rec_files = rec::recent(REC_NMAX);
+                    self.rec_refresh(true);
                     overlay::note(rec::replay_window(), &format!("✓ Повтор сохранён — последние {secs} с"), 2.5);
                     format!(
                         "✓ Повтор сохранён (последние {secs} с): {}. «↗ Поделиться» — в YouTube, TikTok, Medal, Discord.",
@@ -8098,7 +8206,7 @@ impl App {
                         self.ed_busy = false;
                         self.ed_msg = format!("✓ Сохранено рядом с оригиналом: {name}");
                     }
-                    self.rec_files = rec::recent(REC_NMAX);
+                    self.rec_refresh(false);
                 }
                 clipedit::Reply::Failed(m) => {
                     if self.rec_joining {
@@ -8351,8 +8459,11 @@ impl App {
             let wr = self.rec_wm_quick_rect();
             let hov = self.hover == REC_WM_Q;
             let prs = self.pressed == REC_WM_Q;
-            let bg = if prs { if dark() { rgb(30, 25, 21) } else { rgb(224, 212, 193) } } else if hov { CARD_HOVER() } else { CARD() };
+            let bg = if prs { if dark() { rgb(24, 29, 39) } else { rgb(232, 238, 247) } } else if hov { CARD_HOVER() } else { CARD() };
             card(hdc, &wr, bg, if wm_on { GREEN } else { LINE() }, 0);
+            if prs {
+                self.prs_frame(hdc, &wr);
+            }
             text(hdc, if wm_on { "Знак: вкл" } else { "Знак: выкл" }, &wr, f.small, if wm_on { GREEN } else { INK2() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         let go = if rec::starting() {
@@ -8443,7 +8554,9 @@ impl App {
                 DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
             );
         }
-        for (i, p) in self.rec_files.iter().take(self.rec_n()).enumerate() {
+        let vis = self.rec_n();
+        let sc = self.rec_scroll_vis();
+        for (i, p) in self.rec_files.iter().skip(sc).take(vis).enumerate() {
             let r = self.rec_file_rect(i);
             let id = REC_FILE0 + i as u32;
             card(hdc, &r, if self.hover == id { CARD_HOVER() } else { CARD() }, LINE(), self.s(2));
@@ -8454,7 +8567,11 @@ impl App {
             let q = self.s(9);
             let bx = rect(mx - q, my - q, mx + q, my + q);
             let hov = self.hover == REC_SEL0 + i as u32;
-            card(hdc, &bx, if order.is_some() { SEL() } else if hov { CARD_HOVER() } else { CARD() }, INK3(), 0);
+            let bprs = self.pressed == REC_SEL0 + i as u32;
+            card(hdc, &bx, if order.is_some() || bprs { SEL() } else if hov { CARD_HOVER() } else { CARD() }, INK3(), 0);
+            if bprs && order.is_none() {
+                self.prs_frame(hdc, &bx);
+            }
             if let Some(k) = order {
                 text(hdc, &(k + 1).to_string(), &bx, f.small, SEL_TEXT(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
@@ -8488,14 +8605,41 @@ impl App {
             let dr = self.rec_dir_rect(i);
             // «↗ Поделиться»: YouTube, TikTok, Medal, Discord
             let shh = self.hover == REC_SHARE0 + i as u32;
-            card(hdc, &shr, if shh { SEL() } else { CARD_HOVER() }, if shh { SEL() } else { LINE() }, 0);
+            let shprs = self.pressed == REC_SHARE0 + i as u32;
+            card(hdc, &shr, if shh || shprs { SEL() } else { CARD_HOVER() }, if shh { SEL() } else { LINE() }, 0);
+            if shprs {
+                self.prs_frame(hdc, &shr);
+            }
             text(hdc, "↗ Поделиться", &shr, f.body_b, if shh { SEL_TEXT() } else { INK() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             // «папка»: где лежит этот файл
             let dh = self.hover == REC_DIR0 + i as u32;
-            card(hdc, &dr, if dh { SEL() } else { CARD_HOVER() }, if dh { SEL() } else { LINE() }, 0);
+            let dprs = self.pressed == REC_DIR0 + i as u32;
+            card(hdc, &dr, if dh || dprs { SEL() } else { CARD_HOVER() }, if dh { SEL() } else { LINE() }, 0);
+            if dprs {
+                self.prs_frame(hdc, &dr);
+            }
             let tc = if dh { SEL_TEXT() } else { INK() };
             folder_icon(hdc, &dr, tc, self.scale);
         }
+        // подсказка про прокрутку и «Открыть папку» — где лежат ВСЕ записи, а не только свежие
+        let below = self.rec_files.len().saturating_sub(sc + vis);
+        let above = sc;
+        let hint = if above > 0 || below > 0 {
+            let mut h = String::new();
+            if above > 0 {
+                h.push_str(&format!("▲ выше — {above} {} · ", plural(above as u64, "запись", "записи", "записей")));
+            }
+            if below > 0 {
+                h.push_str(&format!("▼ ниже ещё {below} · "));
+            }
+            h.push_str("колесо мыши — листать список");
+            h
+        } else {
+            "Все записи лежат в одной папке".to_string()
+        };
+        text(hdc, &hint, &self.rec_hint_rect(), f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let fr = self.rec_folder_list_rect();
+        self.option(hdc, REC_FOLDER, &fr, "Открыть папку", false, f.small);
     }
 
     /// «Настройки записи»: всё, что меняют редко, — отдельно от главной страницы.
@@ -8510,6 +8654,7 @@ impl App {
             (REC_CROP, "Срезать верхнюю панель Roblox", o.crop_top),
             (REC_OVL, "Красная рамка и всплывающий скриншот", self.rec_ovl()),
             (REC_WM, "Водяной знак игры в записи", self.rec_wm()),
+            (REC_HUD, "Скрывать интерфейс Roblox при записи (Shift+F6)", self.hide_hud()),
         ];
         for (i, (id, t, on)) in chk.iter().enumerate() {
             self.checkbox(hdc, *id, &self.rec_chk_rect(i), t, *on);
@@ -8862,7 +9007,7 @@ impl App {
             let c = if hot { RED } else { INK() };
             card(hdc, &hr, c, c, self.s(3));
             let gx = (hr.left + hr.right) / 2;
-            let gc = if dark() { rgb(30, 26, 22) } else { rgb(250, 244, 232) };
+            let gc = if dark() { rgb(22, 27, 38) } else { rgb(248, 250, 255) };
             for k in [-1, 1] {
                 let lx = gx + k * self.s(2);
                 fill(hdc, &rect(lx - 1, hr.top + self.s(13), lx + 1, hr.bottom - self.s(13)), gc);
@@ -9425,22 +9570,30 @@ impl App {
         let mr = self.ai_mic_rect();
         let vs = voice::STATE.load(Relaxed);
         let mic_on = vs == 1;
-        let mbg = if mic_on { RED } else if self.hover == AI_MIC { CARD_HOVER() } else { CARD() };
-        card(hdc, &mr, mbg, if mic_on { RED } else { INK3() }, self.s(2));
+        let mprs = self.pressed == AI_MIC;
+        let mbg = if mic_on { RED } else if mprs { if dark() { rgb(24, 29, 39) } else { rgb(232, 238, 247) } } else if self.hover == AI_MIC { CARD_HOVER() } else { CARD() };
+        card(hdc, &mr, mbg, if mic_on { RED } else { INK3() }, if mprs { 0 } else { self.s(2) });
+        if mprs {
+            self.prs_frame(hdc, &mr);
+        }
         if mic_on {
             // «волна» громкости голоса под значком
             let lv = voice::LEVEL.load(Relaxed).min(100) as i32;
             let bw = (mr.right - mr.left - self.s(16)) * lv.max(8) / 100;
             let cx = (mr.left + mr.right) / 2;
-            fill(hdc, &rect(cx - bw / 2, mr.bottom - self.s(7), cx + bw / 2, mr.bottom - self.s(5)), rgb(250, 244, 232));
+            fill(hdc, &rect(cx - bw / 2, mr.bottom - self.s(7), cx + bw / 2, mr.bottom - self.s(5)), rgb(248, 250, 255));
             self.glow(&mr, 10, RED, if dark() { 0.35 } else { 0.2 });
         }
         let mic_glyph = if vs == 2 { "\u{E895}" } else if mic_on { "\u{E71A}" } else { "\u{E720}" };
-        text(hdc, mic_glyph, &mr, f.icon, if mic_on { rgb(250, 244, 232) } else { INK() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        text(hdc, mic_glyph, &mr, f.icon, if mic_on { rgb(248, 250, 255) } else { INK() }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         let sr2 = self.ai_send_rect();
-        let sbg = if busy { SEL() } else if self.hover == AI_SEND { RED_HOVER } else { RED };
-        card(hdc, &sr2, sbg, sbg, self.s(2));
-        text(hdc, if busy { "\u{E895}" } else { "\u{E724}" }, &sr2, f.icon, if busy { SEL_TEXT() } else { rgb(250, 244, 232) }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        let sprs = self.pressed == AI_SEND;
+        let sbg = if busy { SEL() } else if sprs || self.hover == AI_SEND { RED_HOVER } else { RED };
+        card(hdc, &sr2, sbg, sbg, if sprs { 0 } else { self.s(2) });
+        if sprs {
+            self.prs_frame(hdc, &sr2);
+        }
+        text(hdc, if busy { "\u{E895}" } else { "\u{E724}" }, &sr2, f.icon, if busy { SEL_TEXT() } else { rgb(248, 250, 255) }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
         // нижняя строка: галочка, «Очистить», модель
         let pi = self.settings.ai_provider.min(ai::PROVIDERS.len() - 1);
@@ -9699,18 +9852,18 @@ impl App {
         }
         let warn = lines.iter().filter(|l| l.starts_with("warn:")).count();
         let errs = lines.len() - warn;
-        let fill_c = if errs > 0 { rgb(58, 28, 26) } else { rgb(52, 42, 20) };
+        let fill_c = if errs > 0 { rgb(28, 34, 56) } else { rgb(52, 42, 20) };
         fill(hdc, &strip, fill_c);
         let last = lines.last().cloned().unwrap_or_default();
         let msg = last.split_once(':').map(|(_, m)| m.trim().to_string()).unwrap_or(last);
-        let dot = if errs > 0 { rgb(240, 110, 95) } else { rgb(235, 190, 110) };
+        let dot = if errs > 0 { rgb(139, 168, 248) } else { rgb(235, 190, 110) };
         let cy = (strip.top + strip.bottom) / 2;
         disc(hdc, strip.left + self.s(12), cy, self.s(3), dot, dot);
         let cnt = lines.len();
         let extra = if cnt > 1 { format!("  + ещё {}", cnt - 1) } else { String::new() };
         let t = format!("{msg}{extra}");
         let tx = strip.left + self.s(21);
-        text(hdc, &t, &rect(tx, strip.top, strip.right - self.s(4), strip.bottom), f.small, rgb(243, 220, 214), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        text(hdc, &t, &rect(tx, strip.top, strip.right - self.s(4), strip.bottom), f.small, rgb(214, 224, 248), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     /// Разделитель чат|превью: линия во всю высоту + «захват» при наведении/перетаскивании.
@@ -9851,7 +10004,7 @@ impl App {
             }
         } else if lv.frame.is_none() {
             let t = if lv.done { "" } else { "кадры появятся здесь" };
-            text(hdc, t, &pb, f.small, rgb(170, 160, 140), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            text(hdc, t, &pb, f.small, rgb(152, 160, 182), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         let cap = if lv.done {
             ""
@@ -10055,7 +10208,7 @@ impl App {
             }
         } else if lv.frame.is_none() {
             let t = if lv.done { "" } else { "кадры появятся здесь" };
-            text(hdc, t, &pb, f.small, rgb(170, 160, 140), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            text(hdc, t, &pb, f.small, rgb(152, 160, 182), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         let cap = if lv.done {
             ""
@@ -10077,13 +10230,13 @@ impl App {
         } else if lv.stage.starts_with('⚠') {
             RED
         } else {
-            rgb(245, 240, 230)
+            rgb(244, 247, 255)
         };
         let el = lv.started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
         let et = if lv.done || lv.started.is_none() { String::new() } else { format!("идёт {}:{:02}", el / 60, el % 60) };
         let ew = if et.is_empty() { 0 } else { text_width(hdc, &et, f.small) + s(8) };
         text(hdc, &lv.stage, &rect(rx, y, rr - ew, y + s(22)), f.body_b, sc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        text(hdc, &et, &rect(rr - ew, y, rr, y + s(22)), f.small, rgb(170, 160, 140), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        text(hdc, &et, &rect(rr - ew, y, rr, y + s(22)), f.small, rgb(152, 160, 182), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         y += s(26);
         // к какой модели ИИ стучится прямо сейчас
         let short = |m: &str| -> String {
@@ -10105,7 +10258,7 @@ impl App {
             y += s(20);
         } else {
             let t = if lv.done { "" } else { "ИИ ещё не спрашивал — программа сама смотрит запись" };
-            text(hdc, t, &rect(rx, y, rr, y + s(18)), f.small, rgb(170, 160, 140), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(hdc, t, &rect(rx, y, rr, y + s(18)), f.small, rgb(152, 160, 182), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += s(22);
         }
         // что происходит / что решил ИИ
@@ -10153,7 +10306,7 @@ impl App {
         if !lv.found.is_empty() {
             let head = if lv.plan.is_empty() { "Нашёл:" } else { "В ролике:" };
             let hw = text_width(hdc, head, f.label) + s(8);
-            text(hdc, head, &rect(body.left + s(10), fy, body.left + s(10) + hw, body.bottom - s(2)), f.label, rgb(245, 240, 230), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            text(hdc, head, &rect(body.left + s(10), fy, body.left + s(10) + hw, body.bottom - s(2)), f.label, rgb(244, 247, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             let mut x = body.left + s(10) + hw;
             for (k, (t, kind, what)) in lv.found.iter().enumerate() {
                 let label = if lv.plan.is_empty() {
@@ -10166,7 +10319,7 @@ impl App {
                 let w = text_width(hdc, &label, f.small) + s(14);
                 if x + w > body.right {
                     let more = format!("и ещё {}", lv.found.len() - k);
-                    text(hdc, &more, &rect(x, fy, body.right - s(6), body.bottom - s(2)), f.small, rgb(170, 160, 140), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    text(hdc, &more, &rect(x, fy, body.right - s(6), body.bottom - s(2)), f.small, rgb(152, 160, 182), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                     break;
                 }
                 let q = s(6);
@@ -10177,7 +10330,7 @@ impl App {
             }
         } else {
             let t = if lv.done { "" } else { "Здесь появится, что нашлось: убийства, победы — с секундами" };
-            text(hdc, t, &rect(body.left + s(10), fy, body.right - s(10), body.bottom - s(2)), f.small, rgb(170, 160, 140), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(hdc, t, &rect(body.left + s(10), fy, body.right - s(10), body.bottom - s(2)), f.small, rgb(152, 160, 182), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
     }
 
@@ -10559,7 +10712,7 @@ impl App {
                 for (i, t) in self.sec_threats.iter().take(SEC_ROWS).enumerate() {
                     let r = self.sec_threat_rect(i);
                     let bg = if t.high {
-                        if dark() { rgb(96, 49, 35) } else { rgb(252, 235, 223) }
+                        if dark() { rgb(38, 47, 68) } else { rgb(230, 237, 252) }
                     } else {
                         CARD()
                     };
@@ -10653,13 +10806,13 @@ impl App {
             disc(hdc, mx, my, r0, ai_accent(), ai_accent());
             text(hdc, "ИИ-ПОМОЩНИК", &rect(self.s(M + 22), 0, self.s(220), self.s(HEADER - 4)), f.label, INK2(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         } else {
-        // ----- шапка (прозрачная поверх тёплого фона) = заголовок окна -----
-            // фирменный знак: янтарное солнце
+        // ----- шапка (прозрачная поверх холодного фона) = заголовок окна -----
+            // фирменный знак: синяя «снежинка-звезда»
             {
                 let (mx, my) = (self.s(M + 9), self.s(HEADER / 2));
                 let r0 = self.s(6);
-                disc(hdc, mx, my, r0, AMBER, AMBER);
-                let pen = CreatePen(PS_SOLID, self.s(1).max(1), AMBER);
+                disc(hdc, mx, my, r0, GLOW(), GLOW());
+                let pen = CreatePen(PS_SOLID, self.s(1).max(1), GLOW());
                 let op = SelectObject(hdc, pen);
                 for k in 0..8 {
                     let a = k as f32 * std::f32::consts::FRAC_PI_4 + 0.4;
@@ -10701,7 +10854,7 @@ impl App {
             let br = self.wbtn_rect(i);
             let hov = self.hover == WBTN0 + i as u32;
             if hov {
-                fill(hdc, &br, if i == 2 { rgb(190, 74, 47) } else { CARD_HOVER() });
+                fill(hdc, &br, if i == 2 { rgb(64, 90, 140) } else { CARD_HOVER() });
             }
             let fg = if hov && i == 2 { rgb(255, 255, 255) } else { INK() };
             let (cx, cy) = ((br.left + br.right) / 2, (br.top + br.bottom) / 2);
@@ -10730,16 +10883,22 @@ impl App {
         // штамп — это и кнопка вкл/выкл (большой пилл справа в шапке)
             let st = self.stamp_rect();
             let hov = self.hover == STAMP;
+            let prs = self.pressed == STAMP;
             let (fill_c, edge, txt_c) = if on {
-                if hov { (RED_HOVER, RED_HOVER, rgb(255, 252, 246)) } else { (RED, RED_HOVER, rgb(255, 252, 246)) }
+                if hov || prs { (RED_HOVER, RED_HOVER, rgb(248, 250, 255)) } else { (RED, RED_HOVER, rgb(248, 250, 255)) }
+            } else if prs {
+                (if dark() { rgb(24, 29, 39) } else { rgb(232, 238, 247) }, GREEN, GREEN)
             } else if hov {
                 (CARD_HOVER(), GREEN, GREEN)
             } else {
                 (CARD(), GREEN, GREEN)
             };
-            card(hdc, &st, fill_c, edge, self.s(2));
+            card(hdc, &st, fill_c, edge, if prs { 0 } else { self.s(2) });
+            if prs {
+                self.prs_frame(hdc, &st);
+            }
             text_caps(hdc, if on { "ВКЛ" } else { "ВЫКЛ" }, &st, f.stamp, txt_c, self.s(2));
-            if on {
+            if on && !prs {
                 self.glow(&st, 12, RED, 0.4);
             }
 
@@ -10751,7 +10910,7 @@ impl App {
                 for i in 0..steps {
                     let t = (i as f32 + 0.5) / steps as f32; // 0..1 от левого к правому
                     let k = (1.0 - (t - 0.5).abs() * 2.0).powf(1.6); // колокол
-                    let (br, bg, bb) = if dark() { (229, 136, 76) } else { (201, 106, 47) };
+                    let (br, bg, bb) = if dark() { (110, 156, 246) } else { (74, 122, 229) };
                     let dim = 0.22 + 0.78 * k;
                     let c = rgb((br as f32 * dim) as u8, (bg as f32 * dim) as u8, (bb as f32 * dim) as u8);
                     fill(hdc, &rect(i * seg, y, (i + 1) * seg + 1, y + 2), c);
@@ -11163,6 +11322,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 a.ai_scroll = (a.ai_scroll + d * a.s(48) / 120).clamp(0, a.ai_max.get());
                 a.invalidate();
+            } else if a.tab == TAB_REC && a.rec_view == 0 {
+                let d = (hi(wp) as u16 as i16) as i32;
+                let step = (d.unsigned_abs().max(1) + 119) / 120;
+                let step = (step as usize).max(1);
+                let max = a.rec_files.len().saturating_sub(a.rec_n());
+                a.rec_scroll = if d > 0 { a.rec_scroll.saturating_sub(step) } else { (a.rec_scroll + step).min(max) };
+                a.invalidate();
             }
             0
         }
@@ -11422,7 +11588,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                     a.apply_rec_dir(&m.dst);
                                 }
                                 if m.kf == Some(disk::KF_VIDEOS) {
-                                    a.rec_files = rec::recent(REC_NMAX);
+                                    a.rec_refresh(false);
                                 }
                                 let left = if m.skipped > 0 {
                                     format!(" {} файл(ов) заняты другими программами — остались на старом месте.", m.skipped)
@@ -11467,7 +11633,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if let Some(r) = share::take_vertical() {
                         a.sh_msg = match r {
                             Ok(p) => {
-                                a.rec_files = rec::recent(REC_NMAX);
+                                a.rec_refresh(false);
                                 let n = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
                                 a.sh_path = Some(p);
                                 format!("✓ Готова копия 9:16: {n}. Теперь выбери TikTok или YouTube (будет Shorts).")
@@ -11659,6 +11825,40 @@ fn show_in_folder(p: &std::path::Path) {
 }
 
 /// Значок папки (рисуется линиями — цветные эмодзи GDI не умеет), по центру `r`.
+/// Послать игре Shift+F6 — штатный переключатель внутриигрового интерфейса Roblox (HUD).
+/// Вызывающий обязан заглушить свой F6 на время (clicker::hotkey_mute).
+/// Если игру не удаётся вынести на передний план — клавиши не шлём вообще (иначе они попадут не в ту программу).
+unsafe fn hud_toggle_game(game: isize) {
+    if game == 0 || IsWindow(game as HWND) == 0 {
+        return;
+    }
+    if SetForegroundWindow(game as HWND) == 0 {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(140));
+    if GetForegroundWindow() != game as HWND {
+        return;
+    }
+    let send = |vk: u32, up: bool| {
+        let sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) as u16;
+        let mut i: INPUT = std::mem::zeroed();
+        i.r#type = INPUT_KEYBOARD;
+        i.Anonymous.ki.wVk = vk as u16;
+        i.Anonymous.ki.wScan = sc;
+        let mut f = if up { KEYEVENTF_KEYUP } else { 0 };
+        if sc != 0 {
+            f |= KEYEVENTF_SCANCODE;
+        }
+        i.Anonymous.ki.dwFlags = f;
+        i.Anonymous.ki.dwExtraInfo = clicker::MAGIC; // свои же хуки это событие пропускают
+        SendInput(1, &i, std::mem::size_of::<INPUT>() as i32);
+    };
+    send(0xA0, false); // левый Shift
+    send(0x75, false); // F6
+    send(0x75, true);
+    send(0xA0, true);
+}
+
 unsafe fn folder_icon(hdc: HDC, r: &RECT, c: u32, scale: f32) {
     let s = |v: f32| (v * scale).round() as i32;
     let (w, h) = (s(18.0), s(13.0));
@@ -11687,7 +11887,7 @@ fn open_url(url: &str) -> bool {
     }
 }
 
-/// Windows 11: тёмный/светлый заголовок в тон тёплого фона и скруглённые углы рамки.
+/// Windows 11: тёмный/светлый заголовок в тон холодного фона и скруглённые углы рамки.
 unsafe fn set_caption_colors(hwnd: HWND) {
     let (kr, kg, kb) = kraft();
     let cap = rgb(kr, kg, kb);
@@ -12021,6 +12221,7 @@ fn main() {
             rec_msg: String::new(),
             wm_game: None,
             rec_files: Vec::new(),
+            rec_scroll: 0,
             fps_test: None,
             fps_watch: None,
             fps_hot_until: None,
@@ -12031,6 +12232,7 @@ fn main() {
             rec_joining: false,
             mt_files: Vec::new(),
             rec_win: 0,
+            cap_hud: 0,
             cap_target: 0,
             rpl_hk_fail: false,
             sh_path: None,

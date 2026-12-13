@@ -34,6 +34,8 @@ pub static ENABLED: AtomicBool = AtomicBool::new(false);
 pub static ONLY_GAME: AtomicBool = AtomicBool::new(true);
 /// Сейчас на переднем плане — игра (обновляет главный поток из detect_game).
 pub static GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// На время записи/скриншота HUD прячем (выставляет главный поток).
+pub static CAPTURE_HIDE: AtomicBool = AtomicBool::new(false);
 /// Ячеек в круге (2..=9).
 pub static SLOTS: AtomicU8 = AtomicU8::new(4);
 /// Выбранная ячейка (0..SLOTS-1).
@@ -572,7 +574,7 @@ impl Hud {
 
     /// Показывать сейчас?
     pub fn wanted() -> bool {
-        ENABLED.load(Relaxed) && SHOW_HUD.load(Relaxed) && (GAME_ACTIVE.load(Relaxed) || !ONLY_GAME.load(Relaxed))
+        ENABLED.load(Relaxed) && SHOW_HUD.load(Relaxed) && (GAME_ACTIVE.load(Relaxed) || !ONLY_GAME.load(Relaxed)) && !CAPTURE_HIDE.load(Relaxed)
     }
 
     /// Перерисовать при изменении состояния. Дёшево: без изменений — почти ничего не делает.

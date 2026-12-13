@@ -181,6 +181,20 @@ pub fn now_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+/// «Глушилка» опроса клавиатуры: пока включена, hotkey считается НЕнажатым.
+/// Нужна, когда мы сами шлём в игру Shift+F6 (переключение интерфейса Roblox) —
+/// иначе приложение увидело бы свой F6 и переключило кликер посреди игры.
+static HOTKEY_MUTE: AtomicBool = AtomicBool::new(false);
+
+pub fn hotkey_mute(on: bool) {
+    HOTKEY_MUTE.store(on, Relaxed);
+}
+
+/// Опрос «нажата ли клавиша» с учётом глушения (используется и для горячей клавиши, и для F10).
+fn key_down_muted(vk: u32) -> bool {
+    !HOTKEY_MUTE.load(Relaxed) && key_down(vk)
+}
+
 pub fn key_down(vk: u32) -> bool {
     unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
@@ -386,7 +400,7 @@ fn worker() {
             wait_release = true;
         } else {
             let vk = SHARED.hotkey.load(Relaxed);
-            let down = key_down(vk);
+            let down = key_down_muted(vk);
             if wait_release {
                 if !down {
                     wait_release = false;
@@ -403,7 +417,7 @@ fn worker() {
 
         // ---------- макрос: F10 переключает проигрывание по кругу (F6 — общий стоп, через WM_APP_STATE) ----------
         if !SHARED.capturing.load(Relaxed) {
-            let f10 = key_down(crate::macrorec::MAC_KEY);
+            let f10 = key_down_muted(crate::macrorec::MAC_KEY);
             if f10 != f10_was {
                 f10_was = f10;
                 if f10 {
@@ -412,7 +426,7 @@ fn worker() {
                 }
             }
         } else {
-            f10_was = key_down(crate::macrorec::MAC_KEY);
+            f10_was = key_down_muted(crate::macrorec::MAC_KEY);
         }
         if crate::macrorec::playing() {
             if !was_playing {
