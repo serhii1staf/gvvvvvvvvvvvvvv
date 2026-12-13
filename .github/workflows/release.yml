@@ -631,6 +631,8 @@ jobs:
             Tab 3
             ClickApp 389 129                               # цвета «Сочные»
             ClickApp 576 211                               # Графика: «Мин»
+            ClickApp 870 184                               # «▾ Все галочки (18)» — по умолчанию свёрнуты, разворачиваем
+            Start-Sleep -Milliseconds 300
             ClickApp 272 337                               # «Без травы»
             Start-Sleep -Milliseconds 400
             [W]::SetCursorPos($r.L + 80, $r.T + 70) | Out-Null
