@@ -258,6 +258,12 @@ const REC_WM: u32 = 452; // «Водяной знак игры» в настро
 /// «Скрывать интерфейс Roblox при записи» (Shift+F6) — настройка записи
 const REC_HUD: u32 = 749;
 const REC_XHIDE: u32 = 750; // «Прятать прицел при записи» в настройках записи
+const ASST_EN: u32 = 980; // «Помощник в углу игры» — включён/выключен
+const ASST_SZ0: u32 = 981; // 981..983 — размер С/М/Б
+const ASST_COR0: u32 = 984; // 984..987 — угол (↗ ↖ ↘ ↙)
+const ASST_HIDE: u32 = 988; // прятать помощника при записи и скриншоте
+const GFXALL: u32 = 989; // развернуть/свернуть все галочки «Графики»
+const GFXSMART: u32 = 990; // переход на «Умный подбор» из свёрнутых галочек
 /// «✨ ИИ-монтаж» в списке записей и в редакторе
 const REC_AIMT: u32 = 450;
 const ED_AIMT: u32 = 428;
@@ -1848,6 +1854,31 @@ impl App {
     fn xcur_rect(&self) -> RECT {
         self.r(CX + 226, 384, self.cw() - 226, 38)
     }
+    /// «Помощник в углу игры» на вкладке «Прицел»: правая колонка под кнопкой про курсор
+    fn asst_size_rect(&self, i: usize) -> RECT {
+        let x0 = CX + 226;
+        let w = (self.cw() - 226 - 2 * 6) / 3;
+        self.r(x0 + i as i32 * (w + 6), 446, w, 30)
+    }
+    fn asst_corner_rect(&self, i: usize) -> RECT {
+        let x0 = CX + 226;
+        let w = (self.cw() - 226 - 3 * 6) / 4;
+        self.r(x0 + i as i32 * (w + 6), 482, w, 30)
+    }
+    fn asst_en_rect(&self) -> RECT {
+        self.row(518, 22)
+    }
+    fn asst_hide_rect(&self) -> RECT {
+        self.row(544, 22)
+    }
+    /// кнопка «все галочки Графики» — справа в строке заголовка секции
+    fn gfxall_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 205, 174, 205, 20)
+    }
+    /// кнопка-переход на «Умный подбор» в свёрнутом виде
+    fn gfxsmart_rect(&self) -> RECT {
+        self.r(CX + 12, 396, 300, 38)
+    }
     // вкладка «Умный подбор»
     fn smart_live_rect(&self) -> RECT {
         self.row(354, 22)
@@ -2162,6 +2193,14 @@ impl App {
                 for i in 0..xhair::STYLE_NAMES.len() {
                     v.push((XSTYLE0 + i as u32, self.xstyle_rect(i)));
                 }
+                v.push((ASST_EN, self.asst_en_rect()));
+                for i in 0..3 {
+                    v.push((ASST_SZ0 + i as u32, self.asst_size_rect(i)));
+                }
+                for i in 0..4 {
+                    v.push((ASST_COR0 + i as u32, self.asst_corner_rect(i)));
+                }
+                v.push((ASST_HIDE, self.asst_hide_rect()));
                 if self.settings.xh.style != xhair::STYLE_IMAGE {
                     for i in 0..xhair::COLOR_NAMES.len() {
                         v.push((XCOLOR0 + i as u32, self.xcolor_rect(i)));
@@ -2234,8 +2273,13 @@ impl App {
                     v.push((RM0 + i as u32, self.rrow_rect(2, i)));
                     v.push((RREN0 + i as u32, self.rrow_rect(3, i)));
                 }
-                for (i, id) in GFX_CHECKS.iter().enumerate() {
-                    v.push((*id, self.rchk_rect(i)));
+                v.push((GFXALL, self.gfxall_rect()));
+                if self.settings.x("gfx_all") == "1" {
+                    for (i, id) in GFX_CHECKS.iter().enumerate() {
+                        v.push((*id, self.rchk_rect(i)));
+                    }
+                } else {
+                    v.push((GFXSMART, self.gfxsmart_rect()));
                 }
                 v.push((RPOTATO, self.rbtn_rect(0)));
                 v.push((RRESET, self.rbtn_rect(1)));
@@ -3329,6 +3373,39 @@ impl App {
                 self.set_game_mode(on);
             }
             XCUR => self.toggle_cursor(),
+            ASST_EN => {
+                let off = self.settings.x("asst_off") == "1";
+                self.settings.set_x("asst_off", if off { "" } else { "1" });
+                self.save();
+                self.invalidate();
+            }
+            ASST_SZ0..=983 => {
+                self.settings.set_x("asst_size", &(id - ASST_SZ0).to_string());
+                self.save();
+                self.invalidate();
+            }
+            ASST_COR0..=987 => {
+                self.settings.set_x("asst_corner", &(id - ASST_COR0).to_string());
+                self.save();
+                self.invalidate();
+            }
+            ASST_HIDE => {
+                let cur = self.settings.x("asst_hide") != "0"; // по умолчанию прячем
+                self.settings.set_x("asst_hide", if cur { "0" } else { "1" });
+                self.save();
+                self.invalidate();
+            }
+            GFXALL => {
+                let on = self.settings.x("gfx_all") == "1";
+                self.settings.set_x("gfx_all", if on { "" } else { "1" });
+                self.save();
+                self.invalidate();
+            }
+            GFXSMART => {
+                self.tab = TAB_SMART;
+                self.click_view = 0;
+                self.invalidate();
+            }
             SMART_APPLY => self.smart_apply(),
             XSTYLE0..=254 => {
                 let st = (id - XSTYLE0) as u8;
@@ -5301,17 +5378,21 @@ impl App {
         self.xhair.update(&look, sc, self.xh_img.as_ref(), want);
     }
 
-    /// Живой помощник в углу экрана: виден, когда запущен Roblox (и не идёт запись).
+    /// Живой помощник в углу экрана: виден, когда запущен Roblox (на время записи/скриншота — если не выключил).
     unsafe fn update_assistant(&mut self) {
-        let want = self.game.is_roblox() && !CAPTURE_HIDE.load(Relaxed);
+        let master = self.settings.x("asst_off") != "1";
+        let hide_rec = self.settings.x("asst_hide") != "0"; // по умолчанию прячем
+        let want = master && self.game.is_roblox() && !(CAPTURE_HIDE.load(Relaxed) && hide_rec);
         let fps = self
             .fps_watch
             .as_ref()
             .map(|w| w.fps.round().max(0.0) as u32)
             .filter(|&f| f > 0);
         let hot = self.fps_hot_until.is_some_and(|t| t > std::time::Instant::now());
+        let size = self.settings.x("asst_size").parse::<u8>().unwrap_or(1).min(2);
+        let corner = self.settings.x("asst_corner").parse::<u8>().unwrap_or(0).min(3);
         self.assistant
-            .update(want, self.avatar_px.as_ref(), ai::BUSY.load(Relaxed), hot, fps, self.scale);
+            .update(want, fps, hot, ai::BUSY.load(Relaxed), size, corner, self.scale);
     }
 
     // ---------- FPS: видеокарта ----------
@@ -6972,7 +7053,9 @@ impl App {
         let ct_on = boost::cleartype().unwrap_or(false);
         self.option(hdc, MONCT, &self.monct_rect(), "Текст чётче (ClearType)", ct_on, f.small);
 
-        self.label(hdc, "ROBLOX · ТОЛЬКО РАЗРЕШЁННЫЕ НАСТРОЙКИ, БЕЗ БАНА", 176);
+        self.label(hdc, "ГРАФИКА ROBLOX · НЕ ТРОГАЕТ АНТИЧИТ", 176);
+        let expanded = self.settings.x("gfx_all") == "1";
+        self.action_btn(hdc, GFXALL, &self.gfxall_rect(), if expanded { "▴ Свернуть (18)" } else { "▾ Все галочки (18)" }, false);
         let r = &self.settings.rbx;
         let rows: [(&str, u32, u8, [&str; 4]); 4] = [
             ("Графика", RQ0, r.quality, ["Авто", "Мин", "Сред", "Макс"]),
@@ -7009,8 +7092,22 @@ impl App {
             (RSTICKY, "Без залипания Shift", st.xon("sticky")),
             (RWINKEY, "Без кнопки Win в игре", st.xon("nowin")),
         ];
-        for (i, (id, t, on)) in checks.iter().enumerate() {
-            self.checkbox(hdc, *id, &self.rchk_rect(i), t, *on);
+        if expanded {
+            for (i, (id, t, on)) in checks.iter().enumerate() {
+                self.checkbox(hdc, *id, &self.rchk_rect(i), t, *on);
+            }
+        } else {
+            // быстрый путь вместо сетки галочек: один честный совет про «Умный подбор»
+            let card_r = self.r(CX, 330, self.cw(), 118);
+            card(hdc, &card_r, CARD(), SEL(), self.s(2));
+            self.glow(&card_r, 12, GLOW(), if dark() { 0.3 } else { 0.18 });
+            let t1 = rect(card_r.left + self.s(14), card_r.top + self.s(8), card_r.right - self.s(14), card_r.top + self.s(26));
+            text(hdc, "НЕ ХОЧЕШЬ КОПАТЬСЯ В 18 ГАЛОЧКАХ?", &t1, f.label, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            let t2 = rect(card_r.left + self.s(14), card_r.top + self.s(24), card_r.right - self.s(14), card_r.top + self.s(62));
+            text(hdc, "«Умный подбор» сам посмотрит твой ПК, применит всё безопасное и подскажет, если FPS не вырастет (обычно упирается в сам сервер Roblox).", &t2, f.small, INK(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+            self.action_btn(hdc, GFXSMART, &self.gfxsmart_rect(), "✦ Открыть «Умный подбор»", true);
+            let t3 = rect(self.gfxsmart_rect().right + self.s(12), self.gfxsmart_rect().top, card_r.right - self.s(10), self.gfxsmart_rect().bottom);
+            text(hdc, "или разверни все галочки справа сверху →", &t3, f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
         self.action_btn(hdc, RPOTATO, &self.rbtn_rect(0), "⚡ Максимум FPS", false);
         self.option(hdc, RRESET, &self.rbtn_rect(1), "Сбросить", false, f.body);
@@ -8813,7 +8910,21 @@ impl App {
             fill(hdc, &rect(bar.left, bar.top, bar.left + w, bar.bottom), if low { RED } else { SEL() });
         }
 
-        self.label(hdc, "ОЧИСТКА — ТОЛЬКО МУСОР, ТВОИ ФАЙЛЫ НЕ ТРОГАЮ", 176);
+        // если на системном диске мало места — Windows вытесняет кэш в файл подкачки и всё виснет
+        let sys_low = ds.iter().find(|d| d.letter == sys).map(|d| d.free < d.total / 10 || d.free < 8 * gb).unwrap_or(false);
+        if sys_low {
+            let wr = self.row(176, 16);
+            text(
+                hdc,
+                "⚠ Диск Windows почти полон — из-за этого всё виснет. Жми «Освободить место» ниже.",
+                &wr,
+                f.small,
+                RED,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        } else {
+            self.label(hdc, "ОЧИСТКА — ТОЛЬКО МУСОР, ТВОИ ФАЙЛЫ НЕ ТРОГАЮ", 176);
+        }
         let sz = disk::cat_sizes();
         let scanning = disk::scan_busy();
         let mut sum = 0u64;
@@ -10558,6 +10669,21 @@ impl App {
         card(hdc, &pr, if hov { SEL_HOVER() } else { SEL() }, SEL(), self.s(2));
         text(hdc, "Выбрать картинку…", &pr, f.body_b, SEL_TEXT(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
+        // ---------- помощник в углу игры ----------
+        let asst_r = rect(self.s(CX + 226) + self.dx(), self.y(428), self.cr(), self.y(428) + self.s(14));
+        text(hdc, "ПОМОЩНИК В УГЛУ ИГРЫ", &asst_r, f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let asst_sz = self.settings.x("asst_size").parse::<u8>().unwrap_or(1).min(2);
+        for (i, n) in ["Маленький", "Средний", "Большой"].iter().enumerate() {
+            self.option(hdc, ASST_SZ0 + i as u32, &self.asst_size_rect(i), n, asst_sz as usize == i, f.small);
+        }
+        let asst_cn = self.settings.x("asst_corner").parse::<u8>().unwrap_or(0).min(3);
+        for (i, n) in ["↗ вверху справа", "↖ вверху слева", "↘ внизу справа", "↙ внизу слева"].iter().enumerate() {
+            self.option(hdc, ASST_COR0 + i as u32, &self.asst_corner_rect(i), n, asst_cn as usize == i, f.small);
+        }
+        let asst_on = self.settings.x("asst_off") != "1";
+        self.checkbox(hdc, ASST_EN, &self.asst_en_rect(), "Помощник на экране во время игры", asst_on);
+        let asst_hide = self.settings.x("asst_hide") != "0";
+        self.checkbox(hdc, ASST_HIDE, &self.asst_hide_rect(), "Прятать при записи и скриншоте", asst_hide);
         // пример: «экран игры» с прицелом
         let vr = self.xprev_rect();
         let top = if dark() { rgb(52, 74, 96) } else { rgb(120, 168, 206) };
@@ -10572,24 +10698,17 @@ impl App {
         let cb = self.xcur_rect();
         let label = if self.settings.rbx_cursor { "✓ Курсор в Roblox — твой (вернуть родной)" } else { "➜ Сделать это курсором в Roblox" };
         self.action_btn(hdc, XCUR, &cb, label, !self.settings.rbx_cursor);
-        let tr = rect(cb.left, cb.bottom + self.s(6), self.cr(), vr.bottom + self.s(8));
+        // итоговая строка под всем: прицел — безопасно, скины — нет
         let msg = if !self.xh_msg.is_empty() {
             self.xh_msg.clone()
         } else {
-            "Прицел — прозрачное окно поверх экрана: в игру ничего не встраивается, бана нет. Виден, когда на экране \
-             игра, и сейчас (посмотри в центр экрана). Кнопка выше ставит твой прицел или фото курсором прямо в \
-             Roblox — так же делает Bloxstrap: меняется только картинка у тебя на экране, оригинал хранится рядом."
+            "Прицел и помощник — прозрачные окна поверх игры, в неё ничего не встраивается: бана нет. \
+             Скинуть оружие так не выйдет: оружие — часть сервера игры, только чит → бан. Картинка работает в прицеле и курсоре."
                 .to_string()
         };
         let mc = if self.xh_msg.starts_with('✓') { GREEN } else { INK2() };
+        let tr = rect(self.cl(), self.y(572), self.cr(), self.y(572) + self.s(40));
         text(hdc, &msg, &tr, f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-        self.note(
-            hdc,
-            "Скины и фото на оружие в чужой игре так не сделать: оружие — часть игры на сервере, его можно поменять \
-             только читом или модом — за это бан. Твоя картинка — в прицеле и курсоре, это безопасно.",
-            530,
-            36,
-        );
     }
 
     /// Вкладка «Оружие»: колесо мыши переключает оружие (в игре нажимается цифра 1..N), круг на экране.
