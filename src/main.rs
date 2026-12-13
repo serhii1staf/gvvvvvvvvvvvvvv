@@ -265,7 +265,6 @@ const ASST_COR0: u32 = 984; // 984..987 — угол (↗ ↖ ↘ ↙)
 const ASST_HIDE: u32 = 988; // прятать помощника при записи и скриншоте
 const ASST_SKIN: u32 = 991; // показывать свой скин из Roblox (один в один)
 const REC_MIC: u32 = 992; // писать голос с микрофона (ты + игра)
-const ASST_ARMS: u32 = 993; // руки помощника двигаются отдельно (анимация)
 const ASST_BUBBLE: u32 = 994; // облачко с мыслями/ответами ИИ над головой
 const ASST_FX: u32 = 995; // искры, ноты, конфетти (выключи — меньше движения)
 const ASST_KILL: u32 = 996; // ИИ следит за лентой убийств и хвалит
@@ -1902,14 +1901,11 @@ impl App {
     fn asst_hide_rect(&self) -> RECT {
         self.asst_lc(164, 22)
     }
-    fn asst_arms_rect(&self) -> RECT {
+    fn asst_bubble_rect(&self) -> RECT {
         self.asst_lc(224, 22)
     }
-    fn asst_bubble_rect(&self) -> RECT {
-        self.asst_lc(250, 22)
-    }
     fn asst_fx_rect(&self) -> RECT {
-        self.asst_lc(276, 22)
+        self.asst_lc(250, 22)
     }
     fn asst_kill_rect(&self) -> RECT {
         self.asst_lc(334, 22)
@@ -2253,7 +2249,6 @@ impl App {
                 v.push((ASST_EN, self.asst_en_rect()));
                 v.push((ASST_SKIN, self.asst_skin_rect()));
                 v.push((ASST_HIDE, self.asst_hide_rect()));
-                v.push((ASST_ARMS, self.asst_arms_rect()));
                 v.push((ASST_BUBBLE, self.asst_bubble_rect()));
                 v.push((ASST_FX, self.asst_fx_rect()));
                 v.push((ASST_KILL, self.asst_kill_rect()));
@@ -3497,12 +3492,6 @@ impl App {
             ASST_HIDE => {
                 let cur = self.settings.x("asst_hide") != "0"; // по умолчанию прячем
                 self.settings.set_x("asst_hide", if cur { "0" } else { "1" });
-                self.save();
-                self.invalidate();
-            }
-            ASST_ARMS => {
-                let cur = self.settings.x("asst_arms") != "0"; // по умолчанию руки живут
-                self.settings.set_x("asst_arms", if cur { "0" } else { "" });
                 self.save();
                 self.invalidate();
             }
@@ -5552,7 +5541,6 @@ impl App {
         let skin = if use_skin { self.rbx.avatar_full.as_ref() } else { None };
         let alpha_i = self.settings.x("asst_alpha").parse::<u8>().unwrap_or(0).min(3);
         let alpha8 = [255u8, 220, 180, 130][alpha_i as usize];
-        let arms = self.settings.x("asst_arms") != "0"; // по умолчанию руки живут отдельно
         let bubble = self.settings.x("asst_bubble") != "0"; // по умолчанию — облачко
         let fx = self.settings.x("asst_fx") != "0"; // по умолчанию — искры и ноты
         let kill = self.settings.x("asst_kill") == "1"; // по умолчанию выключено
@@ -5569,7 +5557,7 @@ impl App {
             self.save();
         }
         self.assistant
-            .update(want, fps, hot, ai::BUSY.load(Relaxed), size, corner, self.scale, skin, alpha8, arms, bubble, fx);
+            .set_state(want, fps, hot, ai::BUSY.load(Relaxed), size, corner, self.scale, skin, alpha8, bubble, fx);
     }
 
     // ---------- FPS: видеокарта ----------
@@ -10821,8 +10809,6 @@ impl App {
         self.checkbox(hdc, ASST_HIDE, &self.asst_hide_rect(), "Прятать при записи и скриншоте", asst_hide);
 
         self.label2(hdc, "ЖИВОСТЬ", CX, 200, lcw);
-        let arms = self.settings.x("asst_arms") != "0"; // руки двигаются отдельно
-        self.checkbox(hdc, ASST_ARMS, &self.asst_arms_rect(), "Руки двигаются отдельно — живая анимация", arms);
         let bubble = self.settings.x("asst_bubble") != "0"; // облачко с мыслями
         self.checkbox(hdc, ASST_BUBBLE, &self.asst_bubble_rect(), "Облачко над головой: мысли и ответы ИИ", bubble);
         let fx = self.settings.x("asst_fx") != "0"; // искры/ноты/конфетти

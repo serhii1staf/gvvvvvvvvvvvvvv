@@ -1,18 +1,27 @@
 //! Живой помощник в углу экрана игры: прозрачный клик-сквозь оверлей (как свой прицел и Crosshair X) —
-//! в игру ничего не внедряется, бана нет. Рисуется покадрово (~30 FPS): если известен полный скин Roblox
-//! игрока — показывается ОН (один в один, с «дышащим» покачиванием, празднованием после записи, танцем и
-//! искрами); если скина нет — блочный персонаж с живым лицом (моргает, подмигивает, смотрит по сторонам).
+//! в игру ничего не внедряется, бана нет. Окно и рендер живут в ОТДЕЛЬНОМ потоке (~60 FPS, timeBeginPeriod),
+//! основное окно лишь пишет снимок «что показать» — анимация не зависит от очереди сообщений главного окна.
+//! Если известен полный скин Roblox игрока — показывается ТОЛЬКО ОН (один в один, целиком, с плавным бобо́м);
+//! если скина нет — блочный персонаж с живым лицом (моргает, подмигивает, смотрит по сторонам).
 //! Эмоции по ситуации: ИИ думает → пузырь «…»; просадка FPS → капля пота и подпись «FPS N»; запись/скриншот/
 //! повтор сохранены → праздник (конфетти + звёзды); иногда просто танцует. Панель — вкладка «Помощник».
 
 use std::ptr::null_mut;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx;
+
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+    fn timeEndPeriod(period: u32) -> u32;
+}
 
 const W: i32 = 100;
 const H: i32 = 134;
@@ -29,24 +38,39 @@ enum Mood {
     Dance,
 }
 
+/// Снимок «что показывать»: основное окно пишет его ~30 раз в секунду, поток помощника читает
+/// и рисует на своей частоте — UI больше не мешает рендеру (из-за этого он и «дёргался»).
+#[derive(Clone, Default)]
+struct Shared {
+    want: bool,
+    fps: Option<u32>,
+    fps_hot: bool,
+    busy: bool,
+    size: u8,
+    corner: u8,
+    scale: f32,
+    alpha: u8,
+    bubble: bool,
+    fx: bool,
+    skin: Option<Arc<gfx::Img>>,
+    /// фразы, которые помощник должен произнести вслух (чат ИИ / детектор убийств)
+    lines: Vec<String>,
+    /// радуемся (конфетти) до этого момента
+    happy_until: Option<Instant>,
+}
+
 /// Готовый скин после «плотной обрезки» и уменьшения с усреднением площади — собирается один раз, а не каждый кадр.
 struct SkinCache {
-    /// (ptr px, w, h, len px) исходной картинки — пересобираем при смене скина
+    /// (ptr Arc<Img> скина, w, h, len px) — пересобираем при смене скина
     key: (usize, i32, i32, usize),
-    /// плотно обрезанный скин, уменьшенный с усреднением площади до нужного размера
     img: gfx::Img,
-    /// цвет рукава слева/справа и тон лица (из самого скина) — для рисованных рук
-    sleeve_l: (f32, f32, f32),
-    sleeve_r: (f32, f32, f32),
-    hand: (f32, f32, f32),
 }
 
 impl SkinCache {
     /// Пересобрать, если скин сменился (или размер). `dw`,`dh` — размер на экране.
-    fn get<'a>(cache: &'a mut Option<SkinCache>, skin: &gfx::Img, bbox: (i32, i32, i32, i32), dw: i32, dh: i32) -> &'a SkinCache {
+    fn get<'a>(cache: &'a mut Option<SkinCache>, skin: &gfx::Img, skin_key: (usize, i32, i32, usize), dw: i32, dh: i32, bbox: (i32, i32, i32, i32)) -> &'a SkinCache {
         let (bx, by, bw, bh) = bbox;
-        let key = (skin.px.as_ptr() as usize, skin.w, skin.h, skin.px.len());
-        let fresh = cache.as_ref().map(|c| c.key == key && c.img.w == dw && c.img.h == dh).unwrap_or(false);
+        let fresh = cache.as_ref().map(|c| c.key == skin_key && c.img.w == dw && c.img.h == dh).unwrap_or(false);
         if !fresh {
             // плотно обрезаем и уменьшаем с усреднением площади — края получаются ровные, без «лесенки»
             let mut crop = gfx::Img { w: bw, h: bh, px: Vec::with_capacity((bw * bh) as usize) };
@@ -54,57 +78,21 @@ impl SkinCache {
                 let src_y = (by + y) as usize * skin.w as usize + bx as usize;
                 crop.px.extend_from_slice(&skin.px[src_y..src_y + bw as usize]);
             }
-            let img = crop.fit(dw, dh);
-            // рукава: усреднение по бокам торса (чуть ниже плеч), руки: тон головы в центре
-            let sample = |fx: f32, fy: f32, rad: i32| -> (f32, f32, f32, f32) {
-                let cx = (img.w as f32 * fx).round() as i32;
-                let cy = (img.h as f32 * fy).round() as i32;
-                let (mut r, mut g, mut b, mut a, mut n) = (0f32, 0f32, 0f32, 0f32, 0f32);
-                for yy in (cy - rad)..=(cy + rad) {
-                    for xx in (cx - rad)..=(cx + rad) {
-                        if xx < 0 || yy < 0 || xx >= img.w || yy >= img.h {
-                            continue;
-                        }
-                        let p = img.px[(yy * img.w + xx) as usize];
-                        let al = (p >> 24) as f32;
-                        if al <= 10.0 {
-                            continue;
-                        }
-                        r += (p & 0xFF) as f32 * al;
-                        g += ((p >> 8) & 0xFF) as f32 * al;
-                        b += ((p >> 16) & 0xFF) as f32 * al;
-                        a += al;
-                        n += 1.0;
-                    }
-                }
-                if a > 0.0 {
-                    (r / a, g / a, b / a, 1.0)
-                } else {
-                    (120.0, 130.0, 190.0, 0.0) // прозрачно — возьмём запасной цвет
-                }
-            };
-            let sl = sample(0.06, 0.44, 3);
-            let sr = sample(0.94, 0.44, 3);
-            let hd = sample(0.5, 0.12, 4);
-            *cache = Some(SkinCache {
-                key,
-                img,
-                sleeve_l: (sl.0, sl.1, sl.2),
-                sleeve_r: (sr.0, sr.1, sr.2),
-                hand: (hd.0, hd.1, hd.2),
-            });
+            let disp = crop.fit(dw, dh);
+            *cache = Some(SkinCache { key: skin_key, img: disp });
         }
         cache.as_ref().unwrap()
     }
 }
 
-/// Помощник в углу экрана. `want` — показывать ли; размер 0–2 (С/М/Б); угол 0–3 (↗ ↖ ↘ ↙).
-pub struct Assistant {
+/// Всё, что живёт в отдельном потоке помощника: окно, кадровый буфер, GDI-текст.
+/// Основной поток с этим не делит ни ничего, кроме снимка `Shared` — поэтому игра
+/// и тяжёлые таймеры основной очереди сообщений не «замораживают» анимацию.
+struct Core {
     hwnd: HWND,
     shown: bool,
     t0: Instant,
     last: Instant,
-    happy_until: Option<Instant>,
     prev_mood: Option<Mood>,
     burst_at: Option<Instant>,
     /// DIB-секция пересоздаётся только при смене размера (раньше — каждый кадр, отсюда «мигание»)
@@ -124,8 +112,6 @@ pub struct Assistant {
     prev_busy: bool,
     /// непрозрачность окна 40..=255 (настройка «Прозрачность»)
     alpha8: u8,
-    /// руки: анимируем отдельно от тела
-    arms_on: bool,
     /// облачко с мыслями
     bubble_on: bool,
     /// искры, ноты, конфетти (если выключить — меньше движения)
@@ -147,6 +133,17 @@ pub struct Assistant {
     text_old: HGDIOBJ,
     text_bits: *mut core::ffi::c_void,
     text_dim: (i32, i32),
+}
+
+/// Ручка помощника для основного окна: мгновенная запись «что показать», никакого рендера на UI-потоке.
+/// Рендер и само окно — в отдельном потоке (см. thread_entry).
+pub struct Assistant {
+    shared: Arc<Mutex<Shared>>,
+    hwnd: Arc<AtomicIsize>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// идентичность текущего скина — чтобы не класть новый Arc при каждом вызове
+    skin_key: Option<(usize, i32, i32, usize)>,
 }
 
 /// Одна надпись поверх кадра. x/y/w/h в логических пикселях кадра, цвет — COLORREF (BGR).
@@ -335,7 +332,7 @@ struct Pose {
 fn pose(mood: Mood, t: f32) -> Pose {
     match mood {
         Mood::Idle => Pose {
-            bob: (t * 1.7).sin() * 2.6,
+            bob: (t * 1.7).sin() * 3.6 + (t * 0.6 + 1.3).sin() * 1.2,
             l_elbow: (22.0 + (t * 0.9).sin() * 0.9, 68.0),
             l_hand: (19.0 + (t * 0.9 + 1.1).sin() * 1.6, 84.0),
             r_elbow: (66.0 + (t * 0.9 + 2.6).sin() * 0.9, 68.0),
@@ -409,7 +406,7 @@ fn wink(t: f32) -> (f32, f32) {
     }
 }
 
-impl Drop for Assistant {
+impl Drop for Core {
     fn drop(&mut self) {
         unsafe {
             for (_, _, f) in std::mem::take(&mut self.fonts) {
@@ -436,36 +433,92 @@ impl Drop for Assistant {
 }
 
 impl Assistant {
+    /// Создать поток помощника и дождаться создания окна (но не дольше ~1.5 с — и так справится).
     pub unsafe fn new(hinst: windows_sys::Win32::Foundation::HINSTANCE) -> Assistant {
-        let cls = gfx::wide("AutoClickerAssistant");
-        let mut wc: WNDCLASSEXW = std::mem::zeroed();
-        wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
-        wc.lpfnWndProc = Some(proc);
-        wc.hInstance = hinst;
-        wc.lpszClassName = cls.as_ptr();
-        RegisterClassExW(&wc);
-        let title = gfx::wide("Помощник автокликера");
-        let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            cls.as_ptr(),
-            title.as_ptr(),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            null_mut(),
-            null_mut(),
-            hinst,
-            null_mut(),
-        );
-        let t0 = Instant::now();
-        Assistant {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let hwnd = Arc::new(AtomicIsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared2 = shared.clone();
+        let hwnd2 = hwnd.clone();
+        let stop2 = stop.clone();
+        let hinst_i = hinst as isize;
+        let thread = std::thread::Builder::new()
+            .name("assistant".into())
+            .spawn(move || unsafe { thread_entry(hinst_i, shared2, hwnd2, stop2) })
+            .ok();
+        for _ in 0..150 {
+            if hwnd.load(Relaxed) != 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Assistant { shared, hwnd, stop, thread, skin_key: None }
+    }
+
+    /// Записать снимок «что показывать». Рендером и окном занимается отдельный поток —
+    /// основное окно больше никогда не ждёт покадровую работу помощника.
+    pub fn set_state(&mut self, want: bool, fps: Option<u32>, fps_hot: bool, busy: bool, size: u8, corner: u8, scale: f32, skin: Option<&gfx::Img>, alpha: u8, bubble: bool, fx: bool) {
+        let key = skin.map(|i| (i.px.as_ptr() as usize, i.w, i.h, i.px.len()));
+        if let Ok(mut g) = self.shared.lock() {
+            g.want = want;
+            g.fps = fps;
+            g.fps_hot = fps_hot;
+            g.busy = busy;
+            g.size = size;
+            g.corner = corner;
+            g.scale = scale;
+            g.alpha = alpha;
+            g.bubble = bubble;
+            g.fx = fx;
+            if key != self.skin_key {
+                g.skin = skin.map(|i| Arc::new(i.clone()));
+                self.skin_key = key;
+            }
+        }
+    }
+
+    /// Порадоваться (конфетти) 4.5 с.
+    pub fn poke_happy(&self) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.happy_until = Some(Instant::now() + Duration::from_secs_f32(4.5));
+        }
+    }
+
+    /// Показать облачко с репликой на ~6 секунд (событие / ответ ИИ / убийство в ленте).
+    pub fn set_line(&self, s: &str) {
+        // одна строка: переносы схлопываем, иначе DT_SINGLELINE обрежет странно
+        let s: Vec<&str> = s.split_whitespace().collect();
+        let s = s.join(" ");
+        if s.is_empty() {
+            return;
+        }
+        let cut = s.chars().take(46).collect::<String>();
+        let cut = if s.chars().count() > 46 { format!("{cut}…") } else { cut };
+        if let Ok(mut g) = self.shared.lock() {
+            if g.lines.len() >= 4 {
+                g.lines.remove(0);
+            }
+            g.lines.push(cut);
+        }
+    }
+
+    pub fn keep_on_top(&self) {
+        let h = self.hwnd.load(Relaxed);
+        if h != 0 {
+            unsafe {
+                SetWindowPos(h as HWND, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+}
+
+impl Core {
+    fn new(t0: Instant, hwnd: HWND) -> Core {
+        Core {
             hwnd,
             shown: false,
             t0,
             last: t0,
-            happy_until: None,
             prev_mood: None,
             burst_at: None,
             dib_dc: null_mut(),
@@ -480,7 +533,6 @@ impl Assistant {
             think_since: None,
             prev_busy: false,
             alpha8: 255,
-            arms_on: true,
             bubble_on: true,
             fx_on: true,
             frame: Vec::new(),
@@ -497,64 +549,52 @@ impl Assistant {
         }
     }
 
-    pub fn poke_happy(&mut self) {
-        self.happy_until = Some(Instant::now() + std::time::Duration::from_secs_f32(4.5));
-    }
-
-    /// Показать облачко с репликой на ~5 секунд (события: записал, ответил ИИ, зашёл в игру…).
-    pub fn set_line(&mut self, s: &str) {
-        // одна строка: переносы схлопываем, иначе DT_SINGLELINE обрежет странно
-        let s: Vec<&str> = s.split_whitespace().collect();
-        let s = s.join(" ");
-        if s.is_empty() {
-            return;
-        }
-        let cut = s.chars().take(46).collect::<String>();
-        let cut = if s.chars().count() > 46 { format!("{cut}…") } else { cut };
-        self.line = Some((cut, Instant::now() + std::time::Duration::from_secs(6)));
-    }
-
-    /// `want` — показывать ли; `size` 0–2; `corner` 0–3 (↗ ↖ ↘ ↙). `skin` — полный скин игрока из Roblox (420×420).
-    /// `alpha` — непрозрачность 40..=255; `arms`/`bubble`/`fx` — руки отдельно, облачко с мыслями, искры/ноты/конфетти.
-    pub unsafe fn update(&mut self, want: bool, fps: Option<u32>, fps_hot: bool, busy: bool, size: u8, corner: u8, scale: f32, skin: Option<&gfx::Img>, alpha: u8, arms: bool, bubble: bool, fx: bool) {
+    /// Один тик анимации: читает свежий снимок и перерисовывается при смене состояния/времени (~60 FPS).
+    /// Вызывается только из потока помощника.
+    fn render_tick(&mut self, s: Shared) {
         if self.hwnd.is_null() {
             return;
         }
-        if !want {
+        if !s.want {
             if self.shown {
-                ShowWindow(self.hwnd, SW_HIDE);
+                unsafe {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                }
                 self.shown = false;
             }
             return;
         }
         let now = Instant::now();
-        if now.duration_since(self.last).as_millis() < 30 {
-            return; // ~30 кадров в секунду: плавно, и на игру почти не грузит
+        if now.duration_since(self.last).as_millis() < 14 {
+            return; // ~60 кадров в секунду: плавно, и на игру почти не грузит
         }
         self.last = now;
-        self.alpha8 = alpha.clamp(40, 255);
-        self.arms_on = arms;
-        self.bubble_on = bubble;
-        self.fx_on = fx;
+        self.alpha8 = s.alpha.clamp(40, 255);
+        self.bubble_on = s.bubble;
+        self.fx_on = s.fx;
         // ИИ начал думать — запоминаем момент, чтобы показать «Думаю… Ns»
-        if busy {
+        if s.busy {
             if !self.prev_busy {
                 self.think_since = Some(now);
             }
         } else {
             self.think_since = None;
         }
-        self.prev_busy = busy;
+        self.prev_busy = s.busy;
         // строчка в облачке, если она уже протухла — чистим
         if self.line.as_ref().is_some_and(|(_, until)| now >= *until) {
             self.line = None;
         }
+        // фразы из очереди — показываем последнюю (событие/ответ ИИ/убийство)
+        for phrase in s.lines {
+            self.line = Some((phrase, now + Duration::from_secs(6)));
+        }
         let t = now.duration_since(self.t0).as_secs_f32();
-        let mood = if self.happy_until.is_some_and(|u| now < u) {
+        let mood = if s.happy_until.is_some_and(|u| now < u) {
             Mood::Celeb
-        } else if busy {
+        } else if s.busy {
             Mood::Think
-        } else if fps_hot {
+        } else if s.fps_hot {
             Mood::Worry
         } else {
             let cyc = t % 47.0;
@@ -571,11 +611,11 @@ impl Assistant {
             self.burst_at = Some(now);
         }
         let burst = self.burst_at.map(|b| (now - b).as_secs_f32()).filter(|&s| s < 1.15);
-        let k_mul = [1.15f32, 1.6, 2.15][size.min(2) as usize];
-        let (w, h) = self.render(t, mood, fps, k_mul, burst, skin, now);
+        let k_mul = [1.15f32, 1.6, 2.15][s.size.min(2) as usize];
+        let (w, h) = self.render(t, mood, s.fps, k_mul, burst, s.skin.as_deref(), now);
         let mr = monitor_rect();
-        let m = (14.0 * scale).round() as i32;
-        let (x, y) = match corner.min(3) {
+        let m = (14.0 * s.scale).round() as i32;
+        let (x, y) = match s.corner.min(3) {
             0 => (mr.right - w - m, mr.top + m),
             1 => (mr.left + m, mr.top + m),
             2 => (mr.right - w - m, mr.bottom - h - m),
@@ -583,14 +623,10 @@ impl Assistant {
         };
         self.push(x, y, w, h);
         if !self.shown {
-            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            unsafe {
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
             self.shown = true;
-        }
-    }
-
-    pub unsafe fn keep_on_top(&self) {
-        if self.shown {
-            SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 
@@ -824,13 +860,13 @@ impl Assistant {
             let dw = ((bw as f32 * sc).round() as i32).max(1);
             let dh = ((bh as f32 * sc).round() as i32).max(1);
             // уменьшаем один раз (с усреднением площади) и запоминаем — не каждый кадр заново
-            let cache = SkinCache::get(&mut self.cache, skin_img, (bx, by, bw, bh), dw, dh);
+            let key = (skin_img.px.as_ptr() as usize, skin_img.w, skin_img.h, skin_img.px.len());
+            let cache = SkinCache::get(&mut self.cache, skin_img, key, dw, dh, (bx, by, bw, bh));
             let dw = cache.img.w;
             let dh = cache.img.h;
             let flip = (mood == Mood::Dance || mood == Mood::Wave) && (t * 1.9).sin() < 0.0;
-            let sway = if mood == Mood::Dance { (t * 4.2).sin() * 5.5 * k } else { 0.0 };
-            // дыхание: лёгкое покачивание корпуса, даже в спокойном состоянии — живое, а не «плоская картинка»
-            let breathe = (t * 1.55).sin() * 0.012;
+            // живое покачивание: танец — широкое, спокойное состояние — мягкий дрейф по горизонтали
+            let sway = if mood == Mood::Dance { (t * 4.2).sin() * 5.5 * k } else { (t * 0.55).sin() * 2.3 * k };
             let hop = if mood == Mood::Celeb { (t * 6.1).sin().abs() * -4.5 * k } else { 0.0 };
             // субпиксельные координаты: плавное непрерывное движение без «ступенек»
             let dx_f = (w - dw) as f32 / 2.0 + sway;
@@ -846,7 +882,6 @@ impl Assistant {
             let sfy = dy_f - ddy as f32;
             let wx = sfx.clamp(0.0, 1.0);
             let wy = sfy.clamp(0.0, 1.0);
-            let smooth = wx > 0.02 || wy > 0.02;
             for y in 0..dh {
                 let row = (y * dw) as usize;
                 let row_next = if y + 1 < dh { row + dw as usize } else { row };
@@ -857,14 +892,6 @@ impl Assistant {
                         lx = dw - 1 - x;
                     }
                     let src = cache.img.px[row + lx as usize];
-                    if !smooth {
-                        let a = src >> 24;
-                        if a <= 6 {
-                            continue;
-                        }
-                        put(&mut px, w, x + ddx, dst_y, a as f32 / 255.0, (src & 0xFF) as f32, ((src >> 8) & 0xFF) as f32, ((src >> 16) & 0xFF) as f32);
-                        continue;
-                    }
                     let nx = (lx as i32 + if flip { -1 } else { 1 }).clamp(0, dw - 1) as usize;
                     let s00 = src;
                     let s01 = cache.img.px[row + nx];
@@ -890,56 +917,6 @@ impl Assistant {
                         continue;
                     }
                     put(&mut px, w, x + ddx, dst_y, acc_a.min(1.0), acc_r / acc_a.max(1e-6), acc_g / acc_a.max(1e-6), acc_b / acc_a.max(1e-6));
-                }
-            }
-            // ---------- руки ОТДЕЛЬНОЙ анимацией (как у живого персонажа), в цветах скина ----------
-            if self.arms_on {
-                let f = dh as f32 / 134.0; // масштаб «дизайнерских» 100×134 под реальную высоту скина
-                // плечи держим у краёв торса скина, дальше — как в общей позе (та же анимация, что у блочного)
-                let mx = |x: f32| dx_f + dw as f32 * (x / 100.0);
-                let my = |y: f32| dy_f + dh as f32 * (y / 134.0);
-                let sh_l = (mx(26.0), my(58.0));
-                let sh_r = (mx(62.0), my(58.0));
-                let le = (mx(p.l_elbow.0), my(p.l_elbow.1));
-                let lh = (mx(p.l_hand.0), my(p.l_hand.1));
-                let re = (mx(p.r_elbow.0), my(p.r_elbow.1));
-                let rh = (mx(p.r_hand.0), my(p.r_hand.1));
-                let _ = breathe;
-                let dk = |c: (f32, f32, f32), f: f32| (c.0 * f, c.1 * f, c.2 * f);
-                for (sh, el, ha, sleeve) in [(sh_l, le, lh, cache.sleeve_l), (sh_r, re, rh, cache.sleeve_r)] {
-                    let dark = dk(sleeve, 0.78);
-                    fill_shape(
-                        &mut px, w,
-                        0, 0, w - 1, h - 1,
-                        |x, y| sd_capsule(x, y, sh.0, sh.1, el.0, el.1, 5.0 * f).min(sd_capsule(x, y, el.0, el.1, ha.0, ha.1, 4.3 * f)),
-                        sleeve,
-                        1.0,
-                    );
-                    fill_shape(
-                        &mut px, w,
-                        0, 0, w - 1, h - 1,
-                        |x, y| sd_capsule(x, y, el.0, el.1, ha.0, ha.1, 4.3 * f) + 2.0 * f,
-                        dark,
-                        0.4,
-                    );
-                }
-                // кисти — поверх всего
-                for ha in [lh, rh] {
-                    fill_shape(
-                        &mut px, w,
-                        0, 0, w - 1, h - 1,
-                        |x, y| sd_circle(x, y, ha.0, ha.1, 4.4 * f),
-                        cache.hand,
-                        1.0,
-                    );
-                    stroke_shape(
-                        &mut px, w,
-                        0, 0, w - 1, h - 1,
-                        |x, y| sd_circle(x, y, ha.0, ha.1, 4.4 * f),
-                        dk(cache.hand, 0.72),
-                        1.15 * f,
-                        0.8,
-                    );
                 }
             }
             fx_cx = w as f32 / 2.0 + sway;
@@ -1397,6 +1374,81 @@ impl Assistant {
         }
         (w, h)
     }
+}
+
+impl Drop for Assistant {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(j) = self.thread.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// Поток помощника: своё окно + свои кадры на ~60 FPS.
+/// timeBeginPeriod(1) — чтобы sleep был точным, а не «15.6 мс по умолчанию».
+unsafe fn thread_entry(hinst_i: isize, shared: Arc<Mutex<Shared>>, hwnd: Arc<AtomicIsize>, stop: Arc<AtomicBool>) {
+    let _ = timeBeginPeriod(1);
+    let hinst = hinst_i as windows_sys::Win32::Foundation::HINSTANCE;
+    // класс регистрируем здесь же; повторная регистрация не опасна (та же оконная процедура)
+    let cls = gfx::wide("AutoClickerAssistant");
+    let mut wc: WNDCLASSEXW = std::mem::zeroed();
+    wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+    wc.lpfnWndProc = Some(proc);
+    wc.hInstance = hinst;
+    wc.lpszClassName = cls.as_ptr();
+    RegisterClassExW(&wc);
+    let title = gfx::wide("Помощник автокликера");
+    let wnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        cls.as_ptr(),
+        title.as_ptr(),
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        null_mut(),
+        null_mut(),
+        hinst,
+        null_mut(),
+    );
+    if wnd.is_null() {
+        // без окна — тихо выходим, основное приложение работает дальше
+        let _ = timeEndPeriod(1);
+        return;
+    }
+    hwnd.store(wnd as isize, Relaxed);
+    let t0 = Instant::now();
+    let mut core = Core::new(t0, wnd);
+    'main: loop {
+        // забираем сообщения своего окна, иначе очередь забьётся и WM_NCHITTEST не обработается
+        let mut msg: MSG = std::mem::zeroed();
+        loop {
+            let got = PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE);
+            if got == 0 {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                break 'main;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if stop.load(Relaxed) {
+            break;
+        }
+        let snap = shared.lock().ok().map(|g| g.clone());
+        if let Some(s) = snap {
+            core.render_tick(s);
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    drop(core);
+    unsafe {
+        DestroyWindow(wnd);
+    }
+    let _ = timeEndPeriod(1);
 }
 
 /// Плотная граница непрозрачной части картинки (скин Roblox может лежать на прозрачном холсте с полями).
