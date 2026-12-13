@@ -13,11 +13,19 @@ use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, INVALID_HAN
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Power::{PowerGetActiveScheme, PowerSetActiveScheme};
+use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetPriorityClass, OpenProcess, SetPriorityClass, TerminateProcess, WaitForSingleObject,
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
+use windows_sys::Win32::System::Threading::{
+    ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_INFORMATION,
+    PROCESS_SET_QUOTA,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -117,6 +125,10 @@ pub struct Boost {
     power_prev: Option<GUID>,
     pub power_failed: bool,
     own_raised: bool,
+    /// pid игры и её прежний приоритет у видеокарты
+    gpu_prev: Option<(u32, i32)>,
+    /// кому уже освободили память
+    trimmed: Vec<u32>,
 }
 
 pub struct Want {
@@ -150,8 +162,89 @@ pub fn processes() -> Vec<(u32, String)> {
     v
 }
 
+type KmtSet = unsafe extern "system" fn(HANDLE, i32) -> i32;
+type KmtGet = unsafe extern "system" fn(HANDLE, *mut i32) -> i32;
+
+/// Приоритет игры у ВИДЕОКАРТЫ (как приоритет процессора, только для GPU): когда видеокарту делят
+/// браузер с видео, Discord, запись — кадры игры идут первыми. Вернуть прежний (None — не дала).
+fn set_gpu_class(pid: u32, class: i32) -> Option<i32> {
+    unsafe {
+        let gdi = GetModuleHandleW(wide("gdi32.dll").as_ptr());
+        if gdi.is_null() {
+            return None;
+        }
+        let set = GetProcAddress(gdi, b"D3DKMTSetProcessSchedulingPriorityClass\0".as_ptr())?;
+        let get = GetProcAddress(gdi, b"D3DKMTGetProcessSchedulingPriorityClass\0".as_ptr())?;
+        let set: KmtSet = std::mem::transmute(set);
+        let get: KmtGet = std::mem::transmute(get);
+        let h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut prev = 2i32; // NORMAL
+        let _ = get(h, &mut prev);
+        let ok = set(h, class) >= 0;
+        CloseHandle(h);
+        ok.then_some(prev)
+    }
+}
+
+/// Не давать Windows «экономить» на игре (EcoQoS / Power Throttling): на ноутбуках и Windows 11
+/// процесс иногда переводится на медленные ядра и низкие частоты. `on=false` — решает снова Windows.
+fn set_no_throttle(pid: u32, on: bool) {
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        if h.is_null() {
+            return;
+        }
+        let st = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+            StateMask: 0,
+        };
+        SetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            &st as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+        CloseHandle(h);
+    }
+}
+
+/// Свободной памяти меньше трети?
+pub fn ram_tight() -> bool {
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        GlobalMemoryStatusEx(&mut m) != 0 && m.ullTotalPhys > 0 && m.ullAvailPhys * 3 < m.ullTotalPhys
+    }
+}
+
+/// Выгрузить из оперативной памяти то, что фоновая программа сейчас не использует (как делает сама
+/// Windows, когда памяти мало, — только сразу). Игре достаётся больше памяти — меньше подлагиваний.
+pub fn trim_memory(pid: u32) {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, 0, pid);
+        if !h.is_null() {
+            K32EmptyWorkingSet(h);
+            CloseHandle(h);
+        }
+    }
+}
+
+/// Просадка FPS: выгрузить неиспользуемую память у тяжёлых фоновых программ (браузеры, лаунчеры)
+/// сразу, не дожидаясь нехватки. Игру и системные процессы не трогаем.
+pub fn trim_background(game_pid: u32) {
+    for (pid, exe) in processes() {
+        if pid != game_pid && HEAVY.contains(&exe.as_str()) {
+            trim_memory(pid);
+        }
+    }
+}
+
 /// Поменять класс приоритета; вернуть прежний (None — Windows не дала).
-fn set_class(pid: u32, class: u32, only_if: Option<u32>) -> Option<u32> {
+pub fn set_class(pid: u32, class: u32, only_if: Option<u32>) -> Option<u32> {
     unsafe {
         let h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
@@ -180,6 +273,9 @@ impl Boost {
                 if let Some(prev) = set_class(pid, HIGH_PRIORITY_CLASS, None) {
                     self.game = Some((pid, prev));
                 }
+                // видеокарта — тоже игре в первую очередь, и без «экономии» на ней
+                self.gpu_prev = set_gpu_class(pid, 4).map(|p| (pid, p));
+                set_no_throttle(pid, true);
             }
         }
         // свой процесс чуть выше обычного: перехват мыши не должен ждать игру → мышь не лагает
@@ -197,6 +293,8 @@ impl Boost {
             let procs = processes();
             // закрытые процессы забываем
             self.lowered.retain(|pid, _| procs.iter().any(|(p, _)| p == pid));
+            self.trimmed.retain(|pid| procs.iter().any(|(p, _)| p == pid));
+            let tight = ram_tight();
             for (pid, exe) in &procs {
                 if !HEAVY.contains(&exe.as_str()) {
                     continue;
@@ -208,6 +306,11 @@ impl Boost {
                     }
                 }
                 if self.lowered.contains_key(pid) {
+                    // памяти мало — освобождаем то, что браузер/лаунчер держит без дела (раз на процесс)
+                    if tight && !self.trimmed.contains(pid) {
+                        trim_memory(*pid);
+                        self.trimmed.push(*pid);
+                    }
                     let nice = exe.trim_end_matches(".exe").to_string();
                     if !names.contains(&nice) {
                         names.push(nice);
@@ -260,6 +363,10 @@ impl Boost {
     fn restore_game(&mut self) {
         if let Some((pid, prev)) = self.game.take() {
             set_class(pid, prev, Some(HIGH_PRIORITY_CLASS));
+            set_no_throttle(pid, false);
+        }
+        if let Some((pid, prev)) = self.gpu_prev.take() {
+            set_gpu_class(pid, prev);
         }
     }
     fn restore_background(&mut self) {
@@ -388,6 +495,18 @@ pub fn roblox_launches() -> Vec<(String, Option<u64>, Option<String>)> {
         }
         v.push((name, place, job));
     }
+    v
+}
+
+/// Откуда запущен Roblox (полный путь к exe) — для отчёта.
+pub fn roblox_exe_paths() -> Vec<std::path::PathBuf> {
+    let mut v: Vec<std::path::PathBuf> = processes()
+        .into_iter()
+        .filter(|(_, n)| ROBLOX_EXES.contains(&n.as_str()))
+        .filter_map(|(pid, _)| crate::game::exe_path_of(pid))
+        .collect();
+    v.sort();
+    v.dedup();
     v
 }
 
@@ -675,4 +794,313 @@ pub fn kick_redraw(h: HWND) {
                 | windows_sys::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
         );
     }
+}
+
+// ---------------- когда запущен Roblox (чтобы понять, видит ли он новые файлы) ----------------
+
+/// Время запуска самого старого открытого Roblox (None — Roblox не запущен).
+/// Roblox читает текстуры и звуки один раз при старте — всё, что записано позже, он увидит
+/// только после перезапуска.
+pub fn roblox_started() -> Option<std::time::SystemTime> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let mut best: Option<std::time::SystemTime> = None;
+    for (pid, name) in processes() {
+        if !ROBLOX_EXES.contains(&name.as_str()) {
+            continue;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                continue;
+            }
+            let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+            if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
+                let v = ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64;
+                if v > 116_444_736_000_000_000 {
+                    let t = std::time::UNIX_EPOCH + Duration::from_nanos((v - 116_444_736_000_000_000) * 100);
+                    if best.map_or(true, |b| t < b) {
+                        best = Some(t);
+                    }
+                }
+            }
+            CloseHandle(h);
+        }
+    }
+    best
+}
+
+// ---------------- доп. настройки Windows для игр (всё в реестре текущего пользователя) ----------------
+
+const DX_GLOBAL: &str = "DirectXUserGlobalSettings";
+const SWAP_KEY: &str = "SwapEffectUpgradeEnable";
+
+/// «Оптимизация оконных игр» (Windows 11: Параметры → Дисплей → Графика → Доп. параметры).
+/// Меньше задержка и выше FPS в оконном/безрамочном режиме. Возвращает, как было ("-" — не задано).
+pub fn win_opt_on() -> String {
+    let cur = reg_get_sz(GPU_KEY, DX_GLOBAL);
+    let mut parts: Vec<String> = cur
+        .as_deref()
+        .unwrap_or("")
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.starts_with(SWAP_KEY))
+        .collect();
+    parts.push(format!("{SWAP_KEY}=1"));
+    let val = parts.join(";") + ";";
+    reg_set_sz(GPU_KEY, DX_GLOBAL, &val);
+    cur.unwrap_or_else(|| "-".into())
+}
+
+pub fn win_opt_restore(prev: &str) {
+    if prev.is_empty() {
+        return;
+    }
+    if prev == "-" {
+        reg_delete(GPU_KEY, DX_GLOBAL);
+    } else {
+        reg_set_sz(GPU_KEY, DX_GLOBAL, prev);
+    }
+}
+
+pub fn win_opt_is_on() -> bool {
+    reg_get_sz(GPU_KEY, DX_GLOBAL).map_or(false, |v| v.contains(&format!("{SWAP_KEY}=1")))
+}
+
+const LAYERS: &str = "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers";
+const FSO: &str = "DISABLEDXMAXIMIZEDWINDOWEDMODE";
+
+/// «Отключить оптимизацию во весь экран» для Roblox (как галочка в Свойствах exe → Совместимость).
+/// Вместе с «Настоящим полным экраном» даёт честный полноэкранный режим. Возвращает, сколько exe.
+pub fn set_fso_off(on: bool, exes: &[PathBuf]) -> usize {
+    let mut n = 0;
+    for exe in exes {
+        let name = exe.to_string_lossy().to_string();
+        let cur = reg_get_sz(LAYERS, &name);
+        let has = cur.as_deref().map_or(false, |c| c.split_whitespace().any(|t| t == FSO));
+        if on {
+            if has {
+                n += 1;
+                continue;
+            }
+            let val = match cur.as_deref().map(str::trim) {
+                Some(c) if !c.is_empty() => {
+                    if c.starts_with('~') {
+                        format!("{c} {FSO}")
+                    } else {
+                        format!("~ {c} {FSO}")
+                    }
+                }
+                _ => format!("~ {FSO}"),
+            };
+            if reg_set_sz(LAYERS, &name, &val) {
+                n += 1;
+            }
+        } else if has {
+            let rest: Vec<&str> = cur.as_deref().unwrap_or("").split_whitespace().filter(|t| *t != FSO).collect();
+            if rest.iter().all(|t| *t == "~") {
+                reg_delete(LAYERS, &name);
+            } else {
+                reg_set_sz(LAYERS, &name, &rest.join(" "));
+            }
+        }
+    }
+    n
+}
+
+/// «Повышенная точность указателя» Windows выключена — мышь без ускорения, прицел точнее.
+/// Возвращает, как было: "порог1,порог2,ускорение".
+pub fn mouse_precise_on() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    let mut cur = [6i32, 10, 1];
+    unsafe {
+        if SystemParametersInfoW(3 /* SPI_GETMOUSE */, 0, cur.as_mut_ptr() as _, 0) == 0 {
+            return String::new();
+        }
+        let mut off = [0i32, 0, 0];
+        SystemParametersInfoW(4 /* SPI_SETMOUSE */, 0, off.as_mut_ptr() as _, 3 /* в профиль + всем окнам */);
+    }
+    format!("{},{},{}", cur[0], cur[1], cur[2])
+}
+
+pub fn mouse_restore(prev: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    let v: Vec<i32> = prev.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    if v.len() != 3 {
+        return;
+    }
+    let mut m = [v[0], v[1], v[2]];
+    unsafe {
+        SystemParametersInfoW(4, 0, m.as_mut_ptr() as _, 3);
+    }
+}
+
+pub fn mouse_accel_on() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    let mut cur = [0i32; 3];
+    unsafe { SystemParametersInfoW(3, 0, cur.as_mut_ptr() as _, 0) != 0 && cur[2] != 0 }
+}
+
+// ---------------- залипание клавиш и анимации окон (настройки Windows текущего пользователя) ----------------
+
+#[repr(C)]
+struct AccFlags {
+    cb: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct FilterKeys {
+    cb: u32,
+    flags: u32,
+    wait: u32,
+    delay: u32,
+    repeat: u32,
+    bounce: u32,
+}
+
+/// «горячая клавиша» специальных возможностей (Shift ×5, долгий правый Shift, долгий NumLock)
+const HOTKEY_ACTIVE: u32 = 0x4;
+
+/// Shift ×5, долгий правый Shift и NumLock больше не открывают окно «Залипание / Фильтрация клавиш»
+/// посреди игры (сами функции, если включены, не трогаем). Возвращает, как было: "s,f,t" ("" — не вышло).
+pub fn sticky_off() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    unsafe {
+        let mut s = AccFlags { cb: 8, flags: 0 };
+        let mut t = AccFlags { cb: 8, flags: 0 };
+        let mut f = FilterKeys { cb: 24, flags: 0, wait: 0, delay: 0, repeat: 0, bounce: 0 };
+        if SystemParametersInfoW(0x3A /* SPI_GETSTICKYKEYS */, 8, &mut s as *mut AccFlags as _, 0) == 0 {
+            return String::new();
+        }
+        SystemParametersInfoW(0x32 /* SPI_GETFILTERKEYS */, 24, &mut f as *mut FilterKeys as _, 0);
+        SystemParametersInfoW(0x34 /* SPI_GETTOGGLEKEYS */, 8, &mut t as *mut AccFlags as _, 0);
+        let prev = format!("{},{},{}", s.flags, f.flags, t.flags);
+        s.flags &= !HOTKEY_ACTIVE;
+        f.flags &= !HOTKEY_ACTIVE;
+        t.flags &= !HOTKEY_ACTIVE;
+        SystemParametersInfoW(0x3B /* SPI_SETSTICKYKEYS */, 8, &mut s as *mut AccFlags as _, 3);
+        SystemParametersInfoW(0x33 /* SPI_SETFILTERKEYS */, 24, &mut f as *mut FilterKeys as _, 3);
+        SystemParametersInfoW(0x35 /* SPI_SETTOGGLEKEYS */, 8, &mut t as *mut AccFlags as _, 3);
+        prev
+    }
+}
+
+pub fn sticky_restore(prev: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    let v: Vec<u32> = prev.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    if v.len() != 3 {
+        return;
+    }
+    unsafe {
+        let mut s = AccFlags { cb: 8, flags: 0 };
+        let mut t = AccFlags { cb: 8, flags: 0 };
+        let mut f = FilterKeys { cb: 24, flags: 0, wait: 0, delay: 0, repeat: 0, bounce: 0 };
+        SystemParametersInfoW(0x3A, 8, &mut s as *mut AccFlags as _, 0);
+        SystemParametersInfoW(0x32, 24, &mut f as *mut FilterKeys as _, 0);
+        SystemParametersInfoW(0x34, 8, &mut t as *mut AccFlags as _, 0);
+        // возвращаем только «горячую клавишу» — остальное могли поменять уже после нас
+        s.flags = (s.flags & !HOTKEY_ACTIVE) | (v[0] & HOTKEY_ACTIVE);
+        f.flags = (f.flags & !HOTKEY_ACTIVE) | (v[1] & HOTKEY_ACTIVE);
+        t.flags = (t.flags & !HOTKEY_ACTIVE) | (v[2] & HOTKEY_ACTIVE);
+        SystemParametersInfoW(0x3B, 8, &mut s as *mut AccFlags as _, 3);
+        SystemParametersInfoW(0x33, 24, &mut f as *mut FilterKeys as _, 3);
+        SystemParametersInfoW(0x35, 8, &mut t as *mut AccFlags as _, 3);
+    }
+}
+
+/// Окно «Залипание клавиш» по Shift ×5 сейчас выключено.
+pub fn sticky_is_off() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    let mut s = AccFlags { cb: 8, flags: 0 };
+    unsafe { SystemParametersInfoW(0x3A, 8, &mut s as *mut AccFlags as _, 0) != 0 && s.flags & HOTKEY_ACTIVE == 0 }
+}
+
+/// «Без анимаций и прозрачности окон Windows»: сворачивание/Alt+Tab сразу + DWM без прозрачности.
+/// Прозрачность — «Параметры → Персонализация → Цвета → Эффекты»; слегка разгружает слабые видеокарты.
+/// Возвращает, как было: "мин,клиент;прозрачность" ("-" — ключа не было; "" — не вышло).
+const TP_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+pub fn anim_off() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    unsafe {
+        let mut a = [8u32, 0]; // ANIMATIONINFO { cbSize, iMinAnimate }
+        if SystemParametersInfoW(0x48 /* SPI_GETANIMATION */, 8, a.as_mut_ptr() as _, 0) == 0 {
+            return String::new();
+        }
+        let mut ca: i32 = 1;
+        SystemParametersInfoW(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, &mut ca as *mut i32 as _, 0);
+        let tp = reg_get_dword(TP_KEY, "EnableTransparency").map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+        reg_set_dword(TP_KEY, "EnableTransparency", 0);
+        let prev = format!("{},{};{}", a[1], ca, tp);
+        let mut off = [8u32, 0];
+        SystemParametersInfoW(0x49 /* SPI_SETANIMATION */, 8, off.as_mut_ptr() as _, 3);
+        SystemParametersInfoW(0x1043 /* SPI_SETCLIENTAREAANIMATION */, 0, null_mut(), 3);
+        prev
+    }
+}
+
+pub fn anim_restore(prev: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    // старый формат "мин,клиент" — только анимации; новый "мин,клиент;прозрачность"
+    let (anim, tp) = match prev.split_once(';') {
+        Some((a, b)) => (a, Some(b)),
+        None => (prev, None),
+    };
+    let v: Vec<u32> = anim.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    if v.len() == 2 {
+        unsafe {
+            let mut a = [8u32, v[0]];
+            SystemParametersInfoW(0x49, 8, a.as_mut_ptr() as _, 3);
+            SystemParametersInfoW(0x1043, 0, v[1] as usize as *mut core::ffi::c_void, 3);
+        }
+    }
+    if let Some(tp) = tp {
+        match tp.trim() {
+            "-" => reg_delete(TP_KEY, "EnableTransparency"),
+            v => {
+                if let Ok(n) = v.parse::<u32>() {
+                    reg_set_dword(TP_KEY, "EnableTransparency", n);
+                }
+            }
+        }
+    }
+}
+
+// ---------------- ClearType: чёткость текста на мониторе ----------------
+
+/// Включён ли ClearType (тип сглаживания шрифтов 2, FE_FONTSMOOTHINGCLEARTYPE).
+pub fn cleartype() -> Option<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    const SPI_GETFONTSMOOTHINGTYPE: u32 = 0x200A;
+    let mut t: u32 = 0;
+    let ok = unsafe { SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE, 0, &mut t as *mut u32 as _, 0) };
+    if ok == 0 {
+        None
+    } else {
+        Some(t == 2)
+    }
+}
+
+/// Переключить ClearType. `on` — субпиксельное сглаживание (как в «Параметрах → Персонализация → Шрифты»).
+/// Возвращает текст ошибки, если Windows не дала поменять.
+pub fn set_cleartype(on: bool) -> Result<(), String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    const SPI_SETFONTSMOOTHING: u32 = 0x006B;
+    const SPI_SETFONTSMOOTHINGTYPE: u32 = 0x200B;
+    const FE_FONTSMOOTHINGSTANDARD: u32 = 1;
+    const FE_FONTSMOOTHINGCLEARTYPE: u32 = 2;
+    unsafe {
+        // сглаживание вообще должно быть включено — иначе тип не применяется
+        if SystemParametersInfoW(SPI_SETFONTSMOOTHING, 1, std::ptr::null_mut(), 3 /* UPDATEINIFILE | SENDWININICHANGE */) == 0 {
+            return Err("Windows не дала включить сглаживание шрифтов".into());
+        }
+        let t = if on { FE_FONTSMOOTHINGCLEARTYPE } else { FE_FONTSMOOTHINGSTANDARD };
+        if SystemParametersInfoW(SPI_SETFONTSMOOTHINGTYPE, 0, t as *mut u32 as _, 3) == 0 {
+            return Err("Windows не дала переключить тип сглаживания шрифтов".into());
+        }
+    }
+    Ok(())
 }
