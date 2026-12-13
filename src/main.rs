@@ -7947,11 +7947,13 @@ impl App {
 
     /// Спрятать на время захвата всё, что не должно попасть в кадр: свои оверлеи и интерфейс Roblox (Shift+F6).
     /// Игра захватывается через WGC — отдельные окна поверх неё в кадр не попадают; прячем на всякий случай и чтобы не мешали играть.
-    unsafe fn hide_for_capture(&mut self, game: isize) {
+    fn hide_for_capture(&mut self, game: isize) {
         let already = CAPTURE_HIDE.swap(true, Relaxed);
-        self.refresh_indicator();
-        self.update_xhair();
-        self.hud.update(self.scale);
+        unsafe {
+            self.refresh_indicator();
+            self.update_xhair();
+            self.hud.update(self.scale);
+        }
         weapons::CAPTURE_HIDE.store(true, Relaxed);
         if already && self.cap_hud != 0 {
             return; // интерфейс игры уже спрятан (снимаем кадр во время записи)
@@ -7959,27 +7961,33 @@ impl App {
         self.cap_hud = 0;
         if self.game.is_roblox() && self.hide_hud() && game != 0 {
             clicker::hotkey_mute(true); // свой F6 на время глушим, чтобы не переключить кликер
-            hud_toggle_game(game);
+            unsafe {
+                hud_toggle_game(game);
+            }
             clicker::hotkey_mute(false);
             self.cap_hud = game;
         }
     }
 
     /// Вернуть после захвата всё обратно (если запись ещё идёт — ждём её конца).
-    unsafe fn show_after_capture(&mut self) {
+    fn show_after_capture(&mut self) {
         if rec::recording() || rec::finishing() {
             return;
         }
         CAPTURE_HIDE.store(false, Relaxed);
         weapons::CAPTURE_HIDE.store(false, Relaxed);
-        self.refresh_indicator();
-        self.update_xhair();
-        self.hud.update(self.scale);
+        unsafe {
+            self.refresh_indicator();
+            self.update_xhair();
+            self.hud.update(self.scale);
+        }
         let game = self.cap_hud;
         self.cap_hud = 0;
         if game != 0 {
             clicker::hotkey_mute(true);
-            hud_toggle_game(game);
+            unsafe {
+                hud_toggle_game(game);
+            }
             clicker::hotkey_mute(false);
         }
     }
