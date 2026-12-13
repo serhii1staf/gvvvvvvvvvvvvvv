@@ -49,6 +49,8 @@ pub struct Opts {
     pub quality: u8,
     /// писать звук компьютера
     pub audio: bool,
+    /// смешивать в запись голос с микрофона (ты + игра)
+    pub mic: bool,
 }
 
 /// Событие для окна программы.
@@ -644,9 +646,10 @@ fn begin(hwnd: isize, opts: Opts) -> Result<Session, String> {
     let ep = enc_params(hwnd, &opts);
     let path = new_path("Roblox", "mp4")?;
     let make = |audio: bool| new_encoder(ep, audio, &path);
-    let (enc, audio) = match make(opts.audio) {
-        Ok(e) => (e, opts.audio),
-        Err(_) if opts.audio => (make(false).map_err(|e| format!("Видеокодировщик Windows не запустился: {e}"))?, false),
+    let want_audio = opts.audio || opts.mic;
+    let (enc, audio) = match make(want_audio) {
+        Ok(e) => (e, want_audio),
+        Err(_) if want_audio => (make(false).map_err(|e| format!("Видеокодировщик Windows не запустился: {e}"))?, false),
         Err(e) => {
             let _ = std::fs::remove_file(&path);
             return Err(format!("Видеокодировщик Windows не запустился: {e}"));
@@ -673,7 +676,7 @@ fn begin(hwnd: isize, opts: Opts) -> Result<Session, String> {
     };
     let audio_th = audio.then(|| {
         let s = sh.clone();
-        std::thread::spawn(move || audio_loop(&s))
+        std::thread::spawn(move || audio_loop(s))
     });
     Ok(Session { control: Some(control), sh, path, started: Instant::now(), audio: audio_th })
 }
@@ -776,6 +779,25 @@ pub fn screenshot(hwnd: isize, opts: Opts) -> Result<(), String> {
     Ok(())
 }
 
+/// Буфер микрофона (48 кГц стерео 16 бит) — наполняется потоком захвата, домешивается к звуку компьютера.
+static MIC: Mutex<Vec<i16>> = Mutex::new(Vec::new());
+
+/// Домешать накопленный голос в выходной звук (перед отправкой кодировщику). Если микрофона нет или он молчит — тишина, звук не портится.
+fn mix_mic(out: &mut Vec<i16>) {
+    let Ok(mut m) = MIC.lock() else { return };
+    let n = m.len().min(out.len());
+    if n > 0 {
+        for (o, s) in out.iter_mut().zip(m.drain(..n)) {
+            *o = (*o as i32 + s as i32).clamp(-32768, 32767) as i16;
+        }
+    }
+    // лишнее (микрофон быстрее компьютера) отбрасываем, иначе звук «убежит вперёд»
+    if m.len() > 240_000 {
+        let extra = m.len() - 240_000;
+        m.drain(..extra);
+    }
+}
+
 // ---------------- звук (то, что слышно в колонках) ----------------
 
 /// 48 кГц, стерео, 16 бит — как ждёт кодировщик (AAC).
@@ -805,7 +827,7 @@ fn pad_silence(t0: Instant, sent: u64, out: &mut Vec<i16>) {
     }
 }
 
-fn audio_loop(sh: &Shared) {
+fn audio_loop(sh: Arc<Shared>) {
     // звук начинаем вместе с первым кадром видео — иначе он обгонит картинку
     while sh.frames.load(Relaxed) == 0 && !sh.stop_audio.load(Relaxed) {
         std::thread::sleep(Duration::from_millis(5));
@@ -813,14 +835,32 @@ fn audio_loop(sh: &Shared) {
     let t0 = Instant::now();
     let mut sent = 0u64;
     let mut out: Vec<i16> = Vec::with_capacity(48_000);
-    let r = unsafe { loopback(sh, t0, &mut sent, &mut out) };
-    if r.is_err() {
-        // звук не взяли — пишем тишину, чтобы видео не встало
-        while !sh.stop_audio.load(Relaxed) {
-            std::thread::sleep(Duration::from_millis(20));
-            pad_silence(t0, sent, &mut out);
-            send_audio(sh, &mut out, &mut sent);
+    if sh.opts.mic {
+        if let Ok(mut m) = MIC.lock() {
+            m.clear();
         }
+        let s = sh.clone();
+        std::thread::spawn(move || unsafe { mic_loop(s) });
+    }
+    if sh.opts.audio {
+        let r = unsafe { loopback(&sh, t0, &mut sent, &mut out) };
+        if r.is_err() {
+            // звук не взяли — пишем тишину (+голос), чтобы видео не встало
+            while !sh.stop_audio.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+                pad_silence(t0, sent, &mut out);
+                mix_mic(&mut out);
+                send_audio(&sh, &mut out, &mut sent);
+            }
+        }
+        return;
+    }
+    // только микрофон: звук компьютера не пишем, голос — пишем
+    while !sh.stop_audio.load(Relaxed) {
+        std::thread::sleep(Duration::from_millis(20));
+        pad_silence(t0, sent, &mut out);
+        mix_mic(&mut out);
+        send_audio(&sh, &mut out, &mut sent);
     }
 }
 
@@ -904,10 +944,142 @@ unsafe fn loopback(sh: &Shared, t0: Instant, sent: &mut u64, out: &mut Vec<i16>)
             cap.ReleaseBuffer(frames)?;
         }
         pad_silence(t0, *sent, out);
+        mix_mic(out);
         send_audio(sh, out, sent);
     }
     let _ = client.Stop();
     Ok(())
+}
+
+/// Голос с микрофона: пишется теми же правилами, что и звук компьютера (48 кГц стерео 16 бит, моно продублирован).
+unsafe fn mic_loop(sh: Arc<Shared>) {
+    use windows::Win32::Media::Audio::{
+        eCapture, eCommunications, eConsole, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED};
+
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let en: IMMDeviceEnumerator = match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+        Ok(e) => e,
+        Err(_) => {
+            crate::trace("rec: микрофон — не создалась фабрика устройств");
+            return;
+        }
+    };
+    // сначала «связь» (как для голосового чата), иначе — обычное устройство записи
+    let dev = en
+        .GetDefaultAudioEndpoint(eCapture, eCommunications)
+        .or_else(|_| en.GetDefaultAudioEndpoint(eCapture, eConsole));
+    let Ok(dev) = dev else {
+        crate::trace("rec: микрофон не найден — пишем только звук компьютера");
+        return;
+    };
+    let client: IAudioClient = match dev.Activate(CLSCTX_ALL, None) {
+        Ok(c) => c,
+        Err(_) => {
+            crate::trace("rec: микрофон не активировался");
+            return;
+        }
+    };
+    let Ok(pwfx) = client.GetMixFormat() else {
+        crate::trace("rec: микрофон — не узнался его формат");
+        return;
+    };
+    let wf = *pwfx;
+    let ch = { wf.nChannels } as usize;
+    let rate = { wf.nSamplesPerSec } as f64;
+    let bits = { wf.wBitsPerSample };
+    let tag = { wf.wFormatTag };
+    let sub = if tag == 0xFFFE { std::ptr::read_unaligned((pwfx as *const u8).add(24) as *const u32) } else { 0 };
+    let is_float = tag == 3 || (tag == 0xFFFE && sub == 3);
+    let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS(0), 2_000_000, 0, pwfx, None);
+    CoTaskMemFree(Some(pwfx as *const c_void));
+    if let Err(e) = init {
+        crate::trace(&format!("rec: микрофон не открылся: {e}"));
+        return;
+    }
+    if ch == 0 || rate < 8000.0 || !(is_float && bits == 32 || !is_float && (bits == 16 || bits == 32 || bits == 24)) {
+        crate::trace("rec: микрофон — непривычный формат, пишем только звук компьютера");
+        return;
+    }
+    let cap: IAudioCaptureClient = match client.GetService() {
+        Ok(c) => c,
+        Err(_) => {
+            crate::trace("rec: микрофон — не получился захват");
+            return;
+        }
+    };
+    if client.Start().is_err() {
+        crate::trace("rec: микрофон не запустился");
+        return;
+    }
+
+    let step = rate / OUT_RATE;
+    let mut pos = 0.0f64;
+    let mut last = [0.0f32; 2];
+    let bpf = ch * (bits as usize / 8);
+    let read = |data: *const u8, i: usize, c: usize| -> f32 {
+        let p = data.add(i * bpf + c * (bits as usize / 8));
+        if is_float {
+            std::ptr::read_unaligned(p as *const f32)
+        } else if bits == 16 {
+            std::ptr::read_unaligned(p as *const i16) as f32 / 32768.0
+        } else if bits == 24 {
+            let v = (*p as i32) | ((*p.add(1) as i32) << 8) | ((*p.add(2) as i8 as i32) << 16);
+            v as f32 / 8_388_608.0
+        } else {
+            std::ptr::read_unaligned(p as *const i32) as f32 / 2_147_483_648.0
+        }
+    };
+    let to16 = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+    let mut stash: Vec<i16> = Vec::with_capacity(96_000);
+    while !sh.stop_audio.load(Relaxed) {
+        std::thread::sleep(Duration::from_millis(10));
+        loop {
+            let Ok(n) = cap.GetNextPacketSize() else { break };
+            if n == 0 {
+                break;
+            }
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            if cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() {
+                break;
+            }
+            let silent = flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null();
+            for i in 0..frames as usize {
+                let cur = if silent {
+                    [0.0, 0.0]
+                } else if ch == 1 {
+                    let v = read(data, i, 0);
+                    [v, v]
+                } else {
+                    [read(data, i, 0), read(data, i, 1)]
+                };
+                while pos < 1.0 {
+                    let t = pos as f32;
+                    stash.push(to16(last[0] + (cur[0] - last[0]) * t));
+                    stash.push(to16(last[1] + (cur[1] - last[1]) * t));
+                    pos += step;
+                }
+                pos -= 1.0;
+                last = cur;
+            }
+            let _ = cap.ReleaseBuffer(frames);
+        }
+        if !stash.is_empty() {
+            if let Ok(mut m) = MIC.lock() {
+                m.extend_from_slice(&stash);
+                if m.len() > 240_000 {
+                    let extra = m.len() - 240_000;
+                    m.drain(..extra);
+                }
+            }
+            stash.clear();
+        }
+    }
+    let _ = client.Stop();
 }
 
 /// Список записей и скриншотов в папке (новые сверху).
@@ -1088,9 +1260,10 @@ fn replay_begin(hwnd: isize, opts: Opts) -> Result<Replay, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("нет временной папки: {e}"))?;
     let ep = enc_params(hwnd, &opts);
     let first = dir.join("seg-0.mp4");
-    let (enc, audio) = match new_encoder(ep, opts.audio, &first) {
-        Ok(e) => (e, opts.audio),
-        Err(_) if opts.audio => (new_encoder(ep, false, &first).map_err(|e| format!("видеокодировщик: {e}"))?, false),
+    let want_audio = opts.audio || opts.mic;
+    let (enc, audio) = match new_encoder(ep, want_audio, &first) {
+        Ok(e) => (e, want_audio),
+        Err(_) if want_audio => (new_encoder(ep, false, &first).map_err(|e| format!("видеокодировщик: {e}"))?, false),
         Err(e) => return Err(format!("видеокодировщик: {e}")),
     };
     let sh = Arc::new(Shared {
@@ -1114,7 +1287,7 @@ fn replay_begin(hwnd: isize, opts: Opts) -> Result<Replay, String> {
     };
     let audio_th = audio.then(|| {
         let s = sh.clone();
-        std::thread::spawn(move || audio_loop(&s))
+        std::thread::spawn(move || audio_loop(s))
     });
     let stop = Arc::new(AtomicBool::new(false));
     let rot = {

@@ -262,6 +262,8 @@ const ASST_EN: u32 = 980; // «Помощник в углу игры» — вк�
 const ASST_SZ0: u32 = 981; // 981..983 — размер С/М/Б
 const ASST_COR0: u32 = 984; // 984..987 — угол (↗ ↖ ↘ ↙)
 const ASST_HIDE: u32 = 988; // прятать помощника при записи и скриншоте
+const ASST_SKIN: u32 = 989; // показывать свой скин из Roblox (один в один)
+const REC_MIC: u32 = 990; // писать голос с микрофона (ты + игра)
 const GFXALL: u32 = 989; // развернуть/свернуть все галочки «Графики»
 const GFXSMART: u32 = 990; // переход на «Умный подбор» из свёрнутых галочек
 /// «✨ ИИ-монтаж» в списке записей и в редакторе
@@ -284,6 +286,7 @@ const TIMER_FADE: usize = 4;
 const TIMER_SCALE: usize = 7;
 const TIMER_PGF: usize = 8;
 const TIMER_SPACE: usize = 9;
+const TIMER_ASST: usize = 10;
 const SPLASH_MS: f32 = 800.0;
 const FADE_MS: f32 = 360.0;
 /// горячие клавиши записи (RegisterHotKey)
@@ -343,9 +346,9 @@ const TAB_AI: u8 = 7;
 /// запись игры, скриншоты, редактор
 const TAB_REC: u8 = 8;
 /// страница профиля, игры и сервера Roblox (открывается из карточки слева)
-const TAB_RBX: u8 = 13;
+const TAB_RBX: u8 = 15;
 /// страница «Настройки» (из шапки)
-const TAB_SET: u8 = 12;
+const TAB_SET: u8 = 14;
 /// «Место на диске»: очистка мусора и перенос папок на другой диск
 const TAB_DISK: u8 = 9;
 /// id кнопки этой вкладки (1..=9 — первые девять; 10 занят чипами интервала)
@@ -354,6 +357,7 @@ const TAB_DISK_ID: u32 = 459;
 const TAB_WPN: u8 = 10;
 /// вирусы и майнеры, удаление программ
 const TAB_SEC: u8 = 11;
+const TAB_ASST: u8 = 12;
 /// вкладка «Место на диске»
 const DSK_CLEAN: u32 = 700;
 const DSK_CAT0: u32 = 701; // 701..=710 — пункты очистки
@@ -371,6 +375,7 @@ const REC_RESET: u32 = 745; // «Вернуть как было» — отмен
 /// новые вкладки (2.23) и шапка
 const TAB_WPN_ID: u32 = 750;
 const TAB_SEC_ID: u32 = 751;
+const TAB_ASST_ID: u32 = 752;
 /// штамп ВКЛ/ВЫКЛ в шапке — теперь это и кнопка (большой «ВКЛЮЧИТЬ» убран)
 const STAMP: u32 = 752;
 /// круглая кнопка «‹ / ›» — свернуть / развернуть боковую панель
@@ -403,8 +408,8 @@ const SEC_APP_END: u32 = 817;
 const SEC_ROWS: usize = 6;
 const APP_ROWS: usize = 8;
 /// имена разделов для ИИ ([[hide:fps]]) — по порядку вкладок 1..8
-const TAB_KEYS: [&str; 11] = ["zoom", "where", "gfx", "fps", "xhair", "smart", "ai", "rec", "disk", "weapons", "security"];
-const TAB_NAMES: [(&str, &str); 12] = [
+const TAB_KEYS: [&str; 12] = ["zoom", "where", "gfx", "fps", "xhair", "smart", "ai", "rec", "disk", "weapons", "security", "assistant"];
+const TAB_NAMES: [(&str, &str); 13] = [
     ("Кликер", "интервал, кнопка, режим"),
     ("Зум", "приближение на ПКМ"),
     ("Где", "только в игре, индикатор"),
@@ -417,6 +422,7 @@ const TAB_NAMES: [(&str, &str); 12] = [
     ("Место на диске", "очистка, перенос на D:"),
     ("Оружие", "колесо мыши, круг на экране"),
     ("Безопасность", "вирусы, майнеры, программы"),
+    ("Помощник", "живой помощник в углу игры"),
 ];
 const AI_QUESTIONS: [(&str, &str); 3] = [
     ("Проанализируй мой ПК", "Проанализируй мой компьютер и текущую нагрузку. Что мешает FPS и что включить?"),
@@ -762,6 +768,8 @@ struct App {
     /// готовые картинки: значки оружия и круг-превью (рисовать их дорого)
     wg_icons: RefCell<Vec<((u8, bool, i32), Img)>>,
     wg_prev: RefCell<Option<((u8, u8, [u8; 9], i32), Img)>>,
+    /// предпросмотр помощника: ключ — (w, h, len px) исходного скина
+    asst_prev: RefCell<Option<((i32, i32, usize), Img)>>,
     /// «Безопасность»: 0 — проверка, 1 — программы; находки, сообщения, список программ
     sec_view: u8,
     sec_threats: Vec<security::Threat>,
@@ -1178,6 +1186,7 @@ impl App {
             TAB_DISK => TAB_DISK_ID,
             TAB_WPN => TAB_WPN_ID,
             TAB_SEC => TAB_SEC_ID,
+            TAB_ASST => TAB_ASST_ID,
             _ => TAB0 + i as u32,
         }
     }
@@ -1302,7 +1311,7 @@ impl App {
         let mut v = Vec::new();
         for part in w.split([',', ';', ' ', '/']).filter(|x| !x.is_empty()) {
             let t = TAB_KEYS.iter().position(|k| *k == part).map(|i| i + 1).or_else(|| {
-                let pairs: [(&str, usize); 19] = [
+                let pairs: [(&str, usize); 22] = [
                     ("зум", 1),
                     ("где", 2),
                     ("граф", 3),
@@ -1322,6 +1331,9 @@ impl App {
                     ("безопас", 11),
                     ("вирус", 11),
                     ("майнер", 11),
+                    ("помощ", 12),
+                    ("ассист", 12),
+                    ("скин", 12),
                 ];
                 pairs.iter().find(|(k, _)| part.contains(k)).map(|(_, t)| *t)
             });
@@ -1854,22 +1866,26 @@ impl App {
     fn xcur_rect(&self) -> RECT {
         self.r(CX + 226, 384, self.cw() - 226, 38)
     }
-    /// «Помощник в углу игры» на вкладке «Прицел»: правая колонка под кнопкой про курсор
+    /// «Помощник» — своя вкладка: всё на виду, без «Прицела»
+    fn asst_en_rect(&self) -> RECT {
+        self.row(122, 22)
+    }
+    fn asst_skin_rect(&self) -> RECT {
+        self.row(150, 22)
+    }
     fn asst_size_rect(&self, i: usize) -> RECT {
-        let x0 = CX + 226;
-        let w = (self.cw() - 226 - 2 * 6) / 3;
-        self.r(x0 + i as i32 * (w + 6), 446, w, 30)
+        let w = (self.cw() - 2 * 8) / 3;
+        self.r(CX + i as i32 * (w + 8), 226, w, 34)
     }
     fn asst_corner_rect(&self, i: usize) -> RECT {
-        let x0 = CX + 226;
-        let w = (self.cw() - 226 - 3 * 6) / 4;
-        self.r(x0 + i as i32 * (w + 6), 482, w, 30)
-    }
-    fn asst_en_rect(&self) -> RECT {
-        self.row(518, 22)
+        let w = (self.cw() - 3 * 8) / 4;
+        self.r(CX + i as i32 * (w + 8), 292, w, 34)
     }
     fn asst_hide_rect(&self) -> RECT {
-        self.row(544, 22)
+        self.row(348, 22)
+    }
+    fn asst_prev_rect(&self) -> RECT {
+        self.r(CX, 420, self.cw(), 168)
     }
     /// кнопка «все галочки Графики» — справа в строке заголовка секции
     fn gfxall_rect(&self) -> RECT {
@@ -2108,11 +2124,12 @@ impl App {
                 v.push((REC_SET_BACK, self.ed_back_rect()));
                 v.push((REC_CUR, self.rec_chk_rect(0)));
                 v.push((REC_AUDIO, self.rec_chk_rect(1)));
-                v.push((REC_CROP, self.rec_chk_rect(2)));
-                v.push((REC_OVL, self.rec_chk_rect(3)));
-                v.push((REC_WM, self.rec_chk_rect(4)));
-                v.push((REC_HUD, self.rec_chk_rect(5)));
-                v.push((REC_XHIDE, self.rec_chk_rect(6)));
+                v.push((REC_MIC, self.rec_chk_rect(2)));
+                v.push((REC_CROP, self.rec_chk_rect(3)));
+                v.push((REC_OVL, self.rec_chk_rect(4)));
+                v.push((REC_WM, self.rec_chk_rect(5)));
+                v.push((REC_HUD, self.rec_chk_rect(6)));
+                v.push((REC_XHIDE, self.rec_chk_rect(7)));
                 for i in 0..2 {
                     v.push((REC_FPS0 + i as u32, self.rec_opt_rect(i)));
                 }
@@ -2162,6 +2179,17 @@ impl App {
                     v.push((REC_FOLDER, self.rec_folder_list_rect()));
                 }
             }
+            TAB_ASST => {
+                v.push((ASST_EN, self.asst_en_rect()));
+                v.push((ASST_SKIN, self.asst_skin_rect()));
+                for i in 0..3 {
+                    v.push((ASST_SZ0 + i as u32, self.asst_size_rect(i)));
+                }
+                for i in 0..4 {
+                    v.push((ASST_COR0 + i as u32, self.asst_corner_rect(i)));
+                }
+                v.push((ASST_HIDE, self.asst_hide_rect()));
+            }
             TAB_DISK => {
                 let ds = disk::drives().len().min(4);
                 for i in 0..ds {
@@ -2193,14 +2221,6 @@ impl App {
                 for i in 0..xhair::STYLE_NAMES.len() {
                     v.push((XSTYLE0 + i as u32, self.xstyle_rect(i)));
                 }
-                v.push((ASST_EN, self.asst_en_rect()));
-                for i in 0..3 {
-                    v.push((ASST_SZ0 + i as u32, self.asst_size_rect(i)));
-                }
-                for i in 0..4 {
-                    v.push((ASST_COR0 + i as u32, self.asst_corner_rect(i)));
-                }
-                v.push((ASST_HIDE, self.asst_hide_rect()));
                 if self.settings.xh.style != xhair::STYLE_IMAGE {
                     for i in 0..xhair::COLOR_NAMES.len() {
                         v.push((XCOLOR0 + i as u32, self.xcolor_rect(i)));
@@ -3379,6 +3399,12 @@ impl App {
                 self.save();
                 self.invalidate();
             }
+            ASST_SKIN => {
+                let on = self.settings.x("asst_skin") != "0"; // по умолчанию включён
+                self.settings.set_x("asst_skin", if on { "0" } else { "" });
+                self.save();
+                self.invalidate();
+            }
             ASST_SZ0..=983 => {
                 self.settings.set_x("asst_size", &(id - ASST_SZ0).to_string());
                 self.save();
@@ -3980,6 +4006,11 @@ impl App {
             REC_AUDIO => {
                 let on = self.settings.x("rec_audio") == "0";
                 self.settings.set_x("rec_audio", if on { "" } else { "0" });
+            }
+            REC_MIC => {
+                let on = self.settings.x("rec_mic") == "0";
+                self.settings.set_x("rec_mic", if on { "" } else { "0" });
+                self.save();
             }
             REC_FPS0..=406 => {
                 self.settings.set_x("rec_fps", if id == REC_FPS0 { "30" } else { "" });
@@ -5391,8 +5422,10 @@ impl App {
         let hot = self.fps_hot_until.is_some_and(|t| t > std::time::Instant::now());
         let size = self.settings.x("asst_size").parse::<u8>().unwrap_or(1).min(2);
         let corner = self.settings.x("asst_corner").parse::<u8>().unwrap_or(0).min(3);
+        let use_skin = self.settings.x("asst_skin") != "0"; // по умолчанию — свой скин
+        let skin = if use_skin { self.rbx.avatar_full.as_ref() } else { None };
         self.assistant
-            .update(want, fps, hot, ai::BUSY.load(Relaxed), size, corner, self.scale);
+            .update(want, fps, hot, ai::BUSY.load(Relaxed), size, corner, self.scale, skin);
     }
 
     // ---------- FPS: видеокарта ----------
@@ -7914,6 +7947,7 @@ impl App {
                 _ => 1,
             },
             audio: st.x("rec_audio") != "0",
+            mic: st.x("rec_mic") != "0",
         }
     }
     /// «Водяной знак игры» — включён по умолчанию
@@ -8807,6 +8841,7 @@ impl App {
         let chk = [
             (REC_CUR, "Без курсора мыши", o.hide_cursor),
             (REC_AUDIO, "Звук игры (что слышно в наушниках)", o.audio),
+            (REC_MIC, "Голос с микрофона (ты + игра)", o.mic),
             (REC_CROP, "Срезать верхнюю панель Roblox", o.crop_top),
             (REC_OVL, "Красная рамка и всплывающий скриншот", self.rec_ovl()),
             (REC_WM, "Водяной знак игры в записи", self.rec_wm()),
@@ -10624,6 +10659,60 @@ impl App {
         }
     }
 
+    /// Вкладка «Помощник»: живой помощник в углу игры — всё на виду, один экран, ничего не спрятано.
+    unsafe fn draw_assistant(&self, hdc: HDC) {
+        let f = &self.fonts;
+        self.label(hdc, "ПОМОЩНИК В УГЛУ ИГРЫ", 96);
+        let asst_on = self.settings.x("asst_off") != "1";
+        self.checkbox(hdc, ASST_EN, &self.asst_en_rect(), "Помощник на экране во время игры", asst_on);
+        let has_skin = self.rbx.avatar_full.is_some();
+        let use_skin = self.settings.x("asst_skin") != "0"; // по умолчанию включён
+        self.checkbox(hdc, ASST_SKIN, &self.asst_skin_rect(), if has_skin {
+            "Мой скин из Roblox — один в один (как мой персонаж в игре)"
+        } else {
+            "Мой скин из Roblox (подтянется после загрузки профиля)"
+        }, use_skin && has_skin);
+
+        self.label(hdc, "РАЗМЕР", 192);
+        let asst_sz = self.settings.x("asst_size").parse::<u8>().unwrap_or(1).min(2);
+        for (i, n) in ["Маленький", "Средний", "Большой"].iter().enumerate() {
+            self.option(hdc, ASST_SZ0 + i as u32, &self.asst_size_rect(i), n, asst_sz as usize == i, f.small);
+        }
+        self.label(hdc, "КУДА СТАВИТЬ", 262);
+        let asst_cn = self.settings.x("asst_corner").parse::<u8>().unwrap_or(0).min(3);
+        for (i, n) in ["↗ вверху справа", "↖ вверху слева", "↘ внизу справа", "↙ внизу слева"].iter().enumerate() {
+            self.option(hdc, ASST_COR0 + i as u32, &self.asst_corner_rect(i), n, asst_cn as usize == i, f.small);
+        }
+        let asst_hide = self.settings.x("asst_hide") != "0"; // по умолчанию прячем
+        self.checkbox(hdc, ASST_HIDE, &self.asst_hide_rect(), "Прятать при записи и скриншоте", asst_hide);
+
+        self.label(hdc, "КАК ОН ВЫГЛЯДИТ", 400);
+        let pr = self.asst_prev_rect();
+        card(hdc, &pr, CARD(), LINE(), 0);
+        // живой предпросмотр: исходник 420×420 уменьшаем один раз и запоминаем
+        let mut drew = false;
+        if let Some(src_img) = self.rbx.avatar_full.as_ref() {
+            let key = (src_img.w, src_img.h, src_img.px.len());
+            {
+                let mut slot = self.asst_prev.borrow_mut();
+                if slot.as_ref().map(|(k, _)| *k != key).unwrap_or(true) {
+                    *slot = Some((key, src_img.fit(152, 152)));
+                }
+            }
+            if let Some((_, img)) = self.asst_prev.borrow().as_ref() {
+                blit_rgba(hdc, pr.left + self.s(14), (pr.top + pr.bottom - img.h) / 2, img);
+                drew = true;
+            }
+        }
+        let tx = if drew { pr.left + self.s(178) } else { pr.left + self.s(14) };
+        let tw = pr.right - tx - self.s(10);
+        let tr = rect(tx, pr.top + self.s(10), tx + tw, pr.bottom - self.s(8));
+        let head = if drew { "Это ты — точь-в-точь как в игре." } else { "Скин подтянется после входа в Roblox." };
+        let body = "Помощник показывается только поверх игры, кликается насквозь и в игру ничего не встраивает — бана нет. Он живёт сам: прыгает на месте, машет, танцует, радуется после записи и скриншота, думает, пока ИИ соображает, волнуется при просадке FPS. Выключи галочку выше — и он исчезнет.";
+        text(hdc, head, &rect(tr.left, tr.top, tr.right, tr.top + self.s(22)), f.body_b, INK(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        text(hdc, body, &rect(tr.left, tr.top + self.s(26), tr.right, tr.bottom), f.small, INK2(), DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+
     unsafe fn draw_xhair(&self, hdc: HDC) {
         let f = &self.fonts;
         let x = &self.settings.xh;
@@ -10669,21 +10758,6 @@ impl App {
         card(hdc, &pr, if hov { SEL_HOVER() } else { SEL() }, SEL(), self.s(2));
         text(hdc, "Выбрать картинку…", &pr, f.body_b, SEL_TEXT(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-        // ---------- помощник в углу игры ----------
-        let asst_r = rect(self.s(CX + 226) + self.dx(), self.y(428), self.cr(), self.y(428) + self.s(14));
-        text(hdc, "ПОМОЩНИК В УГЛУ ИГРЫ", &asst_r, f.small, INK3(), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        let asst_sz = self.settings.x("asst_size").parse::<u8>().unwrap_or(1).min(2);
-        for (i, n) in ["Маленький", "Средний", "Большой"].iter().enumerate() {
-            self.option(hdc, ASST_SZ0 + i as u32, &self.asst_size_rect(i), n, asst_sz as usize == i, f.small);
-        }
-        let asst_cn = self.settings.x("asst_corner").parse::<u8>().unwrap_or(0).min(3);
-        for (i, n) in ["↗ вверху справа", "↖ вверху слева", "↘ внизу справа", "↙ внизу слева"].iter().enumerate() {
-            self.option(hdc, ASST_COR0 + i as u32, &self.asst_corner_rect(i), n, asst_cn as usize == i, f.small);
-        }
-        let asst_on = self.settings.x("asst_off") != "1";
-        self.checkbox(hdc, ASST_EN, &self.asst_en_rect(), "Помощник на экране во время игры", asst_on);
-        let asst_hide = self.settings.x("asst_hide") != "0";
-        self.checkbox(hdc, ASST_HIDE, &self.asst_hide_rect(), "Прятать при записи и скриншоте", asst_hide);
         // пример: «экран игры» с прицелом
         let vr = self.xprev_rect();
         let top = if dark() { rgb(52, 74, 96) } else { rgb(120, 168, 206) };
@@ -11145,6 +11219,7 @@ impl App {
             TAB_GFX => self.draw_gfx(hdc),
             TAB_BOOST => self.draw_boost(hdc),
             TAB_XHAIR => self.draw_xhair(hdc),
+            TAB_ASST => self.draw_assistant(hdc),
             TAB_SMART => self.draw_smart(hdc),
             TAB_AI => self.draw_ai(hdc),
             TAB_REC => self.draw_rec(hdc),
@@ -11685,6 +11760,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         a.invalidate();
                     }
                 }
+                TIMER_ASST => a.update_assistant(),
                 TIMER_UI => {
                     a.ticks = a.ticks.wrapping_add(1);
                     // живое веб-превью ответа ИИ (WebView2) — только в чистом полноэкранном режиме
@@ -11867,7 +11943,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                     a.update_xhair();
-                    a.update_assistant();
                     if a.ticks % 10 == 5 {
                         a.xhair.keep_on_top();
                         a.assistant.keep_on_top();
@@ -12492,6 +12567,7 @@ fn main() {
             hud: weapons::Hud::new(hinst),
             wg_icons: RefCell::new(Vec::new()),
             wg_prev: RefCell::new(None),
+            asst_prev: RefCell::new(None),
             sec_view: 0,
             sec_threats: Vec::new(),
             sec_scanning: false,
@@ -12560,6 +12636,7 @@ fn main() {
 
         SetTimer(hwnd, TIMER_UI, 100, None);
         SetTimer(hwnd, TIMER_SPACE, 50, None);
+        SetTimer(hwnd, TIMER_ASST, 33, None);
         // запись: события и горячие клавиши F7 (запись) / F8 (скриншот)
         rec::set_notify(hwnd as isize);
         clipedit::set_notify(hwnd as isize);
