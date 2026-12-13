@@ -44,6 +44,7 @@ mod zoom;
 mod ask;
 mod security;
 mod weapons;
+mod assistant;
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -256,6 +257,7 @@ const REC_OVL: u32 = 449;
 const REC_WM: u32 = 452; // «Водяной знак игры» в настройках записи
 /// «Скрывать интерфейс Roblox при записи» (Shift+F6) — настройка записи
 const REC_HUD: u32 = 749;
+const REC_XHIDE: u32 = 750; // «Прятать прицел при записи» в настройках записи
 /// «✨ ИИ-монтаж» в списке записей и в редакторе
 const REC_AIMT: u32 = 450;
 const ED_AIMT: u32 = 428;
@@ -689,6 +691,8 @@ struct App {
     icon_reqs: std::cell::RefCell<Vec<(i32, i32, &'static str, bool, i32)>>,
     /// картинки-превью из ответов ИИ: (url, x, y, w, h) — рисуются в draw_images
     chat_imgs: std::cell::RefCell<Vec<(String, i32, i32, i32, i32)>>,
+    /// живой помощник в правом верхнем углу (аватар Roblox)
+    assistant: assistant::Assistant,
     /// свой прицел поверх игры
     xhair: xhair::Crosshair,
     xh_img: Option<Img>,
@@ -2077,6 +2081,7 @@ impl App {
                 v.push((REC_OVL, self.rec_chk_rect(3)));
                 v.push((REC_WM, self.rec_chk_rect(4)));
                 v.push((REC_HUD, self.rec_chk_rect(5)));
+                v.push((REC_XHIDE, self.rec_chk_rect(6)));
                 for i in 0..2 {
                     v.push((REC_FPS0 + i as u32, self.rec_opt_rect(i)));
                 }
@@ -3967,6 +3972,10 @@ impl App {
                 let on = self.settings.x("rec_hud") == "0";
                 self.settings.set_x("rec_hud", if on { "" } else { "0" });
             }
+            REC_XHIDE => {
+                let on = self.settings.x("xh_hide_rec") == "0";
+                self.settings.set_x("xh_hide_rec", if on { "" } else { "0" });
+            }
             REC_WM | REC_WM_Q => {
                 let on = self.settings.x("wm") == "0";
                 self.settings.set_x("wm", if on { "" } else { "0" });
@@ -5286,10 +5295,23 @@ impl App {
         let target = filter::ONLY_TARGET.load(Relaxed)
             && !filter::target().is_empty()
             && matches!(filter::check(), filter::Why::Ok | filter::Why::Cursor);
-        let want = !self.tab_hidden(TAB_XHAIR as usize) && !CAPTURE_HIDE.load(Relaxed) && if ours { self.tab == TAB_XHAIR } else { self.game_foreground() || target };
+        let want = !self.tab_hidden(TAB_XHAIR as usize) && !(CAPTURE_HIDE.load(Relaxed) && self.hide_aim()) && if ours { self.tab == TAB_XHAIR } else { self.game_foreground() || target };
         let look = self.settings.xh.clone();
         let sc = self.scale;
         self.xhair.update(&look, sc, self.xh_img.as_ref(), want);
+    }
+
+    /// Живой помощник в углу экрана: виден, когда запущен Roblox (и не идёт запись).
+    unsafe fn update_assistant(&mut self) {
+        let want = self.game.is_roblox() && !CAPTURE_HIDE.load(Relaxed);
+        let fps = self
+            .fps_watch
+            .as_ref()
+            .map(|w| w.fps.round().max(0.0) as u32)
+            .filter(|&f| f > 0);
+        let hot = self.fps_hot_until.is_some_and(|t| t > std::time::Instant::now());
+        self.assistant
+            .update(want, self.avatar_px.as_ref(), ai::BUSY.load(Relaxed), hot, fps, self.scale);
     }
 
     // ---------- FPS: видеокарта ----------
@@ -5585,12 +5607,21 @@ impl App {
             self.rbx_status = format!("Не удалось записать {err} файл(а) — запусти автокликер от администратора.");
         } else if user {
             let def = self.settings.rbx == game::Rbx::default();
+            // честно: прочитать файлы обратно и посчитать, сколько наших настроек реально на месте
+            let (found, total) = game::verify(&self.settings.rbx, exe.as_deref());
+            let ver = if total > 0 && found < total {
+                format!(" Проверка чтением: {found}/{total} — часть файлов закреплена или старая версия (обнови Roblox).")
+            } else if total > 0 {
+                format!(" Проверка чтением: {found}/{total} на месте.")
+            } else {
+                String::new()
+            };
             self.rbx_status = if def {
                 format!("Всё как в самом Roblox ({ok} папк.). Перезапусти Roblox.")
             } else if self.game.is_roblox() {
-                "Сохранено. Перезапусти Roblox, чтобы применилось.".into()
+                format!("Сохранено. Перезапусти Roblox, чтобы применилось.{ver}")
             } else {
-                "Сохранено — применится при следующем запуске Roblox.".into()
+                format!("Сохранено — применится при следующем запуске Roblox.{ver}")
             };
         }
     }
@@ -5621,6 +5652,19 @@ impl App {
             }
             if became_roblox && self.settings.gpu_high {
                 self.apply_gpu();
+            }
+            if became_roblox && self.settings.ai_auto {
+                // «ИИ сам включает безопасное» — честно докладываем, что сделано
+                ai::push(
+                    ai::Role::Note,
+                    "Вижу Roblox — включил безопасное сам: твои настройки графики записаны в файлы настроек Roblox + высокий приоритет игре и видеокарте. Никаких читов: только файлы настроек и приоритеты Windows. Отключить — галочка «ИИ сам включает функции программы» внизу чата, вернуть всё как было — кнопка «↺ Вернуть всё как было».",
+                );
+                if !self.settings.fps_cap {
+                    ai::push(
+                        ai::Role::Note,
+                        "«FPS не вырос» чаще всего упирается в лимит 60 кадров: вкладка «FPS» → «Снять лимит 60 FPS» (применится после перезапуска Roblox).",
+                    );
+                }
             }
             if roblox_closed {
                 self.reapply_roblox_files();
@@ -7578,7 +7622,7 @@ impl App {
     // страница «Настройки записи»
     /// 0 — без курсора, 1 — звук, 2 — срезать панель, 3 — рамка и всплывашка
     fn rec_chk_rect(&self, i: usize) -> RECT {
-        self.cols(2, i % 2, 124 + (i / 2) as i32 * 30, 28)
+        self.cols(2, i % 2, 116 + (i / 2) as i32 * 26, 24)
     }
     /// 0–1 — кадры в секунду, 2–4 — качество
     fn rec_opt_rect(&self, i: usize) -> RECT {
@@ -7944,6 +7988,10 @@ impl App {
     fn hide_hud(&self) -> bool {
         self.settings.x("rec_hud") != "0"
     }
+    /// Прятать свой прицел на время записи и скриншота (отдельная галочка).
+    fn hide_aim(&self) -> bool {
+        self.settings.x("xh_hide_rec") != "0"
+    }
 
     /// Спрятать на время захвата всё, что не должно попасть в кадр: свои оверлеи и интерфейс Roblox (Shift+F6).
     /// Игра захватывается через WGC — отдельные окна поверх неё в кадр не попадают; прячем на всякий случай и чтобы не мешали играть.
@@ -8125,6 +8173,7 @@ impl App {
                     overlay::rec_stop();
                     self.show_after_capture();
                     self.rec_refresh(true);
+                    self.assistant.poke_happy();
                     let base = format!(
                         "✓ Запись сохранена ({}:{:02}): {}. Нажми на неё ниже — посмотреть и обрезать.",
                         secs / 60,
@@ -8143,6 +8192,7 @@ impl App {
                 }
                 rec::Event::Shot(p, img) => {
                     self.show_after_capture();
+                    self.assistant.poke_happy();
                     if self.rec_ovl() {
                         overlay::toast(&img, self.rec_win);
                     }
@@ -8160,6 +8210,7 @@ impl App {
                 }
                 rec::Event::Replay(p, secs) => {
                     self.rec_refresh(true);
+                    self.assistant.poke_happy();
                     overlay::note(rec::replay_window(), &format!("✓ Повтор сохранён — последние {secs} с"), 2.5);
                     format!(
                         "✓ Повтор сохранён (последние {secs} с): {}. «↗ Поделиться» — в YouTube, TikTok, Medal, Discord.",
@@ -8663,6 +8714,7 @@ impl App {
             (REC_OVL, "Красная рамка и всплывающий скриншот", self.rec_ovl()),
             (REC_WM, "Водяной знак игры в записи", self.rec_wm()),
             (REC_HUD, "Скрывать интерфейс Roblox при записи (Shift+F6)", self.hide_hud()),
+            (REC_XHIDE, "Прятать свой прицел при записи и скриншоте", self.hide_aim()),
         ];
         for (i, (id, t, on)) in chk.iter().enumerate() {
             self.checkbox(hdc, *id, &self.rec_chk_rect(i), t, *on);
@@ -11696,8 +11748,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                     a.update_xhair();
+                    a.update_assistant();
                     if a.ticks % 10 == 5 {
                         a.xhair.keep_on_top();
+                        a.assistant.keep_on_top();
                     }
                     // ПКМ зажата, а зум ещё не показан (например, окно игры активировалось этим же нажатием)
                     if SHARED.phys_rmb.load(Relaxed) && !a.zoom.active {
@@ -12290,6 +12344,7 @@ fn main() {
             glows: RefCell::new(Vec::new()),
             icon_reqs: std::cell::RefCell::new(Vec::new()),
             chat_imgs: std::cell::RefCell::new(Vec::new()),
+            assistant: assistant::Assistant::new(hinst),
             xhair: xhair::Crosshair::new(hinst),
             xh_img: None,
             gpu_n: 0,

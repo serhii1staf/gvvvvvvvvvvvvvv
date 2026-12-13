@@ -502,6 +502,34 @@ pub fn apply(r: &Rbx, running: Option<&Path>) -> (usize, usize) {
     (ok, err)
 }
 
+/// Прочитать файлы обратно и посчитать, сколько наших настроек реально на месте (честная проверка).
+/// Возвращает (найдено, всего) по самому плохому файлу.
+pub fn verify(r: &Rbx, running: Option<&Path>) -> (usize, usize) {
+    let want: Vec<(String, String)> = desired(r).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let total = want.len();
+    if total == 0 {
+        return (0, 0);
+    }
+    let mut worst = usize::MAX;
+    for f in targets(running) {
+        let map = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
+            .and_then(|v| v.as_object().cloned());
+        let mut cur = 0usize;
+        if let Some(m) = map {
+            for (k, v) in &want {
+                let hit = m.get(k).and_then(|x| x.as_str()).map(|x| x == v.as_str()).unwrap_or(false);
+                if hit {
+                    cur += 1;
+                }
+            }
+        }
+        worst = worst.min(cur);
+    }
+    if worst == usize::MAX { (0, total) } else { (worst, total) }
+}
+
 /// Что сейчас с настройками у ЗАПУЩЕННОГО Roblox — понятным языком.
 /// None — Roblox не запущен (тогда показываем результат последней записи).
 pub fn rbx_state(r: &Rbx, run: &Running) -> Option<(bool, String)> {
