@@ -955,7 +955,7 @@ unsafe fn loopback(sh: &Shared, t0: Instant, sent: &mut u64, out: &mut Vec<i16>)
 unsafe fn mic_loop(sh: Arc<Shared>) {
     use windows::Win32::Media::Audio::{
         eCapture, eCommunications, eConsole, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+        IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED};
 
@@ -993,7 +993,7 @@ unsafe fn mic_loop(sh: Arc<Shared>) {
     let tag = { wf.wFormatTag };
     let sub = if tag == 0xFFFE { std::ptr::read_unaligned((pwfx as *const u8).add(24) as *const u32) } else { 0 };
     let is_float = tag == 3 || (tag == 0xFFFE && sub == 3);
-    let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS(0), 2_000_000, 0, pwfx, None);
+    let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, pwfx, None);
     CoTaskMemFree(Some(pwfx as *const c_void));
     if let Err(e) = init {
         crate::trace(&format!("rec: микрофон не открылся: {e}"));
@@ -1554,7 +1554,7 @@ pub fn replay_poll() {
 
 /// Проверка в CI: держим `secs` секунд окна, ждём чуть больше, сохраняем, ждём файл.
 pub fn replay_self_test(hwnd: isize, secs: u32) -> String {
-    let opts = Opts { hide_cursor: true, crop_top: false, fps: 60, quality: 1, audio: true };
+    let opts = Opts { hide_cursor: true, crop_top: false, fps: 60, quality: 1, audio: true, mic: false };
     if let Err(e) = replay_start(hwnd, opts, secs) {
         return format!("ERR start {e}");
     }
