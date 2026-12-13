@@ -15,7 +15,13 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow, PrintWindow};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow};
+
+// в windows-sys 0.59 этой функции нет (есть только флаг PW_RENDERFULLCONTENT) — объявляем сами, как делает генератор bindings
+#[link(name = "user32")]
+extern "system" {
+    fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> i32;
+}
 
 use crate::ai;
 

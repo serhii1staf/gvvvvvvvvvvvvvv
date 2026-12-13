@@ -768,7 +768,7 @@ impl Assistant {
         self.frame.resize((w * h) as usize, 0);
         self.frame_w = w;
         self.frame_h = h;
-        let px = &mut self.frame;
+        let mut px = &mut self.frame;
         self.text_cmds.clear();
         let p = pose(mood, t);
         // никакого округления до целых пикселей: субпиксельный боб + AA — движение непрерывное, а не «в 2 FPS»

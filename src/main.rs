@@ -1945,7 +1945,7 @@ impl App {
         self.asst_rc(516, 32)
     }
     /// «Помощник»: «шапка» раздела в колонке (волосяная линия не заезжает на соседнюю колонку)
-    fn label2(&self, hdc: HDC, txt: &str, x: i32, y: i32, w: i32) {
+    unsafe fn label2(&self, hdc: HDC, txt: &str, x: i32, y: i32, w: i32) {
         let r = self.r(x, y, w, 16);
         let o = self.s(1).max(1);
         let halo = if dark() { rgb(44, 33, 26) } else { rgb(251, 246, 237) };
