@@ -502,9 +502,9 @@ impl Assistant {
         );
         // голова
         let hy = 31.0 * k + bob; // центр головы
-        let head = |x: f32, y: f32| sd_roundrect(x, y, 44.0 * k, hy, 18.5 * k, 16.5 * k, 8.5 * k);
-        fill_shape(&mut px, w, 0, 0, w - 1, h - 1, head, SKIN, 1.0);
-        stroke_shape(&mut px, w, 0, 0, w - 1, h - 1, head, SKIN_D, 1.6 * k, 0.85);
+        let head_sd = |x: f32, y: f32| sd_roundrect(x, y, 44.0 * k, hy, 18.5 * k, 16.5 * k, 8.5 * k);
+        fill_shape(&mut px, w, 0, 0, w - 1, h - 1, head_sd, SKIN, 1.0);
+        stroke_shape(&mut px, w, 0, 0, w - 1, h - 1, head_sd, SKIN_D, 1.6 * k, 0.85);
         // лицо: headshot-аватар, вписанный в голову (с морганием — сжатие по вертикали)
         let inner_w = 30.0 * k;
         let inner_h = 26.0 * k;
