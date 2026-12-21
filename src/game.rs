@@ -380,6 +380,10 @@ fn targets(running: Option<&Path>) -> Vec<PathBuf> {
         }
     }
     let mut out: Vec<PathBuf> = Vec::new();
+    // Roblox из Microsoft Store / приложения Xbox (GDK): X:\XboxGames\Roblox\Content
+    for d in xbox_dirs() {
+        out.push(d.join("ClientSettings").join("ClientAppSettings.json"));
+    }
     for root in version_roots {
         let Ok(rd) = std::fs::read_dir(&root) else { continue };
         for e in rd.flatten() {
@@ -408,6 +412,18 @@ fn targets(running: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
+/// Папки Roblox из Microsoft Store / Xbox (GDK) на всех дисках: X:\XboxGames\Roblox\Content.
+pub fn xbox_dirs() -> Vec<PathBuf> {
+    (b'C'..=b'Z')
+        .map(|d| PathBuf::from(format!("{}:\\XboxGames\\Roblox\\Content", d as char)))
+        .filter(|p| p.join("RobloxPlayerBeta.exe").is_file())
+        .collect()
+}
+
+pub fn is_xbox(p: &Path) -> bool {
+    p.to_string_lossy().to_lowercase().contains("\\xboxgames\\")
+}
+
 /// Все установленные RobloxPlayerBeta.exe (у Roblox и у Bloxstrap/Fishstrap) + запущенный.
 pub fn roblox_exes(running: Option<&Path>) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = targets(running)
@@ -425,7 +441,8 @@ pub fn roblox_exes(running: Option<&Path>) -> Vec<PathBuf> {
 pub fn installed_exe() -> Option<PathBuf> {
     let mut best: Option<(SystemTime, PathBuf)> = None;
     for f in targets(None) {
-        if f.to_string_lossy().contains("Modifications") {
+        // Xbox-версию напрямую не запустить (её запускает только приложение Xbox)
+        if f.to_string_lossy().contains("Modifications") || is_xbox(&f) {
             continue;
         }
         let Some(dir) = f.parent().and_then(|d| d.parent()) else { continue };
@@ -483,6 +500,34 @@ pub fn apply(r: &Rbx, running: Option<&Path>) -> (usize, usize) {
         }
     }
     (ok, err)
+}
+
+/// Прочитать файлы обратно и посчитать, сколько наших настроек реально на месте (честная проверка).
+/// Возвращает (найдено, всего) по самому плохому файлу.
+pub fn verify(r: &Rbx, running: Option<&Path>) -> (usize, usize) {
+    let want: Vec<(String, String)> = desired(r).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let total = want.len();
+    if total == 0 {
+        return (0, 0);
+    }
+    let mut worst = usize::MAX;
+    for f in targets(running) {
+        let map = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
+            .and_then(|v| v.as_object().cloned());
+        let mut cur = 0usize;
+        if let Some(m) = map {
+            for (k, v) in &want {
+                let hit = m.get(k).and_then(|x| x.as_str()).map(|x| x == v.as_str()).unwrap_or(false);
+                if hit {
+                    cur += 1;
+                }
+            }
+        }
+        worst = worst.min(cur);
+    }
+    if worst == usize::MAX { (0, total) } else { (worst, total) }
 }
 
 /// Что сейчас с настройками у ЗАПУЩЕННОГО Roblox — понятным языком.

@@ -18,6 +18,8 @@ pub struct Settings {
     pub rbx: crate::game::Rbx,
     /// FPS: высокий приоритет игре
     pub boost_prio: bool,
+    /// не ждать нехватки памяти: сразу освобождать у тяжёлых фоновых программ
+    pub boost_trim: bool,
     /// FPS: притормозить фоновые программы
     pub boost_bg: bool,
     /// FPS: схема питания «Высокая производительность», пока запущена игра
@@ -48,6 +50,8 @@ pub struct Settings {
     /// модель ("" — авто) и подробные ответы
     pub ai_provider: usize,
     pub ai_keys: [String; 5],
+    /// токен GitHub для ИИ-инструментов (пусто — не подключён)
+    pub ai_github: String,
     pub ai_model: String,
     pub ai_long: bool,
     /// ИИ сам включает безопасные функции программы
@@ -56,6 +60,26 @@ pub struct Settings {
     pub rbx_cursor: bool,
     /// свои текстуры материалов Roblox: (папка материала, узор или путь к картинке)
     pub tex: Vec<(String, String)>,
+    /// прочие настройки (в файле — строки x_ключ=значение): оформление Roblox, доп. графика,
+    /// прежние значения Windows для «Вернуть всё как было»
+    pub extra: Vec<(String, String)>,
+}
+
+impl Settings {
+    /// Значение доп. настройки ("" — не задано).
+    pub fn x(&self, k: &str) -> &str {
+        self.extra.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str()).unwrap_or("")
+    }
+    pub fn xon(&self, k: &str) -> bool {
+        self.x(k) == "1"
+    }
+    /// Задать доп. настройку ("" — убрать).
+    pub fn set_x(&mut self, k: &str, v: &str) {
+        self.extra.retain(|(a, _)| a != k);
+        if !v.is_empty() {
+            self.extra.push((k.to_string(), v.to_string()));
+        }
+    }
 }
 
 fn path() -> Option<PathBuf> {
@@ -67,6 +91,7 @@ pub fn load() -> Settings {
     let mut s = Settings { indicator: true, zoom_on: true, zoom_mode: 0, zoom_level: 1, zoom_size: 1, crosshair: true, color: 0,
         rbx: Default::default(),
         boost_prio: true,
+        boost_trim: true,
         boost_bg: true,
         boost_power: true,
         boost_min: false,
@@ -74,7 +99,7 @@ pub fn load() -> Settings {
         dvr_off: false,
         dvr_prev: String::new(),
         fix_white: true,
-        dark: false,
+        dark: true,
         xh: crate::xhair::Look { style: 0, color: 0, size: 1, img_ver: 0 },
         xh_img: String::new(),
         smart_live: true,
@@ -83,11 +108,13 @@ pub fn load() -> Settings {
         gm_prev: String::new(),
         ai_provider: 0,
         ai_keys: Default::default(),
+        ai_github: String::new(),
         ai_model: String::new(),
         ai_long: false,
         ai_auto: true,
         rbx_cursor: false,
         tex: Vec::new(),
+        extra: Vec::new(),
     };
     let Some(p) = path() else { return s };
     let Ok(text) = std::fs::read_to_string(p) else { return s };
@@ -119,9 +146,19 @@ pub fn load() -> Settings {
             }
             continue;
         }
+        if k == "ai_gh_token" {
+            s.ai_github = v.to_string();
+            continue;
+        }
         if let Some(i) = k.strip_prefix("ai_key").and_then(|n| n.parse::<usize>().ok()) {
             if i < 5 {
                 s.ai_keys[i] = v.to_string();
+            }
+            continue;
+        }
+        if let Some(m) = k.strip_prefix("x_") {
+            if !m.is_empty() && !v.is_empty() {
+                s.extra.push((m.to_string(), v.to_string()));
             }
             continue;
         }
@@ -165,6 +202,7 @@ pub fn load() -> Settings {
             ("rb_light", Some(n)) => s.rbx.pause_light = n != 0,
             ("rb_fullscreen", Some(n)) => s.rbx.exclusive_fs = n != 0,
             ("boost_prio", Some(n)) => s.boost_prio = n != 0,
+            ("boost_trim", Some(n)) => s.boost_trim = n != 0,
             ("boost_bg", Some(n)) => s.boost_bg = n != 0,
             ("boost_power", Some(n)) => s.boost_power = n != 0,
             ("boost_min", Some(n)) => s.boost_min = n != 0,
@@ -203,6 +241,7 @@ pub fn save(s: &Settings) {
          rb_quality={}\r\nrb_textures={}\r\nrb_msaa={}\r\nrb_grass={}\r\nrb_sky={}\r\nrb_detail={}\r\n\
          rb_renderer={}\r\nrb_nodpi={}\r\nrb_light={}\r\nrb_fullscreen={}\r\n\
          boost_prio={}\r\nboost_bg={}\r\nboost_power={}\r\nboost_min={}\r\n\
+         boost_trim={}\r\n\
          gpu_high={}\r\ndvr_off={}\r\ndvr_prev={}\r\nfix_white={}\r\ndark={}\r\nturbo={}\r\n\
          xh_style={}\r\nxh_color={}\r\nxh_size={}\r\nxh_img={}\r\nsmart_live={}\r\n\
          target={}\r\n",
@@ -235,6 +274,7 @@ pub fn save(s: &Settings) {
         s.boost_bg as u8,
         s.boost_power as u8,
         s.boost_min as u8,
+        s.boost_trim as u8,
         s.gpu_high as u8,
         s.dvr_off as u8,
         s.dvr_prev,
@@ -266,8 +306,14 @@ pub fn save(s: &Settings) {
             text += &format!("ai_key{i}={}\r\n", k.trim());
         }
     }
+    if !s.ai_github.trim().is_empty() {
+        text += &format!("ai_gh_token={}\r\n", s.ai_github.trim());
+    }
     for (m, src) in &s.tex {
         text += &format!("tex_{m}={src}\r\n");
+    }
+    for (k, v) in &s.extra {
+        text += &format!("x_{k}={v}\r\n");
     }
     let _ = std::fs::write(p, text);
 }

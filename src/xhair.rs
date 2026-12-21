@@ -191,7 +191,7 @@ impl Crosshair {
         }
     }
 
-    unsafe fn push(&self, img: &Img, x: i32, y: i32) {
+    pub(crate) unsafe fn push(&self, img: &Img, x: i32, y: i32) {
         // premultiplied BGRA для UpdateLayeredWindow
         let px: Vec<u32> = img
             .px
