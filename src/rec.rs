@@ -320,8 +320,8 @@ fn client_box(hwnd: isize, fw: u32, fh: u32, crop_top: bool, clean_edges: bool) 
         GetClientRect(h, &mut cr);
         let mut pt = POINT { x: 0, y: 0 };
         ClientToScreen(h, &mut pt);
-        let (x, mut y) = if ok { ((pt.x - wr.left).max(0) as u32, (pt.y - wr.top).max(0) as u32) } else { (0, 0) };
-        let w = (cr.right.max(0) as u32).min(fw.saturating_sub(x));
+        let (mut x, mut y) = if ok { ((pt.x - wr.left).max(0) as u32, (pt.y - wr.top).max(0) as u32) } else { (0, 0) };
+        let mut w = (cr.right.max(0) as u32).min(fw.saturating_sub(x));
         let mut hh = (cr.bottom.max(0) as u32).min(fh.saturating_sub(y));
         if crop_top {
             let dpi = GetDpiForWindow(h).max(96);
