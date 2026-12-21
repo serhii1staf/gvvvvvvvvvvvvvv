@@ -43,7 +43,6 @@ enum Mood {
 #[derive(Clone, Default)]
 struct Shared {
     want: bool,
-    fps: Option<u32>,
     fps_hot: bool,
     busy: bool,
     size: u8,
@@ -316,7 +315,6 @@ const PANTS: (f32, f32, f32) = (30.0, 34.0, 48.0);
 const SHOE: (f32, f32, f32) = (232.0, 236.0, 244.0);
 const BUBBLE: (f32, f32, f32) = (248.0, 250.0, 255.0);
 const BUBBLE_D: (f32, f32, f32) = (40.0, 46.0, 60.0);
-const AMBER: (f32, f32, f32) = (206.0, 146.0, 64.0);
 const GREEN: (f32, f32, f32) = (66.0, 153.0, 99.0);
 const FACE: (f32, f32, f32) = (40.0, 34.0, 30.0);
 const CONFETTI: [(f32, f32, f32); 4] = [(110.0, 156.0, 246.0), (248.0, 250.0, 255.0), (66.0, 153.0, 99.0), (246.0, 214.0, 130.0)];
@@ -332,7 +330,7 @@ struct Pose {
 fn pose(mood: Mood, t: f32) -> Pose {
     match mood {
         Mood::Idle => Pose {
-            bob: (t * 1.7).sin() * 3.6 + (t * 0.6 + 1.3).sin() * 1.2,
+            bob: (t * 2.1).sin() * 3.6 + (t * 0.6 + 1.3).sin() * 1.2,
             l_elbow: (22.0 + (t * 0.9).sin() * 0.9, 68.0),
             l_hand: (19.0 + (t * 0.9 + 1.1).sin() * 1.6, 84.0),
             r_elbow: (66.0 + (t * 0.9 + 2.6).sin() * 0.9, 68.0),
@@ -457,11 +455,10 @@ impl Assistant {
 
     /// Записать снимок «что показывать». Рендером и окном занимается отдельный поток —
     /// основное окно больше никогда не ждёт покадровую работу помощника.
-    pub fn set_state(&mut self, want: bool, fps: Option<u32>, fps_hot: bool, busy: bool, size: u8, corner: u8, scale: f32, skin: Option<&gfx::Img>, alpha: u8, bubble: bool, fx: bool) {
+    pub fn set_state(&mut self, want: bool, fps_hot: bool, busy: bool, size: u8, corner: u8, scale: f32, skin: Option<&gfx::Img>, alpha: u8, bubble: bool, fx: bool) {
         let key = skin.map(|i| (i.px.as_ptr() as usize, i.w, i.h, i.px.len()));
         if let Ok(mut g) = self.shared.lock() {
             g.want = want;
-            g.fps = fps;
             g.fps_hot = fps_hot;
             g.busy = busy;
             g.size = size;
@@ -612,7 +609,7 @@ impl Core {
         }
         let burst = self.burst_at.map(|b| (now - b).as_secs_f32()).filter(|&s| s < 1.15);
         let k_mul = [1.15f32, 1.6, 2.15][s.size.min(2) as usize];
-        let (w, h) = self.render(t, mood, s.fps, k_mul, burst, s.skin.as_deref(), now);
+        let (w, h) = self.render(t, mood, k_mul, burst, s.skin.as_deref(), now);
         let mr = monitor_rect();
         let m = (14.0 * s.scale).round() as i32;
         let (x, y) = match s.corner.min(3) {
@@ -796,7 +793,7 @@ impl Core {
         }
     }
 
-    fn render(&mut self, t: f32, mood: Mood, fps: Option<u32>, k_mul: f32, burst: Option<f32>, skin: Option<&gfx::Img>, now: Instant) -> (i32, i32) {
+    fn render(&mut self, t: f32, mood: Mood, k_mul: f32, burst: Option<f32>, skin: Option<&gfx::Img>, now: Instant) -> (i32, i32) {
         let k = k_mul;
         let w = (W as f32 * k) as i32;
         let h = (H as f32 * k) as i32;
@@ -857,61 +854,77 @@ impl Core {
             let avail_w = w as f32 - 6.0 * k;
             let avail_h = 110.0 * k;
             let sc = (avail_w / bw as f32).min(avail_h / bh as f32);
-            let dw = ((bw as f32 * sc).round() as i32).max(1);
-            let dh = ((bh as f32 * sc).round() as i32).max(1);
-            // уменьшаем один раз (с усреднением площади) и запоминаем — не каждый кадр заново
+            let dw0 = ((bw as f32 * sc).round() as i32).max(1);
+            let dh0 = ((bh as f32 * sc).round() as i32).max(1);
+            // кэш — в 2× номинала; каждый кадр дробно сжимаем обратно:
+            // картинка меняется ЦЕЛИКОМ, движение непрерывное, без «ступенек»
             let key = (skin_img.px.as_ptr() as usize, skin_img.w, skin_img.h, skin_img.px.len());
-            let cache = SkinCache::get(&mut self.cache, skin_img, key, dw, dh, (bx, by, bw, bh));
-            let dw = cache.img.w;
-            let dh = cache.img.h;
-            let flip = (mood == Mood::Dance || mood == Mood::Wave) && (t * 1.9).sin() < 0.0;
-            // живое покачивание: танец — широкое, спокойное состояние — мягкий дрейф по горизонтали
+            let cache = SkinCache::get(&mut self.cache, skin_img, key, dw0 * 2, dh0 * 2, (bx, by, bw, bh));
+            let cw = cache.img.w as f32;
+            let chh = cache.img.h as f32;
             let sway = if mood == Mood::Dance { (t * 4.2).sin() * 5.5 * k } else { (t * 0.55).sin() * 2.3 * k };
             let hop = if mood == Mood::Celeb { (t * 6.1).sin().abs() * -4.5 * k } else { 0.0 };
+            // «дыхание»: дробный масштаб всего скина (±2.6%) — непрерывное движение каждого пикселя
+            let breath = 1.0 + 0.026 * (t * 1.35).sin() + 0.008 * (t * 2.4 + 1.1).sin();
+            // «поворот»: вместо резкого зеркала — непрерывное сжатие-разжатие по X (как персонаж поворачивается)
+            let turning = matches!(mood, Mood::Wave | Mood::Dance);
+            let turn = if turning { (t * 1.7).sin() } else { 1.0 };
+            let squash = turn.abs().max(0.16);
+            let flip = turning && turn < 0.0;
+            let dw_f = dw0 as f32 * breath * squash;
+            let dh_f = dh0 as f32 * breath;
             // субпиксельные координаты: плавное непрерывное движение без «ступенек»
-            let dx_f = (w - dw) as f32 / 2.0 + sway;
+            let dx_f = (w as f32 - dw_f) / 2.0 + sway;
             let dy_f = 3.0 * k + bob + hop;
-            let ddx = dx_f.round() as i32;
-            let ddy = dy_f.round() as i32;
             // золотое сияние за спиной в празднике
             if mood == Mood::Celeb && self.fx_on {
-                glow_circle(&mut px, w, h, w as f32 / 2.0 + sway, dy_f + dh as f32 * 0.45, 34.0 * k, (255.0, 214.0, 130.0), 0.5);
+                glow_circle(&mut px, w, h, w as f32 / 2.0 + sway, dy_f + dh_f * 0.45, 34.0 * k, (255.0, 214.0, 130.0), 0.5);
             }
-            // субпиксели по обеим осям: билинейка по кэшу — края едут мягко, без «ступенек» даже при медленном бобе
-            let sfx = dx_f - ddx as f32;
-            let sfy = dy_f - ddy as f32;
-            let wx = sfx.clamp(0.0, 1.0);
-            let wy = sfy.clamp(0.0, 1.0);
-            for y in 0..dh {
-                let row = (y * dw) as usize;
-                let row_next = if y + 1 < dh { row + dw as usize } else { row };
+            let ddx = dx_f.floor() as i32;
+            let ddy = dy_f.floor() as i32;
+            let dw_i = dw_f.ceil() as i32;
+            let dh_i = dh_f.ceil() as i32;
+            for y in 0..dh_i {
+                let cy = ddy as f32 + y as f32 + 0.5 - dy_f;
+                if cy < -0.5 || cy >= dh_f + 0.5 {
+                    continue;
+                }
+                let sy = (cy * chh / dh_f) - 0.5;
+                let y0 = sy.floor() as i32;
+                let wy = sy - y0 as f32;
                 let dst_y = y + ddy;
-                for x in 0..dw {
-                    let mut lx = x;
-                    if flip {
-                        lx = dw - 1 - x;
+                for x in 0..dw_i {
+                    let cx0 = ddx as f32 + x as f32 + 0.5 - dx_f;
+                    if cx0 < -0.5 || cx0 >= dw_f + 0.5 {
+                        continue;
                     }
-                    let src = cache.img.px[row + lx as usize];
-                    let nx = (lx as i32 + if flip { -1 } else { 1 }).clamp(0, dw - 1) as usize;
-                    let s00 = src;
-                    let s01 = cache.img.px[row + nx];
-                    let s10 = cache.img.px[row_next + lx as usize];
-                    let s11 = cache.img.px[row_next + nx];
-                    let (w00, w01, w10, w11) = ((1.0 - wx) * (1.0 - wy), wx * (1.0 - wy), (1.0 - wx) * wy, wx * wy);
-                    // альфа-взвешенное усреднение четырёх соседей — прозрачное не «темнеет» и не «троит»
+                    let cx = if flip { dw_f - cx0 } else { cx0 };
+                    let sx = (cx * cw / dw_f) - 0.5;
+                    let x0 = sx.floor() as i32;
+                    let wx = sx - x0 as f32;
+                    // альфа-взвешенное билинейное смешение 4 соседей; за краем скина — прозрачно
                     let mut acc_r = 0.0f32;
                     let mut acc_g = 0.0f32;
                     let mut acc_b = 0.0f32;
                     let mut acc_a = 0.0f32;
-                    for (s, wt) in [(s00, w00), (s01, w01), (s10, w10), (s11, w11)] {
-                        if wt <= 0.001 {
-                            continue;
+                    for (dxt, wt_x) in [(0i32, 1.0 - wx), (1, wx)] {
+                        for (dyt, wt_y) in [(0i32, 1.0 - wy), (1, wy)] {
+                            let wt = wt_x * wt_y;
+                            if wt <= 0.001 {
+                                continue;
+                            }
+                            let xx = x0 + dxt;
+                            let yy = y0 + dyt;
+                            if xx < 0 || yy < 0 || xx >= cache.img.w || yy >= cache.img.h {
+                                continue;
+                            }
+                            let s = cache.img.px[(yy as usize) * cache.img.w as usize + xx as usize];
+                            let a = (s >> 24) as f32 / 255.0 * wt;
+                            acc_r += (s & 0xFF) as f32 * a;
+                            acc_g += ((s >> 8) & 0xFF) as f32 * a;
+                            acc_b += ((s >> 16) & 0xFF) as f32 * a;
+                            acc_a += a;
                         }
-                        let a = (s >> 24) as f32 / 255.0 * wt;
-                        acc_r += (s & 0xFF) as f32 * a;
-                        acc_g += ((s >> 8) & 0xFF) as f32 * a;
-                        acc_b += ((s >> 16) & 0xFF) as f32 * a;
-                        acc_a += a;
                     }
                     if acc_a <= 0.02 {
                         continue;
@@ -920,11 +933,13 @@ impl Core {
                 }
             }
             fx_cx = w as f32 / 2.0 + sway;
-            fx_cy = dy_f + dh as f32 * 0.13;
-            orbit_rx = (dw as f32 * 0.62).clamp(17.0 * k, 32.0 * k);
-            orbit_ry = (dh as f32 * 0.22).clamp(11.0 * k, 24.0 * k);
+            fx_cy = dy_f + dh_f * 0.13;
+            orbit_rx = (dw_f * 0.62).clamp(17.0 * k, 32.0 * k);
+            orbit_ry = (dh_f * 0.22).clamp(11.0 * k, 24.0 * k);
         } else {
             // ---------- блочный помощник (когда скина нет) ----------
+            // «дыхание»: весь персонаж чуть расширяется/сужается — непрерывно, каждый кадр
+            let k = k * (1.0 + 0.028 * (t * 1.35).sin());
             // ноги
             for side in [-1.0f32, 1.0] {
                 let cx = 44.0 * k + side * 8.0 * k;
@@ -1196,46 +1211,6 @@ impl Core {
                 (150.0, 216.0, 255.0),
                 0.92 * pulse,
             );
-            let s = fps.map(|f| format!("FPS {f}")).unwrap_or_else(|| "FPS !".into());
-            let fs = (9.0 * k).max(8.0) as i32;
-            let tw = s.chars().count() as f32 * fs as f32 * 0.60;
-            let bx1 = 96.5 * k;
-            let bx0 = (bx1 - tw - 10.0 * k).max(56.0 * k);
-            let by0 = 0.0;
-            let by1 = 13.5 * k;
-            fill_shape(
-                &mut px, w,
-                bx0 as i32, by0 as i32, bx1 as i32, by1 as i32,
-                |x, y| sd_roundrect(x, y, (bx0 + bx1) / 2.0, (by0 + by1) / 2.0, (bx1 - bx0) / 2.0, (by1 - by0) / 2.0, 5.5 * k),
-                (30.0, 34.0, 48.0),
-                0.9,
-            );
-            stroke_shape(
-                &mut px, w,
-                bx0 as i32, by0 as i32, bx1 as i32, by1 as i32,
-                |x, y| sd_roundrect(x, y, (bx0 + bx1) / 2.0, (by0 + by1) / 2.0, (bx1 - bx0) / 2.0, (by1 - by0) / 2.0, 5.5 * k),
-                AMBER,
-                1.3 * k,
-                0.95,
-            );
-            self.text_cmds.push(TextCmd {
-                s,
-                x: bx0 as i32 + 2,
-                y: by0 as i32,
-                w: (bx1 - bx0) as i32 - 4,
-                h: (by1 - by0) as i32,
-                size: fs,
-                weight: 700,
-                color: 0x0082D6FF, // #FFD682 в COLORREF (BGR)
-                align: DT_CENTER,
-            });
-            fill_shape(
-                &mut px, w,
-                (51.0 * k) as i32, (11.0 * k) as i32, (58.0 * k) as i32, (18.0 * k) as i32,
-                |x, y| sd_circle(x, y, 54.5 * k, 14.5 * k, 2.3 * k),
-                (30.0, 34.0, 48.0),
-                0.9,
-            );
         }
         // праздник: звёзды по орбите + волна-кольцо
         if self.fx_on && mood == Mood::Celeb {
@@ -1342,35 +1317,6 @@ impl Core {
                 }
             }
         }
-        }
-        // плашка с текущим FPS внизу
-        if let Some(f) = fps {
-            let s = format!("FPS {f}");
-            let fs = (8.5 * k).max(8.0) as i32;
-            let tw = s.chars().count() as f32 * fs as f32 * 0.62 + 10.0 * k;
-            let x0 = (44.0 * k - tw / 2.0) as i32;
-            let y0 = (124.0 * k) as i32;
-            let x1 = (x0 as f32 + tw) as i32;
-            let y1 = y0 + (9.5 * k) as i32;
-            let col = if f < 45 { AMBER } else { GREEN };
-            fill_shape(
-                &mut px, w,
-                x0, y0, x1, y1,
-                |x, y| sd_roundrect(x, y, (x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0, tw / 2.0, (y1 - y0) as f32 / 2.0, (y1 - y0) as f32 / 2.0),
-                (20.0, 24.0, 34.0),
-                0.88,
-            );
-            self.text_cmds.push(TextCmd {
-                s,
-                x: x0,
-                y: y0,
-                w: x1 - x0,
-                h: y1 - y0,
-                size: fs,
-                weight: 700,
-                color: (col.0 as u32) | ((col.1 as u32) << 8) | ((col.2 as u32) << 16),
-                align: DT_CENTER,
-            });
         }
         (w, h)
     }

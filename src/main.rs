@@ -50,7 +50,7 @@ mod killwatch;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::*;
@@ -144,6 +144,9 @@ const RESTART: u32 = 220;
 const BPRIO: u32 = 230;
 const BBG: u32 = 231;
 const BPOWER: u32 = 232;
+const BTRIM: u32 = 1005; // «Освобождать память сразу»
+const BVFX: u32 = 1006; // визуальные эффекты Windows — «наилучшая производительность»
+const MEMNOW: u32 = 1007; // кнопка «Освободить память сейчас»
 const BMIN: u32 = 233;
 const BGPU: u32 = 234;
 const BDVR: u32 = 235;
@@ -259,6 +262,8 @@ const REC_WM: u32 = 452; // «Водяной знак игры» в настро
 /// «Скрывать интерфейс Roblox при записи» (Shift+F6) — настройка записи
 const REC_HUD: u32 = 749;
 const REC_XHIDE: u32 = 750; // «Прятать прицел при записи» в настройках записи
+const REC_CLEAN: u32 = 1004; // «Чистый кадр» — урезать края с HUD
+const ASST_SHOT: u32 = 1003; // прятать помощника во время скриншота
 const ASST_EN: u32 = 980; // «Помощник в углу игры» — включён/выключен
 const ASST_SZ0: u32 = 981; // 981..983 — размер С/М/Б
 const ASST_COR0: u32 = 984; // 984..987 — угол (↗ ↖ ↘ ↙)
@@ -282,6 +287,8 @@ const ED_DIR: u32 = 429;
 const REC_DIR0: u32 = 451;
 /// на время записи/скриншота прячем свои оверлеи (кружок, прицел, круг) — окно и так их не захватывает (WGC), но так чище
 static CAPTURE_HIDE: AtomicBool = AtomicBool::new(false);
+/// что именно захватываем: 0 — нет, 1 — запись, 2 — скриншот (чтобы помощник-«питомец» мог остаться на месте)
+static CAPTURE_HIDE_KIND: AtomicU8 = AtomicU8::new(0);
 
 /// сколько последних записей показывать
 const REC_NMAX: usize = 6;
@@ -455,7 +462,7 @@ static DEFENDER_RES: Mutex<Option<Result<bool, String>>> = Mutex::new(None);
 static FIX_RES: Mutex<Option<((String, String), Result<u32, String>)>> = Mutex::new(None);
 
 const CHIPS: [u32; 6] = [1, 10, 50, 100, 500, 1000];
-const BOOST_IDS: [u32; 9] = [BPRIO, BBG, BPOWER, BGPU, BDVR, BFPS, BGM, BWHITE, BMIN];
+const BOOST_IDS: [u32; 11] = [BPRIO, BBG, BPOWER, BGPU, BDVR, BFPS, BGM, BWHITE, BMIN, BTRIM, BVFX];
 /// галочки на «Графике» (по две в ряд)
 const GFX_CHECKS: [u32; 18] = [
     RGRASS, RSKY, RLOD, RLIGHT, RDPI, RMOTION, RFS, RFSO, RFULL, RWINOPT, RANIM, RMOUSE, RSTATS, RBADGE, RPLIST, RCHAT,
@@ -1618,10 +1625,14 @@ impl App {
         self.r(CX, 116, 250, 46)
     }
     fn bchk_rect(&self, i: usize) -> RECT {
-        self.row(196 + i as i32 * 38, 22)
+        self.row(180 + i as i32 * 32, 22)
     }
     fn fps_test_rect(&self) -> RECT {
         self.r(CX + self.cw() - 200, 551, 190, 28)
+    }
+    /// кнопка «Освободить память сейчас» рядом с «Замерить FPS»
+    fn memnow_rect(&self) -> RECT {
+        self.r(CX + self.cw() - 400, 551, 190, 28)
     }
     fn undo_rect(&self) -> RECT {
         self.r(CX + self.cw() - 220, 116, 220, 46)
@@ -1899,7 +1910,10 @@ impl App {
         self.asst_lc(138, 22)
     }
     fn asst_hide_rect(&self) -> RECT {
-        self.asst_lc(164, 22)
+        self.asst_lc(160, 22)
+    }
+    fn asst_shot_rect(&self) -> RECT {
+        self.asst_lc(182, 22)
     }
     fn asst_bubble_rect(&self) -> RECT {
         self.asst_lc(224, 22)
@@ -2196,6 +2210,7 @@ impl App {
                 v.push((REC_WM, self.rec_chk_rect(5)));
                 v.push((REC_HUD, self.rec_chk_rect(6)));
                 v.push((REC_XHIDE, self.rec_chk_rect(7)));
+                v.push((REC_CLEAN, self.rec_chk_rect(8)));
                 for i in 0..2 {
                     v.push((REC_FPS0 + i as u32, self.rec_opt_rect(i)));
                 }
@@ -2249,6 +2264,7 @@ impl App {
                 v.push((ASST_EN, self.asst_en_rect()));
                 v.push((ASST_SKIN, self.asst_skin_rect()));
                 v.push((ASST_HIDE, self.asst_hide_rect()));
+                v.push((ASST_SHOT, self.asst_shot_rect()));
                 v.push((ASST_BUBBLE, self.asst_bubble_rect()));
                 v.push((ASST_FX, self.asst_fx_rect()));
                 v.push((ASST_KILL, self.asst_kill_rect()));
@@ -2439,6 +2455,7 @@ impl App {
                 v.push((UNDO, self.undo_rect()));
                 v.push((RESTART, self.restart_rect()));
                 v.push((FPS_TEST, self.fps_test_rect()));
+                v.push((MEMNOW, self.memnow_rect()));
                 for (i, id) in BOOST_IDS.iter().enumerate() {
                     v.push((*id, self.bchk_rect(i)));
                 }
@@ -3490,8 +3507,14 @@ impl App {
                 self.invalidate();
             }
             ASST_HIDE => {
-                let cur = self.settings.x("asst_hide") != "0"; // по умолчанию прячем
-                self.settings.set_x("asst_hide", if cur { "0" } else { "1" });
+                let cur = self.settings.x("asst_rec") == "1"; // по умолчанию оставляем в записи
+                self.settings.set_x("asst_rec", if cur { "0" } else { "1" });
+                self.save();
+                self.invalidate();
+            }
+            ASST_SHOT => {
+                let cur = self.settings.x("asst_shot") == "1"; // по умолчанию оставляем на скриншоте
+                self.settings.set_x("asst_shot", if cur { "0" } else { "1" });
                 self.save();
                 self.invalidate();
             }
@@ -3823,6 +3846,47 @@ impl App {
             BBG => self.settings.boost_bg = !self.settings.boost_bg,
             BPOWER => self.settings.boost_power = !self.settings.boost_power,
             BMIN => self.settings.boost_min = !self.settings.boost_min,
+            BTRIM => {
+                self.settings.boost_trim = !self.settings.boost_trim;
+                if self.settings.boost_trim {
+                    self.boost_msg = "✓ Фоновым программам освобождать память — сразу, при входе в игру.".into();
+                } else {
+                    self.boost_msg = "Освобождаем память только при нехватке, как раньше.".into();
+                }
+                self.run_boost();
+            }
+            BVFX => {
+                let on = self.settings.x("vfx") == "1";
+                if !on {
+                    match boost::vfx_best_performance_on() {
+                        Some(prev) => {
+                            self.settings.set_x("vfx", "1");
+                            self.settings.set_x("vfx_prev", &prev);
+                            self.boost_msg = "✓ Визуальные эффекты Windows — «наилучшая производительность». Полностью применится после перезахода в Windows.".into();
+                        }
+                        None => {
+                            self.boost_msg = "Windows не дала сменить визуальные эффекты.".into();
+                        }
+                    }
+                } else {
+                    let prev = self.settings.x("vfx_prev");
+                    boost::vfx_restore(if prev.is_empty() { "-" } else { &prev });
+                    self.settings.set_x("vfx", "0");
+                    self.boost_msg = "✓ Вернул визуальные эффекты Windows как было.".into();
+                }
+                self.save();
+                self.invalidate();
+            }
+            MEMNOW => {
+                let pid = if self.game.pid != 0 { self.game.pid } else { 0 };
+                let n = boost::trim_background(pid);
+                self.boost_msg = if n > 0 {
+                    format!("✓ Освободил неиспользуемую память у {n} {}.", plural(n as u64, "программы", "программ", "программ"))
+                } else {
+                    "Тяжёлые фоновые программы не найдены — память и так свободна.".into()
+                };
+                self.invalidate();
+            }
             HIDCUR => {
                 let v = !filter::HIDDEN_CURSOR_ONLY.load(Relaxed);
                 filter::HIDDEN_CURSOR_ONLY.store(v, Relaxed);
@@ -4191,6 +4255,17 @@ impl App {
             REC_XHIDE => {
                 let on = self.settings.x("xh_hide_rec") == "0";
                 self.settings.set_x("xh_hide_rec", if on { "" } else { "0" });
+            }
+            REC_CLEAN => {
+                let on = self.settings.x("rec_clean") == "1";
+                self.settings.set_x("rec_clean", if on { "0" } else { "1" });
+                self.rec_msg = if on {
+                    "«Чистый кадр» выключен: снимаю полностью.".into()
+                } else {
+                    "«Чистый кадр» включён: края с интерфейсом игры будут урезаны.".into()
+                };
+                self.save();
+                self.invalidate();
             }
             REC_WM | REC_WM_Q => {
                 let on = self.settings.x("wm") == "0";
@@ -5490,7 +5565,7 @@ impl App {
             self.fps_hot_until = Some(now + std::time::Duration::from_secs(90));
             self.fps_drops += 1;
             // освободить память, которую фоновые программы держат без дела (приоритеты — в run_boost)
-            boost::trim_background(self.game.pid);
+            let _ = boost::trim_background(self.game.pid);
             overlay::note(hwnd, &format!("FPS просел до {fps:.0} — включил ускорение"), 3.5);
             return Some((fps, base));
         }
@@ -5527,13 +5602,12 @@ impl App {
     /// Живой помощник в углу экрана: виден, когда запущен Roblox (на время записи/скриншота — если не выключил).
     unsafe fn update_assistant(&mut self) {
         let master = self.settings.x("asst_off") != "1";
-        let hide_rec = self.settings.x("asst_hide") != "0"; // по умолчанию прячем
-        let want = master && self.game.is_roblox() && !(CAPTURE_HIDE.load(Relaxed) && hide_rec);
-        let fps = self
-            .fps_watch
-            .as_ref()
-            .map(|w| w.fps.round().max(0.0) as u32)
-            .filter(|&f| f > 0);
+        let hide_pet = match CAPTURE_HIDE_KIND.load(Relaxed) {
+            1 => self.settings.x("asst_rec") == "1",  // при записи — только если включил
+            2 => self.settings.x("asst_shot") == "1", // при скриншоте — тоже только по желанию
+            _ => false,
+        };
+        let want = master && self.game.is_roblox() && !(CAPTURE_HIDE.load(Relaxed) && hide_pet);
         let hot = self.fps_hot_until.is_some_and(|t| t > std::time::Instant::now());
         let size = self.settings.x("asst_size").parse::<u8>().unwrap_or(1).min(2);
         let corner = self.settings.x("asst_corner").parse::<u8>().unwrap_or(0).min(3);
@@ -5557,7 +5631,7 @@ impl App {
             self.save();
         }
         self.assistant
-            .set_state(want, fps, hot, ai::BUSY.load(Relaxed), size, corner, self.scale, skin, alpha8, bubble, fx);
+            .set_state(want, hot, ai::BUSY.load(Relaxed), size, corner, self.scale, skin, alpha8, bubble, fx);
     }
 
     // ---------- FPS: видеокарта ----------
@@ -5611,7 +5685,7 @@ impl App {
         let s = &self.settings;
         let sb = self.smart_boost;
         // при перегрузе — приоритет и фон, а питание только если включено (тихий режим не ломаем)
-        let want = boost::Want { prio: s.boost_prio || sb, background: s.boost_bg || sb, power: s.boost_power };
+        let want = boost::Want { prio: s.boost_prio || sb, background: s.boost_bg || sb, power: s.boost_power, trim_now: s.boost_trim };
         let pid = if self.game.pid != 0 { Some(self.game.pid) } else { None };
         let fg = self.game_foreground();
         let names = self.boost.tick(&want, pid, fg);
@@ -7623,13 +7697,13 @@ impl App {
         text(hdc, &msg, &mr, f.small, mc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         self.action_btn(hdc, UNDO, &ur, "↺ Вернуть всё как было", false);
 
-        self.label(hdc, "УСКОРЕНИЕ, ПОКА ИГРАЕШЬ · ВСЁ ВОЗВРАЩАЕТСЯ САМО", 176);
+        self.label(hdc, "УСКОРЕНИЕ, ПОКА ИГРАЕШЬ · ВСЁ ВОЗВРАЩАЕТСЯ САМО", 158);
         let s = &self.settings;
         let cap_note = format!(
             "Как «Esc → Настройки → Частота кадров» в самом Roblox: до {} FPS вместо 60. Ставится, пока Roblox закрыт.",
             self.fps_cap_value()
         );
-        let rows: [(u32, &str, bool, &str); 9] = [
+        let rows: [(u32, &str, bool, &str); 11] = [
             (
                 BPRIO,
                 "Высокий приоритет игре",
@@ -7679,6 +7753,18 @@ impl App {
                 s.boost_min,
                 "Свёрнутое окно не рисуется — ноль нагрузки. Клавиша, клики и зум работают.",
             ),
+            (
+                BTRIM,
+                "Сразу освобождать память у тяжёлых программ",
+                s.boost_trim,
+                "Браузеры и лаунчеры держат минимум памяти — игре больше. Работает вместе с «Притормозить фоновые».",
+            ),
+            (
+                BVFX,
+                "Визуальные эффекты Windows — «наилучшая производительность»",
+                self.settings.x("vfx") == "1",
+                "Тени, анимации и прозрачность окон отключаются — меньше нагрузка на ПК. Полностью применится после перезахода в Windows.",
+            ),
         ];
         for (i, (id, t, on, n)) in rows.iter().enumerate() {
             let r = self.bchk_rect(i);
@@ -7723,7 +7809,9 @@ impl App {
         let fr = self.fps_test_rect();
         let label = if self.fps_test.is_some() { "■ Остановить замер" } else { "▶  Замерить FPS" };
         self.action_btn(hdc, FPS_TEST, &fr, label, self.fps_test.is_none() && self.game.pid != 0);
-        let tr = rect(sr.left + self.s(12), sr.top + self.s(5), fr.left - self.s(10), sr.bottom - self.s(3));
+        let mr = self.memnow_rect();
+        self.action_btn(hdc, MEMNOW, &mr, "🧹 Освободить память", true);
+        let tr = rect(sr.left + self.s(12), sr.top + self.s(5), mr.left - self.s(10), sr.bottom - self.s(3));
         let font = if st.chars().count() > 90 { f.small } else { f.body_b };
         text(hdc, &st, &tr, font, col, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
         self.note(
@@ -7888,27 +7976,27 @@ impl App {
     }
     /// 0–1 — кадры в секунду, 2–4 — качество
     fn rec_opt_rect(&self, i: usize) -> RECT {
-        self.cols(5, i, 224, 30)
+        self.cols(5, i, 278, 30)
     }
     /// 0 — клавиша записи, 1 — скриншота, 2 — «Повтора»
     fn rec_hk_rect(&self, i: usize) -> RECT {
-        self.cols(3, i, 288, 30)
+        self.cols(3, i, 334, 30)
     }
     fn rpl_len_rect(&self, i: usize) -> RECT {
-        self.cols(4, i, 352, 30)
+        self.cols(4, i, 398, 30)
     }
     /// куда сохранять: диски (до трёх) и «Открыть папку» (+ «Вернуть как было», если папка своя)
     fn rec_drv_n(&self) -> i32 {
         if rec::out_dir() != rec::default_out_dir() { 5 } else { 4 }
     }
     fn rec_drv_rect(&self, i: usize) -> RECT {
-        self.cols(self.rec_drv_n(), i, 440, 30)
+        self.cols(self.rec_drv_n(), i, 482, 30)
     }
     fn rec_folder_rect(&self) -> RECT {
-        self.cols(self.rec_drv_n(), 3, 440, 30)
+        self.cols(self.rec_drv_n(), 3, 482, 30)
     }
     fn rec_reset_rect(&self) -> RECT {
-        self.cols(5, 4, 440, 30)
+        self.cols(5, 4, 482, 30)
     }
     // главная: «Повтор» одной строкой (кнопка «Сохранить» — только пока он идёт)
     fn rpl_chk_rect(&self) -> RECT {
@@ -8080,6 +8168,7 @@ impl App {
             },
             audio: st.x("rec_audio") != "0",
             mic: st.x("rec_mic") != "0",
+            clean_edges: st.x("rec_clean") == "1",
         }
     }
     /// «Водяной знак игры» — включён по умолчанию
@@ -8258,8 +8347,9 @@ impl App {
 
     /// Спрятать на время захвата всё, что не должно попасть в кадр: свои оверлеи и интерфейс Roblox (Shift+F6).
     /// Игра захватывается через WGC — отдельные окна поверх неё в кадр не попадают; прячем на всякий случай и чтобы не мешали играть.
-    fn hide_for_capture(&mut self, game: isize) {
+    fn hide_for_capture(&mut self, game: isize, kind: u8) {
         let already = CAPTURE_HIDE.swap(true, Relaxed);
+        CAPTURE_HIDE_KIND.store(kind, Relaxed);
         unsafe {
             self.refresh_indicator();
             self.update_xhair();
@@ -8286,6 +8376,7 @@ impl App {
             return;
         }
         CAPTURE_HIDE.store(false, Relaxed);
+        CAPTURE_HIDE_KIND.store(0, Relaxed);
         weapons::CAPTURE_HIDE.store(false, Relaxed);
         unsafe {
             self.refresh_indicator();
@@ -8395,7 +8486,7 @@ impl App {
             rec::replay_stop();
         }
         // прячем интерфейс игры и свои оверлеи ДО старта захвата — первый же кадр будет чистым
-        self.hide_for_capture(h);
+        self.hide_for_capture(h, 1);
         match rec::start(h, self.rec_opts()) {
             Ok(_) => {
                 self.rec_win = h;
@@ -8416,7 +8507,7 @@ impl App {
     unsafe fn rec_shot(&mut self, hotkey: bool) {
         let h = self.rec_target(hotkey);
         self.rec_win = h;
-        self.hide_for_capture(h);
+        self.hide_for_capture(h, 2);
         if let Err(e) = rec::screenshot(h, self.rec_opts()) {
             self.rec_msg = format!("Не сделал скриншот: {e}");
             self.show_after_capture();
@@ -8979,6 +9070,7 @@ impl App {
             (REC_WM, "Водяной знак игры в записи", self.rec_wm()),
             (REC_HUD, "Скрывать интерфейс Roblox при записи (Shift+F6)", self.hide_hud()),
             (REC_XHIDE, "Прятать свой прицел при записи и скриншоте", self.hide_aim()),
+            (REC_CLEAN, "Чистый кадр: урезать края с HUD игры", o.clean_edges),
         ];
         for (i, (id, t, on)) in chk.iter().enumerate() {
             self.checkbox(hdc, *id, &self.rec_chk_rect(i), t, *on);
@@ -8993,7 +9085,8 @@ impl App {
             let id = if i < 2 { REC_FPS0 + i as u32 } else { REC_Q0 + (i - 2) as u32 };
             self.option(hdc, id, &self.rec_opt_rect(i), t, sel, f.small);
         }
-        self.label(hdc, "КЛАВИШИ — РАБОТАЮТ ПРЯМО В ИГРЕ", 270);
+        self.label2(hdc, "«ЧИСТЫЙ КАДР» УРЕЗАЕТ КРАЯ С HUD — ЦЕНТР ИГРЫ ОСТАЁТСЯ", 96, 252, 660);
+        self.label(hdc, "КЛАВИШИ — РАБОТАЮТ ПРЯМО В ИГРЕ", 312);
         for i in 0..3usize {
             let wait = self.capturing && self.cap_target == (i + 1) as u8;
             let t = if wait {
@@ -9004,19 +9097,19 @@ impl App {
             let id = if i < 2 { REC_HK0 + i as u32 } else { REC_RPL_HK };
             self.option(hdc, id, &self.rec_hk_rect(i), &t, wait, f.small);
         }
-        self.label(hdc, "ПОВТОР — СКОЛЬКО ПОСЛЕДНИХ СЕКУНД ДЕРЖАТЬ", 334);
+        self.label(hdc, "ПОВТОР — СКОЛЬКО ПОСЛЕДНИХ СЕКУНД ДЕРЖАТЬ", 376);
         let secs = self.replay_secs();
         for (i, t) in ["15 секунд", "30 секунд", "1 минута", "2 минуты"].iter().enumerate() {
             self.option(hdc, REC_RPL_LEN0 + i as u32, &self.rpl_len_rect(i), t, secs == RPL_LENS[i], f.small);
         }
-        self.label(hdc, "КУДА СОХРАНЯТЬ ЗАПИСИ", 398);
+        self.label(hdc, "КУДА СОХРАНЯТЬ ЗАПИСИ", 440);
         let od = rec::out_dir();
         let cur = disk::drive_of(&od);
         let free = disk::free_space(&od).map(|f| format!(" · свободно {}", disk::size_text(f.0))).unwrap_or_default();
         text(
             hdc,
             &format!("Сейчас: {}{free}", od.display()),
-            &self.row(416, 18),
+            &self.row(458, 18),
             f.small,
             INK2(),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS,
@@ -9043,7 +9136,7 @@ impl App {
                 .to_string()
         };
         let hc = if hint.starts_with('✓') { GREEN } else if hint.starts_with("Не ") { RED } else { INK3() };
-        text(hdc, &hint, &self.row(480, 54), f.small, hc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        text(hdc, &hint, &self.row(522, 54), f.small, hc, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
     /// Вкладка «Место на диске»: диски, очистка мусора одной кнопкой, что занимает место и перенос на D:.
@@ -10805,10 +10898,12 @@ impl App {
         } else {
             "Мой скин из Roblox (подтянется после загрузки профиля)"
         }, use_skin && has_skin);
-        let asst_hide = self.settings.x("asst_hide") != "0"; // по умолчанию прячем
-        self.checkbox(hdc, ASST_HIDE, &self.asst_hide_rect(), "Прятать при записи и скриншоте", asst_hide);
+        let asst_hide = self.settings.x("asst_rec") == "1"; // по умолчанию помощник ОСТАЁТСЯ в записи
+        self.checkbox(hdc, ASST_HIDE, &self.asst_hide_rect(), "Прятать помощника во время записи", asst_hide);
+        let asst_shot = self.settings.x("asst_shot") == "1"; // и на скриншоте тоже
+        self.checkbox(hdc, ASST_SHOT, &self.asst_shot_rect(), "Прятать помощника во время скриншота", asst_shot);
 
-        self.label2(hdc, "ЖИВОСТЬ", CX, 200, lcw);
+        self.label2(hdc, "ЖИВОСТЬ", CX, 206, lcw);
         let bubble = self.settings.x("asst_bubble") != "0"; // облачко с мыслями
         self.checkbox(hdc, ASST_BUBBLE, &self.asst_bubble_rect(), "Облачко над головой: мысли и ответы ИИ", bubble);
         let fx = self.settings.x("asst_fx") != "0"; // искры/ноты/конфетти

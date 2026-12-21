@@ -51,6 +51,8 @@ pub struct Opts {
     pub audio: bool,
     /// смешивать в запись голос с микрофона (ты + игра)
     pub mic: bool,
+    /// «Чистый кадр» — урезать края с HUD (полосы здоровья, патроны, кнопки по краям), центр игры остаётся
+    pub clean_edges: bool,
 }
 
 /// Событие для окна программы.
@@ -296,9 +298,15 @@ pub fn find_roblox() -> Option<isize> {
     (!h.is_null()).then_some(h as isize)
 }
 
+/// Насколько урезать края в режиме «Чистый кадр»: (по горизонтали с каждой стороны, по вертикали с каждой).
+/// Края — там живут внутриигровые HUD; центр игры остаётся нетронутым.
+fn edge_insets(w: u32, h: u32) -> (u32, u32) {
+    (w / 10 & !1, h / 12 & !1) // ~10% ширины с каждой стороны, ~8% высоты
+}
+
 /// Где внутри захваченного кадра окна лежит картинка игры (без рамки и заголовка Windows,
-/// по желанию — без верхней панели Roblox). x, y, ширина, высота — чётные, в пикселях кадра.
-fn client_box(hwnd: isize, fw: u32, fh: u32, crop_top: bool) -> (u32, u32, u32, u32) {
+/// по желанию — без верхней панели Roblox и без краёв с HUD). x, y, ширина, высота — чётные, в пикселях кадра.
+fn client_box(hwnd: isize, fw: u32, fh: u32, crop_top: bool, clean_edges: bool) -> (u32, u32, u32, u32) {
     unsafe {
         let h = hwnd as HWND;
         let mut wr: RECT = std::mem::zeroed();
@@ -320,6 +328,13 @@ fn client_box(hwnd: isize, fw: u32, fh: u32, crop_top: bool) -> (u32, u32, u32, 
             let t = (RBX_TOPBAR * dpi / 96).min(hh / 3);
             y += t;
             hh -= t;
+        }
+        if clean_edges {
+            let (ex, ey) = edge_insets(w, hh);
+            x += ex;
+            y += ey;
+            w = w.saturating_sub(ex * 2);
+            hh = hh.saturating_sub(ey * 2);
         }
         if w < 16 || hh < 16 {
             return (0, 0, fw & !1, fh & !1);
@@ -368,7 +383,7 @@ impl GraphicsCaptureApiHandler for Handler {
     }
 
     fn on_frame_arrived(&mut self, frame: &mut Frame, control: InternalCaptureControl) -> Result<(), Self::Error> {
-        let (x, y, w, h) = client_box(self.sh.hwnd, frame.width(), frame.height(), self.sh.opts.crop_top);
+        let (x, y, w, h) = client_box(self.sh.hwnd, frame.width(), frame.height(), self.sh.opts.crop_top, self.sh.opts.clean_edges);
         if self.one_shot || self.sh.shot.swap(false, Relaxed) {
             let grabbed = match frame.buffer_crop(x, y, x + w, y + h) {
                 Ok(fb) => {
@@ -600,7 +615,14 @@ fn enc_params(hwnd: isize, opts: &Opts) -> EncParams {
         GetClientRect(hwnd as HWND, &mut cr);
         let ch = cr.bottom.max(0) as u32;
         let top = if opts.crop_top { (RBX_TOPBAR * GetDpiForWindow(hwnd as HWND).max(96) / 96).min(ch / 3) } else { 0 };
-        ((cr.right.max(0) as u32) & !1, (ch - top) & !1)
+        let mut w = (cr.right.max(0) as u32) & !1;
+        let mut hh = (ch - top) & !1;
+        if opts.clean_edges {
+            let (ex, ey) = edge_insets(w, hh);
+            w = w.saturating_sub(ex * 2);
+            hh = hh.saturating_sub(ey * 2);
+        }
+        (w, hh)
     };
     let (w, h) = (w.clamp(16, 7680), h.clamp(16, 4320));
     let fps = opts.fps.clamp(10, 120);
@@ -745,6 +767,7 @@ pub fn poll() {
 
 /// Скриншот окна. Во время записи — кадр из записи, иначе — короткий захват одного кадра.
 pub fn screenshot(hwnd: isize, opts: Opts) -> Result<(), String> {
+    let opts = Opts { clean_edges: false, ..opts };
     if let Ok(g) = SESSION.lock() {
         if let Some(s) = g.as_ref() {
             s.sh.shot.store(true, Relaxed);
@@ -1250,7 +1273,7 @@ fn replay_begin(hwnd: isize, opts: Opts) -> Result<Replay, String> {
     // «Повтор» пишет заметно дольше обычной записи и включён всегда — срезаем верхнюю панель
     // Roblox (меню, кнопку чата) даже если галочка «Срезать верхнюю панель» выключена:
     // в готовом повторе она смотрелась бы лишней
-    let opts = Opts { crop_top: true, ..opts };
+    let opts = Opts { crop_top: true, clean_edges: false, ..opts };
     if no == 0 {
         // куски от прошлого запуска программы
         let _ = std::fs::remove_dir_all(replay_dir());
@@ -1554,7 +1577,7 @@ pub fn replay_poll() {
 
 /// Проверка в CI: держим `secs` секунд окна, ждём чуть больше, сохраняем, ждём файл.
 pub fn replay_self_test(hwnd: isize, secs: u32) -> String {
-    let opts = Opts { hide_cursor: true, crop_top: false, fps: 60, quality: 1, audio: true, mic: false };
+    let opts = Opts { hide_cursor: true, crop_top: false, fps: 60, quality: 1, audio: true, mic: false, clean_edges: false };
     if let Err(e) = replay_start(hwnd, opts, secs) {
         return format!("ERR start {e}");
     }

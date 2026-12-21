@@ -18,6 +18,8 @@ pub struct Settings {
     pub rbx: crate::game::Rbx,
     /// FPS: высокий приоритет игре
     pub boost_prio: bool,
+    /// не ждать нехватки памяти: сразу освобождать у тяжёлых фоновых программ
+    pub boost_trim: bool,
     /// FPS: притормозить фоновые программы
     pub boost_bg: bool,
     /// FPS: схема питания «Высокая производительность», пока запущена игра
@@ -89,6 +91,7 @@ pub fn load() -> Settings {
     let mut s = Settings { indicator: true, zoom_on: true, zoom_mode: 0, zoom_level: 1, zoom_size: 1, crosshair: true, color: 0,
         rbx: Default::default(),
         boost_prio: true,
+        boost_trim: true,
         boost_bg: true,
         boost_power: true,
         boost_min: false,
@@ -199,6 +202,7 @@ pub fn load() -> Settings {
             ("rb_light", Some(n)) => s.rbx.pause_light = n != 0,
             ("rb_fullscreen", Some(n)) => s.rbx.exclusive_fs = n != 0,
             ("boost_prio", Some(n)) => s.boost_prio = n != 0,
+            ("boost_trim", Some(n)) => s.boost_trim = n != 0,
             ("boost_bg", Some(n)) => s.boost_bg = n != 0,
             ("boost_power", Some(n)) => s.boost_power = n != 0,
             ("boost_min", Some(n)) => s.boost_min = n != 0,
@@ -237,6 +241,7 @@ pub fn save(s: &Settings) {
          rb_quality={}\r\nrb_textures={}\r\nrb_msaa={}\r\nrb_grass={}\r\nrb_sky={}\r\nrb_detail={}\r\n\
          rb_renderer={}\r\nrb_nodpi={}\r\nrb_light={}\r\nrb_fullscreen={}\r\n\
          boost_prio={}\r\nboost_bg={}\r\nboost_power={}\r\nboost_min={}\r\n\
+         boost_trim={}\r\n\
          gpu_high={}\r\ndvr_off={}\r\ndvr_prev={}\r\nfix_white={}\r\ndark={}\r\nturbo={}\r\n\
          xh_style={}\r\nxh_color={}\r\nxh_size={}\r\nxh_img={}\r\nsmart_live={}\r\n\
          target={}\r\n",
@@ -269,6 +274,7 @@ pub fn save(s: &Settings) {
         s.boost_bg as u8,
         s.boost_power as u8,
         s.boost_min as u8,
+        s.boost_trim as u8,
         s.gpu_high as u8,
         s.dvr_off as u8,
         s.dvr_prev,

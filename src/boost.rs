@@ -135,6 +135,8 @@ pub struct Want {
     pub prio: bool,
     pub background: bool,
     pub power: bool,
+    /// не ждать нехватки памяти: сразу освобождать у тяжёлых фоновых программ
+    pub trim_now: bool,
 }
 
 fn exe_name(e: &PROCESSENTRY32W) -> String {
@@ -233,14 +235,17 @@ pub fn trim_memory(pid: u32) {
     }
 }
 
-/// Просадка FPS: выгрузить неиспользуемую память у тяжёлых фоновых программ (браузеры, лаунчеры)
-/// сразу, не дожидаясь нехватки. Игру и системные процессы не трогаем.
-pub fn trim_background(game_pid: u32) {
+/// Выгрузить неиспользуемую память у тяжёлых фоновых программ (браузеры, лаунчеры)
+/// сразу, не дожидаясь нехватки. Игру и системные процессы не трогаем. Возвращает, сколько очищено.
+pub fn trim_background(game_pid: u32) -> usize {
+    let mut n = 0;
     for (pid, exe) in processes() {
         if pid != game_pid && HEAVY.contains(&exe.as_str()) {
             trim_memory(pid);
+            n += 1;
         }
     }
+    n
 }
 
 /// Поменять класс приоритета; вернуть прежний (None — Windows не дала).
@@ -306,8 +311,8 @@ impl Boost {
                     }
                 }
                 if self.lowered.contains_key(pid) {
-                    // памяти мало — освобождаем то, что браузер/лаунчер держит без дела (раз на процесс)
-                    if tight && !self.trimmed.contains(pid) {
+                    // память кончилась ИЛИ включено «освобождать сразу» — выгружаем один раз на процесс
+                    if (tight || w.trim_now) && !self.trimmed.contains(pid) {
                         trim_memory(*pid);
                         self.trimmed.push(*pid);
                     }
@@ -373,6 +378,7 @@ impl Boost {
         for (pid, prev) in self.lowered.drain() {
             set_class(pid, prev, Some(BELOW_NORMAL_PRIORITY_CLASS));
         }
+        self.trimmed.clear();
     }
     fn restore_power(&mut self) {
         if let Some(prev) = self.power_prev.take() {
@@ -645,6 +651,30 @@ fn reg_delete(key: &str, name: &str) {
         RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr());
     }
 }
+
+const VFX_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects";
+const VFX_NAME: &str = "VisualFXSetting";
+
+/// Windows: «Визуальные эффекты — наилучшая производительность» (как галочка в «Параметры быстродействия»).
+/// Возвращает прежнее значение строкой ("-" — значения не было) или None, если Windows не дала.
+pub fn vfx_best_performance_on() -> Option<String> {
+    let prev = reg_get_dword(VFX_KEY, VFX_NAME);
+    if reg_set_dword(VFX_KEY, VFX_NAME, 2) {
+        Some(prev.map(|v| v.to_string()).unwrap_or_else(|| "-".into()))
+    } else {
+        None
+    }
+}
+
+/// Вернуть визуальные эффекты Windows как было ("-" — значения не было — удалить).
+pub fn vfx_restore(prev: &str) {
+    if prev == "-" {
+        reg_delete(VFX_KEY, VFX_NAME);
+    } else if let Ok(v) = prev.parse::<u32>() {
+        reg_set_dword(VFX_KEY, VFX_NAME, v);
+    }
+}
+
 
 /// «Мощная видеокарта» для всех установленных Roblox (то же, что Параметры → Дисплей → Графика).
 /// На ноутбуках с двумя видеокартами Roblox иначе часто идёт на слабой встроенной.
